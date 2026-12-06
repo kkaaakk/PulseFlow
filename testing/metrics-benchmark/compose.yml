@@ -1,0 +1,60 @@
+services:
+  mysql:
+    ports: !override ["127.0.0.1:23306:3306"]
+    mem_limit: 1280m
+    cpus: 3
+  redis:
+    ports: !override ["127.0.0.1:26379:6379"]
+    mem_limit: 768m
+    cpus: 1
+  kafka:
+    ports: !override ["127.0.0.1:29092:19092"]
+    mem_limit: 1536m
+    cpus: 2
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:29092
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx768m"
+  java:
+    profiles: !reset []
+    build: !reset null
+    image: ${PULSEFLOW_BENCH_IMAGE:-eclipse-temurin:17-jre-jammy}
+    mem_limit: 1280m
+    cpus: 3
+    entrypoint: ["java", "-Xms256m", "-Xmx768m", "-Duser.timezone=Asia/Shanghai", "-jar", "/bench/app.jar"]
+    volumes:
+      - type: bind
+        source: "${PULSEFLOW_BENCH_JAR:?use a jar built from the benchmark commit}"
+        target: /bench/app.jar
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PULSEFLOW_BENCH_CLASSES:?use a dedicated harness directory}"
+        target: /bench/harness
+        read_only: true
+        bind:
+          create_host_path: false
+    environment: !override
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/pulseflow_test?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai"
+      SPRING_DATASOURCE_USERNAME: test
+      SPRING_DATASOURCE_PASSWORD: test
+      SPRING_REDIS_HOST: redis
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      PULSEFLOW_AGENT_SERVICE_URL: ""
+      PULSEFLOW_AGENT_INTERNAL_TOKEN: ""
+      PULSEFLOW_EVENTS_TRUSTED_SOURCE_TOKEN: ""
+      PULSEFLOW_LOCAL_AUTH_ENABLED: "false"
+      PULSEFLOW_OTEL_DISABLED: "true"
+      XXL_JOB_ADMIN_ADDRESSES: ""
+      XXL_JOB_EXECUTOR_LOGPATH: /tmp/pulseflow-xxl
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,metrics
+      LOGGING_LEVEL_COM_PULSEFLOW: WARN
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_KAFKA: WARN
+    ports: !override ["127.0.0.1:28080:8080"]
+    networks: !override [default]
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "2"

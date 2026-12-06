@@ -1,0 +1,4 @@
+SHA256SUMS.txt text eol=lf
+ingress-per-run.csv text eol=lf
+results.json text eol=lf
+raw-data.zip binary
