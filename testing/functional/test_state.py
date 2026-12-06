@@ -35,15 +35,14 @@ class FunctionalOwnershipTests(unittest.TestCase):
     def test_redis_cleanup_never_selects_unowned_production_shaped_keys(self) -> None:
         task_ids = {9203}
         owned = [
-            "event:processed:pf-normal-20260827-00000000",
-            "user:rt:1000001",
-            "user:daily:7000001:20260827",
+            "user:window:1000001",
+            "freq:user:7000001:20260827",
             "freq:campaign:9202:7000001",
             "freq:reserved:9203",
         ]
         unowned = [
-            "event:processed:business-order-1",
-            "user:rt:1001",
+            "user:window:1001",
+            "user:window:generation",
             "freq:campaign:42:1000001",
             "freq:reserved:12",
         ]

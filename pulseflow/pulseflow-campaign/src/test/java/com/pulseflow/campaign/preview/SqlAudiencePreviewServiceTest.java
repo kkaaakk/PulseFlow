@@ -10,6 +10,7 @@ import com.pulseflow.campaign.validation.CampaignFieldRegistry;
 import com.pulseflow.campaign.validation.DslToRuleConverter;
 import com.pulseflow.entity.UserProfile;
 import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.profile.service.ProfileService;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.Test;
 
@@ -20,14 +21,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class SqlAudiencePreviewServiceTest {
-    /**
-     * 验证人群预估来自画像事实并携带数据版本。
-     */
     @Test
-    void returnsEstimatedAudienceAndDataVersionFromProfileFacts() {
+    void previewsOnlyWhenTodayHasCompleteWindows() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), UserProfile.class);
         UserProfileMapper profiles = mock(UserProfileMapper.class);
         DecisionEngine decision = mock(DecisionEngine.class);
+        ProfileService metrics = mock(ProfileService.class);
         CampaignFieldRegistry fields = new CampaignFieldRegistry();
         fields.init();
         when(profiles.selectList(any())).thenReturn(List.of(
@@ -39,11 +38,18 @@ class SqlAudiencePreviewServiceTest {
                         .field("activeDays7d").operator("GTE").valueType("INTEGER").value(2).build()))
                 .build()).build();
 
-        AudiencePreviewResult result = new SqlAudiencePreviewService(
-                profiles, fields, new DslToRuleConverter(fields), decision).preview(dsl);
+        SqlAudiencePreviewService preview = new SqlAudiencePreviewService(
+                profiles, fields, new DslToRuleConverter(fields), decision, metrics);
+        AudiencePreviewResult pending = preview.preview(dsl);
+        assertThat(pending.getEstimatedCount()).isNull();
+        assertThat(pending.getWarnings()).anyMatch(warning -> warning.contains("not ready"));
+        verifyNoInteractions(decision);
+
+        when(metrics.windowsReady(any())).thenReturn(true);
+        AudiencePreviewResult result = preview.preview(dsl);
 
         assertThat(result.getEstimatedCount()).isEqualTo(1L);
-        assertThat(result.getDataVersion()).startsWith("profile-");
+        assertThat(result.getDataVersion()).startsWith("window-");
         assertThat(result.getWarnings()).isEmpty();
     }
 }

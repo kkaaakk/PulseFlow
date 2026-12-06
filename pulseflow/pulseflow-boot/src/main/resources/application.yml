@@ -104,6 +104,8 @@ logging:
     org.springframework.kafka: INFO
 
 pulseflow:
+  metrics:
+    window-cache-ttl-seconds: ${PULSEFLOW_WINDOW_CACHE_TTL_SECONDS:600}
   events:
     # Only a trusted backend may hold this token. Empty disables marketing promotion.
     trusted-source-token: ${PULSEFLOW_EVENTS_TRUSTED_SOURCE_TOKEN:}

@@ -213,18 +213,16 @@ public final class WebDtos {
 
     public record UserDetail(
             UserProfileView profile,
-            Map<String, String> realtimeMetrics,
-            String realtimeSource,
-            boolean realtimeAvailable,
-            Map<String, Object> windowMetrics,
+            LocalDateTime lastActiveAt,
+            long todayViews,
+            Map<String, BigDecimal> windowMetrics,
             List<String> tags,
             PageResponse<EventView> recentEvents
     ) {
         /**
-         * 组合基础画像、实时与窗口指标、标签及事件分页，对集合字段作防御性复制。
+         * 对窗口指标和标签作防御性复制。
          */
         public UserDetail {
-            realtimeMetrics = realtimeMetrics == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(realtimeMetrics));
             windowMetrics = windowMetrics == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(windowMetrics));
             tags = tags == null ? List.of() : List.copyOf(tags);
         }

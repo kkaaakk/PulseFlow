@@ -32,30 +32,6 @@ public class CampaignFieldRegistry {
     @PostConstruct
     public void init() {
         register(FieldDescriptor.builder()
-                .fieldCode("todayViews")
-                .displayName("今日浏览数")
-                .description("用户当天的内容浏览次数")
-                .valueType(ValueType.INTEGER)
-                .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
-                .minimum(BigDecimal.ZERO)
-                .maximum(new BigDecimal("1000"))
-                .sourceType("REALTIME_PROFILE")
-                .enabled(false)
-                .build());
-
-        register(FieldDescriptor.builder()
-                .fieldCode("cartItemCount")
-                .displayName("购物车商品数")
-                .description("用户当前购物车中的商品数量")
-                .valueType(ValueType.INTEGER)
-                .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
-                .minimum(BigDecimal.ZERO)
-                .maximum(new BigDecimal("100"))
-                .sourceType("REALTIME_PROFILE")
-                .enabled(false)
-                .build());
-
-        register(FieldDescriptor.builder()
                 .fieldCode("searchCount1h")
                 .displayName("近1小时搜索次数")
                 .description("用户最近1小时的搜索次数")
@@ -63,7 +39,7 @@ public class CampaignFieldRegistry {
                 .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
                 .minimum(BigDecimal.ZERO)
                 .maximum(new BigDecimal("100"))
-                .sourceType("WINDOW_PROFILE")
+                .sourceType("WINDOW_METRIC")
                 .metricType("search_1h")
                 .enabled(false)
                 .build());
@@ -76,7 +52,7 @@ public class CampaignFieldRegistry {
                 .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
                 .minimum(BigDecimal.ZERO)
                 .maximum(new BigDecimal("7"))
-                .sourceType("WINDOW_PROFILE")
+                .sourceType("WINDOW_METRIC")
                 .metricType(BehaviorWindow.ACTIVE_DAYS)
                 .enabled(true)
                 .build());
@@ -89,7 +65,7 @@ public class CampaignFieldRegistry {
                 .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
                 .minimum(BigDecimal.ZERO)
                 .maximum(new BigDecimal("1000"))
-                .sourceType("WINDOW_PROFILE")
+                .sourceType("WINDOW_METRIC")
                 .enabled(false)
                 .build());
 
@@ -101,7 +77,7 @@ public class CampaignFieldRegistry {
                 .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
                 .minimum(BigDecimal.ZERO)
                 .maximum(new BigDecimal("1000000"))
-                .sourceType("WINDOW_PROFILE")
+                .sourceType("WINDOW_METRIC")
                 .metricType(BehaviorWindow.SPEND)
                 .enabled(false)
                 .build());
@@ -114,7 +90,7 @@ public class CampaignFieldRegistry {
                 .allowedOperators(List.of(Operator.EQ))
                 .minimum(BigDecimal.ZERO)
                 .maximum(BigDecimal.ZERO)
-                .sourceType("WINDOW_PROFILE")
+                .sourceType("WINDOW_METRIC")
                 .metricType(BehaviorWindow.ORDER_COUNT)
                 .enabled(true)
                 .build());
@@ -127,7 +103,7 @@ public class CampaignFieldRegistry {
                 .allowedOperators(List.of(Operator.EQ, Operator.GT, Operator.GTE, Operator.LT, Operator.LTE))
                 .minimum(BigDecimal.ZERO)
                 .maximum(new BigDecimal("365"))
-                .sourceType("WINDOW_PROFILE")
+                .sourceType("WINDOW_METRIC")
                 .enabled(false)
                 .build());
 
@@ -241,7 +217,7 @@ public class CampaignFieldRegistry {
         private BigDecimal maximum;
         private List<String> enumValues;
         private String sourceType;
-        /** metric_type in user_behavior_summary, when sourceType=WINDOW_PROFILE. */
+        /** metric_type in user_behavior_summary, when sourceType=WINDOW_METRIC. */
         private String metricType;
         /** tag_name in user_tag, when sourceType=TAG. */
         private String tagName;

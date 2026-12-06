@@ -727,10 +727,6 @@ def manifest_for(
                 ],
                 "compensationByStatus": {},
             },
-            "redis": {
-                "processedFlagTtlSecondsAtLeast": 1,
-                "sampleProcessedFlagCount": min(5, len(unique_ids)),
-            },
             "scheduledOutputs": {
                 "dailyMetrics": "requires-dailyMetricJob",
                 "windowMetrics": "requires-windowMetricJob",

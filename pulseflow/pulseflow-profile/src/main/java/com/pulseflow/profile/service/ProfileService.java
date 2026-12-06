@@ -6,187 +6,158 @@ import com.pulseflow.entity.UserBehaviorSummary;
 import com.pulseflow.entity.UserTag;
 import com.pulseflow.mapper.UserBehaviorSummaryMapper;
 import com.pulseflow.mapper.UserTagMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RMap;
+import org.redisson.api.BatchOptions;
+import org.redisson.api.RBatch;
+import org.redisson.api.RFuture;
+import org.redisson.api.RMapAsync;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
+import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class ProfileService {
+    private static final int BATCH_SIZE = 500;
+    private static final String WINDOW_KEY = "user:window:";
 
     private final RedissonClient redissonClient;
     private final UserBehaviorSummaryMapper behaviorSummaryMapper;
     private final UserTagMapper userTagMapper;
+    private final Duration windowCacheTtl;
 
-    private static final String WINDOW_GENERATION = "user:window:generation";
-    private static final String WINDOW_CACHE_FIELD = "calendar_snapshot";
-    private static final List<String> CURRENT_METRICS =
-            List.of(BehaviorWindow.ACTIVE_DAYS, BehaviorWindow.ORDER_COUNT, BehaviorWindow.SPEND);
-
-    /**
-     * Get realtime metrics from Redis.
-     */
-    public Map<String, String> getRealtimeMetrics(Long userId) {
-        Map<String, String> result = new HashMap<>();
-
-        // Long-term realtime state
-        RMap<String, String> rtMap = redissonClient.getMap("user:rt:" + userId, StringCodec.INSTANCE);
-        result.putAll(rtMap.readAllMap());
-
-        // Today's daily counts
-        String dateStr = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
-        RMap<String, String> dailyMap = redissonClient.getMap(
-                "user:daily:" + userId + ":" + dateStr, StringCodec.INSTANCE);
-        String views = dailyMap.get("views");
-        if (views != null) result.put("views", views);
-
-        // Cart items
-        RMap<String, String> cartMap = redissonClient.getMap("user:cart:" + userId, StringCodec.INSTANCE);
-        result.put("cart_count", String.valueOf(cartMap.size()));
-        result.put("cart_items", cartMap.readAllMap().toString());
-
-        return result;
+    public ProfileService(RedissonClient redissonClient, UserBehaviorSummaryMapper behaviorSummaryMapper,
+                          UserTagMapper userTagMapper,
+                          @Value("${pulseflow.metrics.window-cache-ttl-seconds:600}") long cacheTtlSeconds) {
+        if (cacheTtlSeconds <= 0) throw new IllegalArgumentException("Window cache TTL must be positive");
+        this.redissonClient = redissonClient;
+        this.behaviorSummaryMapper = behaviorSummaryMapper;
+        this.userTagMapper = userTagMapper;
+        this.windowCacheTtl = Duration.ofSeconds(cacheTtlSeconds);
     }
 
-    /** Read the current calendar snapshot for the console, with MySQL fallback. */
-    public Map<String, Object> getWindowMetrics(Long userId) {
-        LocalDateTime now = LocalDateTime.now();
-        String version = null;
-        RMap<String, Object> cache = null;
-        try {
-            String generation = redissonClient.<String>getBucket(WINDOW_GENERATION, StringCodec.INSTANCE).get();
-            if (generation != null) {
-                version = generation + ":" + now.toLocalDate();
-                cache = redissonClient.getMap("user:window:" + userId);
-                Object entry = cache.get(WINDOW_CACHE_FIELD);
-                if (entry instanceof Map<?, ?> snapshot && version.equals(snapshot.get("version"))) {
-                    Map<String, Object> result = new HashMap<>();
-                    for (String type : CURRENT_METRICS) {
-                        result.put(type, snapshot.get(type));
-                    }
-                    return result;
-                }
-            }
-        } catch (RuntimeException e) {
-            log.debug("Window cache read failed for user {}", userId, e);
-            cache = null;
-        }
-
-        Map<String, BigDecimal> current = readCurrentWindowMetrics(List.of(userId), now)
-                .getOrDefault(userId, Map.of());
-        Map<String, Object> result = new HashMap<>();
-        for (String type : CURRENT_METRICS) {
-            result.put(type, current.getOrDefault(type, BigDecimal.ZERO));
-        }
-        if (cache != null) {
-            Map<String, Object> snapshot = new HashMap<>(result);
-            snapshot.put("version", version);
-            try {
-                cache.fastPut(WINDOW_CACHE_FIELD, snapshot);
-                cache.expire(5, TimeUnit.MINUTES);
-            } catch (RuntimeException e) {
-                log.debug("Window cache write failed for user {}", userId, e);
-            }
-        }
-        return result;
+    public boolean windowsReady(LocalDate today) {
+        return behaviorSummaryMapper.isReady(today);
     }
 
-    /** The job advances the cache generation only after its MySQL transaction commits. */
-    public void invalidateWindowCaches() {
-        try {
-            redissonClient.<String>getBucket(WINDOW_GENERATION, StringCodec.INSTANCE)
-                    .set(UUID.randomUUID().toString());
-        } catch (RuntimeException e) {
-            log.warn("Window cache generation could not be refreshed; cached entries expire in five minutes", e);
-        }
+    public Map<String, BigDecimal> getWindowMetrics(Long userId) {
+        return readCurrentWindowMetrics(List.of(userId), LocalDateTime.now()).getOrDefault(userId, Map.of());
     }
 
-    /** Decision and preview read the same current-day snapshot directly in bounded pages. */
+    /** A missing user has no complete result for the requested business day. */
     public Map<Long, Map<String, BigDecimal>> readCurrentWindowMetrics(List<Long> userIds, LocalDateTime now) {
-        Map<Long, Map<String, BigDecimal>> result = new HashMap<>();
-        if (userIds.isEmpty()) return result;
         BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
-        for (UserBehaviorSummary row : behaviorSummaryMapper.selectCurrentWindows(
-                userIds, window.today().atStartOfDay(), now, window.endExclusive())) {
-            result.computeIfAbsent(row.getUserId(), id -> new HashMap<>())
-                    .put(row.getMetricType(), row.getMetricValue() == null ? BigDecimal.ZERO : row.getMetricValue());
+        boolean cacheToday = window.today().equals(LocalDate.now());
+        Map<Long, Map<String, BigDecimal>> result = new HashMap<>();
+        List<Long> distinctIds = new ArrayList<>(new LinkedHashSet<>(userIds));
+        for (int offset = 0; offset < distinctIds.size(); offset += BATCH_SIZE) {
+            List<Long> page = distinctIds.subList(offset, Math.min(offset + BATCH_SIZE, distinctIds.size()));
+            if (cacheToday) result.putAll(readCachedWindows(page));
+            List<Long> misses = page.stream().filter(id -> !result.containsKey(id)).toList();
+            if (misses.isEmpty()) continue;
+            Map<Long, Map<String, BigDecimal>> loaded = readStoredWindows(misses, window);
+            cacheWindowMetrics(loaded, window);
+            result.putAll(loaded);
+        }
+        if (cacheToday && !window.today().equals(LocalDate.now())) {
+            throw new IllegalStateException("Calendar date changed while reading window metrics");
         }
         return result;
     }
 
-    public static String ruleMetricType(String type) {
-        return switch (type) {
-            case "activeDays7d", "active_7d" -> BehaviorWindow.ACTIVE_DAYS;
-            case "orderCount30d" -> BehaviorWindow.ORDER_COUNT;
-            case "spend30d" -> BehaviorWindow.SPEND;
-            default -> type;
-        };
-    }
-
-    public static boolean isCurrentMetric(String type) {
-        return CURRENT_METRICS.contains(type);
-    }
-
-    /**
-     * Get user tags.
-     */
-    public List<UserTag> getUserTags(Long userId) {
-        return userTagMapper.selectList(
-                new LambdaQueryWrapper<UserTag>()
-                        .eq(UserTag::getUserId, userId)
-                        .orderByDesc(UserTag::getCalculatedAt));
-    }
-
-    /** Retain the integral accessor for existing callers. */
-    public Long getMetricValue(Long userId, String metricType) {
-        return getRuleMetric(userId, metricType).longValue();
-    }
-
-    public BigDecimal getRuleMetric(Long userId, String metricType) {
-        String type = ruleMetricType(metricType);
-        if (isCurrentMetric(type)) {
-            return readCurrentWindowMetrics(List.of(userId), LocalDateTime.now())
-                    .getOrDefault(userId, Map.of()).getOrDefault(type, BigDecimal.ZERO);
+    private Map<Long, Map<String, BigDecimal>> readCachedWindows(List<Long> userIds) {
+        try {
+            RBatch batch = redissonClient.createBatch();
+            Map<Long, RFuture<Map<String, String>>> reads = new LinkedHashMap<>();
+            for (Long userId : userIds) {
+                reads.put(userId, batch.<String, String>getMap(WINDOW_KEY + userId, StringCodec.INSTANCE)
+                        .getAllAsync(BehaviorWindow.METRIC_TYPES));
+            }
+            batch.execute();
+            Map<Long, Map<String, BigDecimal>> hits = new HashMap<>();
+            reads.forEach((userId, read) -> {
+                Map<String, String> fields = read.toCompletableFuture().join();
+                if (!fields.keySet().containsAll(BehaviorWindow.METRIC_TYPES)) return;
+                Map<String, BigDecimal> values = new HashMap<>();
+                try {
+                    fields.forEach((type, value) -> values.put(type, new BigDecimal(value)));
+                    hits.put(userId, values);
+                } catch (NumberFormatException e) {
+                    log.debug("Invalid decimal in window cache for user {}", userId, e);
+                }
+            });
+            return hits;
+        } catch (RuntimeException e) {
+            log.warn("Window cache read failed for {} users, using MySQL", userIds.size(), e);
+            return Map.of();
         }
-        // Existing stored rules can still access the last value of a retired metric.
-        UserBehaviorSummary latest = behaviorSummaryMapper.selectOne(
-                new LambdaQueryWrapper<UserBehaviorSummary>()
-                        .eq(UserBehaviorSummary::getUserId, userId)
-                        .eq(UserBehaviorSummary::getMetricType, type)
-                        .orderByDesc(UserBehaviorSummary::getCalculatedAt)
-                        .last("LIMIT 1"));
-        return latest == null || latest.getMetricValue() == null ? BigDecimal.ZERO : latest.getMetricValue();
     }
 
-    /**
-     * Check if user has a specific tag (latest value must be "1").
-     *
-     * <p>标签策略无论命中与否都会插入记录（值为 "1" 或 "0"），且表保留历史
-     * （uk = user_id + tag_name + calculated_at）。因此不能仅判断记录是否存在，
-     * 必须取最新一条并检查 tagValue == "1"，否则曾经命中过但已不命中的用户
-     * 仍会被误判为拥有该标签。</p>
-     */
+    private Map<Long, Map<String, BigDecimal>> readStoredWindows(List<Long> userIds, BehaviorWindow window) {
+        Map<Long, Map<String, BigDecimal>> loaded = new LinkedHashMap<>();
+        for (UserBehaviorSummary row : behaviorSummaryMapper.selectCurrentWindows(userIds,
+                window.today().atStartOfDay(), window.endExclusive(), window.activityStart(), window.purchaseStart())) {
+            if (row.getMetricValue() != null) {
+                loaded.computeIfAbsent(row.getUserId(), ignored -> new HashMap<>())
+                        .put(row.getMetricType(), row.getMetricValue());
+            }
+        }
+        loaded.values().removeIf(values -> !values.keySet().containsAll(BehaviorWindow.METRIC_TYPES));
+        return loaded;
+    }
+
+    /** Sync a committed page or a page of read-through fills. */
+    public void cacheWindowMetrics(Map<Long, Map<String, BigDecimal>> metrics, BehaviorWindow window) {
+        if (metrics.isEmpty() || !window.today().equals(LocalDate.now())) return;
+        Instant midnight = window.endExclusive().atZone(ZoneId.systemDefault()).toInstant();
+        Instant expiry = Instant.now().plus(windowCacheTtl);
+        if (expiry.isAfter(midnight)) expiry = midnight;
+        try {
+            // Replace the legacy hash alongside the write and expiry in the same Redis batch.
+            RBatch batch = redissonClient.createBatch(
+                    BatchOptions.defaults().executionMode(BatchOptions.ExecutionMode.IN_MEMORY_ATOMIC));
+            for (var entry : metrics.entrySet()) {
+                Map<String, String> fields = new HashMap<>();
+                entry.getValue().forEach((type, value) -> fields.put(type, value.toPlainString()));
+                RMapAsync<String, String> hash = batch.getMap(WINDOW_KEY + entry.getKey(), StringCodec.INSTANCE);
+                hash.deleteAsync();
+                hash.putAllAsync(fields);
+                hash.expireAsync(expiry);
+            }
+            batch.execute();
+        } catch (RuntimeException e) {
+            log.warn("Window cache sync failed for {} (first user {}, {} users)", window.today(),
+                    metrics.keySet().iterator().next(), metrics.size(), e);
+        }
+    }
+
+    public List<UserTag> getUserTags(Long userId) {
+        return userTagMapper.selectList(new LambdaQueryWrapper<UserTag>()
+                .eq(UserTag::getUserId, userId)
+                .orderByDesc(UserTag::getCalculatedAt));
+    }
+
+    /** Tag history keeps both matches and removals, so read the latest value. */
     public boolean hasTag(Long userId, String tagName) {
-        UserTag tag = userTagMapper.selectOne(
-                new LambdaQueryWrapper<UserTag>()
-                        .eq(UserTag::getUserId, userId)
-                        .eq(UserTag::getTagName, tagName)
-                        .orderByDesc(UserTag::getCalculatedAt)
-                        .last("LIMIT 1"));
+        UserTag tag = userTagMapper.selectOne(new LambdaQueryWrapper<UserTag>()
+                .eq(UserTag::getUserId, userId)
+                .eq(UserTag::getTagName, tagName)
+                .orderByDesc(UserTag::getCalculatedAt)
+                .last("LIMIT 1"));
         return tag != null && "1".equals(tag.getTagValue());
     }
 }

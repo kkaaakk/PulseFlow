@@ -1,6 +1,6 @@
 # PulseFlow — 当前架构与 Agent 接入边界
 
-PulseFlow Java 是确定性业务系统。它保存事件和用户画像，执行 Campaign 规则、频控、触达、归因，并计算人群与 Campaign 绩效。Pydantic AI 尚未接入；下一阶段独立 Python Agent Service 才负责 LLM、调查、假设、证据和结构化输出。
+PulseFlow Java 保存事件和用户行为指标，执行 Campaign 规则、频控、触达、归因，并计算人群与 Campaign 绩效。独立 Python Agent Service 负责 LLM 调查、假设、证据和结构化输出。
 
 ```text
 未来 Python Agent Service
@@ -39,106 +39,36 @@ pulseflow.raw.events
 
 同一用户事件以 `userId` 作为 Kafka Key，目的是尽量保证同一用户在同一分区内的事件顺序。
 
-### 3.1.2 EventConsumer 三阶段
-
-当前 `EventConsumer` 把消费流程拆成三阶段：
+### 3.1.2 EventConsumer 两阶段
 
 ```text
-Kafka raw event
-  │
-  ├─ Phase 1：MySQL 事实事务
-  │    ├─ INSERT user_event
-  │    └─ UPSERT user_metric_hourly
-  │
-  ├─ Phase 2：Redis 实时画像 Lua
-  │    ├─ event:processed:{eventId} 幂等判断
-  │    ├─ 更新 user:rt / user:daily / user:cart
-  │    └─ 写 processed flag
-  │
-  └─ Phase 3：DecisionEngine
-       ├─ EVENT Campaign 即时决策
-       ├─ DELAYED Campaign 延迟任务创建
-       └─ 命中后创建 delivery_task
+Kafka 原始事件
+  → EventPersistenceService.persist
+      MySQL 事务写入 user_event、user_metric_hourly、可信点击或归因义务
+  → 提交后 DecisionEngine.evaluate
+      EVENT 规则触发触达任务
+      ADD_CART 可触发 DELAYED 队列任务
 ```
 
 ### 3.1.3 MySQL 幂等语义
 
-`user_event.event_id` 有唯一约束。
+`user_event.event_id` 防止重复写事实。首次成功插入时原子累加对应小时桶。事务失败时事实、小时桶及事务内业务一起回滚。重复消费从 MySQL 读取规范事件后重试决策，触达任务由业务键去重。
 
-重复事件到达时：
+### 3.1.4 补偿机制
 
-```text
-DuplicateKeyException
-  ≠ “整条业务已经完成”
+决策异常时，消费者通过 `data_compensation_task` 持久化 `EVENT_REPLAY`。补偿写入失败继续抛给 Kafka。补偿 Job 按原租约和退避策略领取任务，从 `user_event` 读取规范事件并重试决策。历史支付任务仍可在重放中恢复归因义务，待确认的可信点击继续使用 `MARKETING_CLICK`。
 
-它只代表：
-这个 eventId 已经至少成功写入 MySQL 一次。
-```
+### 3.1.5 转化事件
 
-因此重复消费不能直接认定 Redis 和 DecisionEngine 也处理过。
-
-当前实现会从 MySQL 读取该 `eventId` 对应的**标准事件记录**，后续 Redis 和决策阶段继续使用数据库中的 canonical event，而不是相信新的 Kafka 重放 payload。
-
-### 3.1.4 Redis 实时更新
-
-核心思想：
-
-```text
-if event:processed:{eventId} exists:
-    skip
-else:
-    update realtime metrics
-    set processed flag
-```
-
-典型 Key：
-
-```text
-user:rt:{userId}
-user:daily:{userId}:{yyyyMMdd}
-user:cart:{userId}
-event:processed:{eventId}
-```
-
-事件处理标记 TTL 为 7 天，用来阻止 Kafka 重放导致 Redis 指标重复累计。
-
-### 3.1.5 补偿机制
-
-如果 Phase 2 或 Phase 3 失败：
-
-```text
-data_compensation_task
-  task_type = EVENT_REPLAY
-  status = PENDING
-```
-
-`CompensationJob` 后续固定重放：
-
-```text
-EVENT_REPLAY
-  ↓
-重新执行 Redis 实时状态更新（幂等）
-  ↓
-重新执行 DecisionEngine
-  ↓
-delivery_task.dedup_key 再次兜底
-```
-
-如果连补偿任务都无法落 MySQL，则消费逻辑抛异常，让 Kafka 有机会再次投递。
-
-### 3.1.6 转化事件旁路
-
-当前 `ORDER_PAID` 同时被视为归因目标事件。
-
-当事件主处理阶段完成后，会调用 `AttributionService.onTargetEvent(...)` 创建归因等待任务，使行为事件链能够继续进入链路 5。
+`ORDER_PAID` 同时提供支付事实和归因目标。事件事务通过 `AttributionService.onTargetEvent(...)` 建立归因等待任务。
 
 ---
 
-## 链路 2：实时画像与自然日窗口
+## 链路 2：用户行为指标
 
-`RealtimeProfileUpdateService` 用 Redis Lua 原子更新浏览计数、浏览/加购时间和购物车。旧事件仍可归档。
+`DailyMetricJob` 每天覆盖重算最近 29 个已结束自然日。`WindowMetricJob` 每 5 分钟按账号主键分页合成历史日指标和今日小时指标，支付订单数用原始支付事实去重。每批用户的三个指标一起提交到 `user_behavior_summary`，成功提交后用 Redisson `RBatch` 写入 Hash 并设置 TTL。
 
-`EventPersistenceService` 将规范事件及小时桶同事务写入。`DailyMetricJob` 汇总已完成小时，`WindowMetricJob` 对日桶和小时桶的浏览/加购日期去重，以已提交的支付事实计算订单次数，保存当前日窗口摘要。`ProfileService` 为规则和 Web 查询提供摘要与缓存访问。历史标签和旧摘要供兼容查询，当前画像的指标口径见 [主业务改造报告](docs/marketing-core-convergence.md)。
+`ProfileService` 批量读 Redis，将缺失或不完整的用户一起回源 MySQL，并回填已计算完整的结果。零值显式保存。Redis 键最迟在自然日结束时过期，MySQL 只返回目标自然日的完整窗口。日汇总和首轮窗口计算完成后，定时圈选才推进活动槽。指标、迁移与调度见 [主业务架构与部署](docs/marketing-core-convergence.md)。
 
 ---
 
@@ -155,7 +85,7 @@ SCHEDULED
 ### 3.3.1 EVENT：事件即时触发
 
 ```text
-EventConsumer Phase 3
+EventConsumer 已提交事件
   ↓
 DecisionEngine.evaluate(event)
   ↓
@@ -165,7 +95,7 @@ DecisionEngine.evaluate(event)
   ↓
 加载 CampaignRule
   ↓
-读取 Profile / Event 条件
+读取当前事件属性与仍适用的标签条件
   ↓
 规则全部匹配
   ↓
@@ -199,7 +129,7 @@ DelayedTaskExecutor 再检查条件
 条件已失效 → 取消
 ```
 
-延迟任务由 Redis ZSET 排序和恢复。到期时检查 Redis 购物车与 MySQL 的最新商品项变更。Redis 全量丢失时，未生成发送任务的延迟队列缺少自动对账来源。
+延迟任务由 Redis ZSET 排序和恢复。到期后由 MySQL 条件插入核对原始加购与该商品最近一次变更。相同有效时间下移除或支付优先。Redis 全量丢失时，未生成发送任务的延迟队列缺少自动对账来源。
 
 ### 3.3.3 SCHEDULED：定时圈选
 
@@ -214,7 +144,7 @@ CampaignSelectionJob
 流程：
 
 ```text
-扫描到期 ACTIVE + SCHEDULED Campaign
+确认当天窗口就绪，扫描到期 ACTIVE + SCHEDULED Campaign
   ↓
 同事务推进 next_trigger_at + version 并创建 campaign_execution(PENDING)
   ↓
@@ -222,7 +152,9 @@ CAS：PENDING → RUNNING
   ↓
 分页扫描账号启用的用户
   ↓
-DecisionEngine.evaluateBatch(...) 匹配当前窗口摘要与规则
+Redis 批量读窗口指标，缺失账号批量回源 MySQL
+  ↓
+DecisionEngine.evaluateBatch(...) 匹配同一套窗口规则与触达资格
   ↓
 批量复核 MySQL 支付事实 → delivery_task
   ↓
@@ -244,8 +176,8 @@ execution DONE
 当前 `DecisionEngine` 区分：
 
 ```text
-业务可跳过异常
-  → 内部消化
+条件未通过或触达键已经存在
+  → 跳过
 
 基础设施异常（DB / Redis / Kafka 等）
   → 向上抛
@@ -449,7 +381,7 @@ Kafka userId 分区只能减少同一来源事件乱序，不能完全消灭客�
 
 # 四、Campaign 规划与分析
 
-`com.pulseflow.campaign.dsl` 定义 Campaign DSL。`CampaignDslValidator`、`CampaignFieldRegistry` 和 `DslToRuleConverter` 将合法条件转为 `CampaignRule`。`SqlAudiencePreviewService` 根据画像快照给出 `estimatedCount`、`dataVersion` 与 warnings。`CampaignDraftService` 管理草稿编辑、过期、预估刷新、归属和幂等确认；REST 路径为 `/api/campaign-drafts`。`CampaignContentValidator` 检查长度、禁词、PII 模式与优惠事实。
+`com.pulseflow.campaign.dsl` 定义 Campaign DSL。`CampaignDslValidator`、`CampaignFieldRegistry` 和 `DslToRuleConverter` 将合法条件转为 `CampaignRule`。`SqlAudiencePreviewService` 复用定时圈选的窗口条件和支付事实复核，生成 `estimatedCount`、`dataVersion` 和 warnings。`CampaignDraftService` 管理草稿编辑、过期、预估刷新、归属和幂等确认，REST 路径为 `/api/campaign-drafts`。`CampaignContentValidator` 检查长度、禁词、PII 模式与优惠事实。
 
 `AudienceMetricsAggregator` 计算聚合人群指标。`PerformanceSummaryCalculator` 读取 Delivery、Click 和 Attribution，持久化 `campaign_performance_summary`。`CampaignPerformanceSummaryJob` 仅调用该确定性计算器。指标公式、精度、空值和基线定义见 [指标口径字典](docs/campaign-metrics-glossary.md)。
 

@@ -5,6 +5,7 @@ import com.pulseflow.campaign.delivery.DeliveryService;
 import com.pulseflow.common.dto.DeliveryTaskDto;
 import com.pulseflow.common.enums.CampaignStatus;
 import com.pulseflow.common.enums.TriggerType;
+import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignRule;
 import com.pulseflow.mapper.CampaignMapper;
@@ -15,7 +16,6 @@ import com.pulseflow.profile.service.UserPreferenceService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -23,22 +23,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
-/**
- * Unit tests for {@link DecisionEngine} — the core rule-matching and delivery
- * dispatch logic. All external dependencies (mappers, Redis, profile service)
- * are mocked so these run without Docker/MySQL/Redis.
- *
- * <p>Covers the 6 highest-value decision paths identified in the stage 7.2 plan:
- * profile-tag match, profile-metric threshold, event-property match, frequency
- * cap block, dedup-key idempotency, and delayed-task scheduling.</p>
- */
 class DecisionEngineTest {
 
     private CampaignMapper campaignMapper;
@@ -148,22 +140,16 @@ class DecisionEngineTest {
         verify(deliveryService).createDeliveryTask(any(DeliveryTaskDto.class));
     }
 
-    /**
-     * 验证画像指标 GTE 阈值比较正确。
-     */
     @Test
-    @DisplayName("PROFILE metric GTE threshold rule matches → creates DeliveryTask")
-    void profileMetricRuleGteThreshold() {
+    void eventWindowRuleCannotMatchOrReadMetrics() {
         Campaign campaign = eventCampaign(101L, "CONTENT_VIEW");
         when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
         when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
                 rule(101L, "PROFILE",
                         "{\"metricType\":\"activeDays7d\",\"operator\":\"GTE\",\"threshold\":5}")));
-        when(profileService.getRuleMetric(1001L, "active_days_7d")).thenReturn(BigDecimal.valueOf(6));
-
         decisionEngine.evaluate(eventMap("evt-2", 1001L, "CONTENT_VIEW", Map.of()));
 
-        verify(deliveryService).createDeliveryTask(any(DeliveryTaskDto.class));
+        verifyNoInteractions(profileService, deliveryService);
     }
 
     /**
@@ -184,44 +170,46 @@ class DecisionEngineTest {
         verify(deliveryService).createDeliveryTask(any(DeliveryTaskDto.class));
     }
 
-    /**
-     * 验证频次规则在超限时阻止触达。
-     */
     @Test
-    @DisplayName("FREQUENCY rule over limit → rule does NOT match → no DeliveryTask")
-    void frequencyRuleBlocksOverLimit() {
+    void eventFrequencyMetricFailsClosedEvenForALowThreshold() {
         Campaign campaign = eventCampaign(103L, "CONTENT_VIEW");
         when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
-        // FREQUENCY rule: sendCount24h LT 3 (user has 5 → 5 < 3 is false → rule fails)
         when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
                 rule(103L, "FREQUENCY",
                         "{\"metricType\":\"sendCount24h\",\"operator\":\"LT\",\"threshold\":3}")));
-        when(profileService.getRuleMetric(1001L, "sendCount24h")).thenReturn(BigDecimal.valueOf(5));
-
         decisionEngine.evaluate(eventMap("evt-4", 1001L, "CONTENT_VIEW", Map.of()));
 
-        verify(deliveryService, never()).createDeliveryTask(any());
+        verifyNoInteractions(profileService, deliveryService);
     }
 
-    /**
-     * 验证幂等唯一键冲突作为业务跳过被处理。
-     */
     @Test
-    @DisplayName("DuplicateKeyException from delivery is a business skip — no re-throw")
-    void dedupDuplicateKeySkipsSilently() {
+    void enginePropagatesDependencyFailures() {
         Campaign campaign = eventCampaign(104L, "CONTENT_VIEW");
         when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
         when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
                 rule(104L, "PROFILE", "{\"tagName\":\"HIGH_VALUE\",\"operator\":\"EQ\",\"value\":\"1\"}")));
         when(profileService.hasTag(1001L, "HIGH_VALUE")).thenReturn(true);
-        doThrow(new DuplicateKeyException("Duplicate dedup key"))
-                .when(deliveryService).createDeliveryTask(any());
+        var failure = new IllegalArgumentException("dependency configuration failed");
+        doThrow(failure).when(deliveryService).createDeliveryTask(any());
+        assertThatThrownBy(() -> decisionEngine.evaluate(eventMap("evt-5", 1001L, "CONTENT_VIEW", Map.of())))
+                .isSameAs(failure);
+    }
 
-        // Must not throw — dedup hit is a business-level skip, not an infra failure.
-        assertThatCode(() -> decisionEngine.evaluate(eventMap("evt-5", 1001L, "CONTENT_VIEW", Map.of())))
-                .doesNotThrowAnyException();
+    @Test
+    void scheduledRulesUseDecimalWindowValuesAndRejectRetiredMetricsAndUncomputedUsers() {
+        LocalDateTime now = LocalDateTime.now();
+        List<Long> candidates = List.of(1001L, 1002L);
+        when(profileService.readCurrentWindowMetrics(candidates, now)).thenReturn(Map.of(1001L, Map.of(
+                BehaviorWindow.ACTIVE_DAYS, BigDecimal.valueOf(6),
+                BehaviorWindow.ORDER_COUNT, BigDecimal.ZERO,
+                BehaviorWindow.SPEND, new BigDecimal("120.01"))));
 
-        verify(deliveryService).createDeliveryTask(any(DeliveryTaskDto.class));
+        CampaignRule supported = rule(104L, "PROFILE",
+                "{\"metricType\":\"spend30d\",\"operator\":\"GT\",\"threshold\":120.00}");
+        CampaignRule retired = rule(104L, "FREQUENCY",
+                "{\"metricType\":\"search_1h\",\"operator\":\"EQ\",\"threshold\":0}");
+        assertThat(decisionEngine.matchScheduledAudience(candidates, List.of(supported), now)).containsExactly(1001L);
+        assertThat(decisionEngine.matchScheduledAudience(candidates, List.of(retired), now)).isEmpty();
     }
 
     /**

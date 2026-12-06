@@ -61,7 +61,7 @@ class AgentToolServiceTest {
         CampaignDsl dsl = CampaignDsl.builder().build();
         when(validator.validate(dsl)).thenReturn(DslValidationResult.ok(List.of()));
         when(preview.preview(dsl)).thenReturn(AudiencePreviewResult.builder()
-                .estimatedCount(42).dataVersion("profile-v1")
+                .estimatedCount(42L).dataVersion("profile-v1")
                 .warnings(List.of("no active users"))
                 .build());
         AudienceResponse response = service.audience(new AudienceRequest(dsl));
@@ -80,7 +80,7 @@ class AgentToolServiceTest {
         CampaignDsl dsl = CampaignDsl.builder().build();
         when(validator.validate(dsl)).thenReturn(DslValidationResult.ok(List.of()));
         when(preview.preview(dsl)).thenReturn(AudiencePreviewResult.builder()
-                .estimatedCount(0).warnings(List.of("preview failed: raw sensitive detail"))
+                .warnings(List.of("preview failed: raw sensitive detail"))
                 .build());
         AudienceResponse response = service.audience(new AudienceRequest(dsl));
         assertThat(response.estimatedCount()).isNull();

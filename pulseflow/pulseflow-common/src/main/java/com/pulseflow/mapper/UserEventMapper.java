@@ -40,12 +40,6 @@ public interface UserEventMapper extends BaseMapper<UserEvent> {
     String CART_MUTATION_ORDER = " ORDER BY effective_event_time DESC, cart_cancelled DESC, id DESC LIMIT 1 ";
 
     @Select("""
-            SELECT id, event_type, effective_event_time, properties FROM user_event
-            WHERE user_id = #{userId} AND cart_item_id = #{cartItemId}
-            """ + CART_MUTATION_ORDER)
-    UserEvent selectLatestCartMutation(@Param("userId") Long userId, @Param("cartItemId") String cartItemId);
-
-    @Select("""
             SELECT CONVERT(cart_item_id USING utf8mb4) FROM user_event
             WHERE event_id = #{eventId} AND user_id = #{userId} AND event_type = 'ADD_CART'
             """)

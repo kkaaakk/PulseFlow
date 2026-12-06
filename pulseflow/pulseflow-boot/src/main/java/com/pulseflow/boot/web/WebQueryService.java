@@ -7,6 +7,7 @@ import com.pulseflow.campaign.exception.CampaignForbiddenException;
 import com.pulseflow.campaign.analytics.PerformanceSummaryCalculator;
 import com.pulseflow.campaign.analytics.CampaignPerformanceSummary;
 import com.pulseflow.campaign.exception.CampaignResourceNotFoundException;
+import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.AttributionRecord;
 import com.pulseflow.entity.Campaign;
@@ -258,26 +259,37 @@ public class WebQueryService {
                                 .like(UserProfile::getUserId, trim(keyword)))
                         .eq(status != null, UserProfile::getStatus, status)
                         .orderByDesc(UserProfile::getUpdatedAt));
-        List<WebDtos.UserListItem> items = result.getRecords().stream()
-                .map(this::toUserListItem)
+        List<UserProfile> profiles = result.getRecords();
+        var windows = profileService.readCurrentWindowMetrics(
+                profiles.stream().map(UserProfile::getUserId).toList(), LocalDateTime.now());
+        List<WebDtos.UserListItem> items = profiles.stream()
+                .map(profile -> toUserListItem(profile, windows.getOrDefault(profile.getUserId(), Map.of())))
                 .toList();
         return page(items, result.getTotal(), safePage, safeSize);
     }
 
     /**
-     * 组合用户基础画像、Redis 实时指标或 MySQL 降级值、窗口指标、有效标签与分页事件。
+     * 组合用户基础信息、当日浏览、最近活跃时间、窗口指标、标签与分页事件。
      */
     public WebDtos.UserDetail userDetail(Long userId, int eventPage, int eventPageSize) {
         UserProfile profile = findUser(userId);
-        RealtimeResult realtime = realtimeMetrics(userId);
-        Map<String, Object> window = windowMetrics(userId);
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime todayStart = now.toLocalDate().atStartOfDay();
+        long todayViews = userEventMapper.selectCount(new LambdaQueryWrapper<UserEvent>()
+                .eq(UserEvent::getUserId, userId)
+                .eq(UserEvent::getEventType, "CONTENT_VIEW")
+                .ge(UserEvent::getEffectiveEventTime, todayStart)
+                .lt(UserEvent::getEffectiveEventTime, todayStart.plusDays(1)));
+        UserEvent last = lastActivity(userId);
+        Map<String, BigDecimal> window = new LinkedHashMap<>();
+        profileService.getWindowMetrics(userId).forEach((key, value) -> window.put(canonicalMetric(key), value));
         List<String> tags = activeTags(userId);
         WebDtos.PageResponse<WebDtos.EventView> events = listUserEvents(
                 userId, eventPage, eventPageSize, null, null, null);
         return new WebDtos.UserDetail(
                 new WebDtos.UserProfileView(profile.getUserId(), profile.getNickname(), profile.getAvatar(),
                         profile.getStatus() == null ? 1 : profile.getStatus(), profile.getCreatedAt(), profile.getUpdatedAt()),
-                realtime.metrics(), realtime.source(), realtime.available(), window, tags, events);
+                last == null ? null : last.getEffectiveEventTime(), todayViews, window, tags, events);
     }
 
     /**
@@ -451,15 +463,14 @@ public class WebQueryService {
     /**
      * 为基础画像加载窗口指标、最新事件时间与有效标签，组成用户列表项。
      */
-    private WebDtos.UserListItem toUserListItem(UserProfile profile) {
-        Map<String, Object> metrics = windowMetrics(profile.getUserId());
+    private WebDtos.UserListItem toUserListItem(UserProfile profile, Map<String, BigDecimal> metrics) {
         UserEvent lastEvent = lastActivity(profile.getUserId());
         return new WebDtos.UserListItem(
                 profile.getUserId(), profile.getNickname(), profile.getAvatar(),
                 profile.getStatus() == null ? 1 : profile.getStatus(),
                 lastEvent == null ? null : lastEvent.getEffectiveEventTime(),
-                decimal(metrics.get("activeDays7d")), decimal(metrics.get("orderCount30d")),
-                decimal(metrics.get("spend30d")), activeTags(profile.getUserId()));
+                metrics.get(BehaviorWindow.ACTIVE_DAYS), metrics.get(BehaviorWindow.ORDER_COUNT),
+                metrics.get(BehaviorWindow.SPEND), activeTags(profile.getUserId()));
     }
 
     /**
@@ -513,43 +524,11 @@ public class WebQueryService {
                 record.getAttributionWindowHours(), record.getCreditedAt());
     }
 
-    private Map<String, Object> windowMetrics(Long userId) {
-        Map<String, Object> normalized = new LinkedHashMap<>();
-        profileService.getWindowMetrics(userId).forEach((key, value) -> normalized.put(canonicalMetric(key), value));
-        return normalized;
-    }
-
     private UserEvent lastActivity(Long userId) {
         return userEventMapper.selectOne(new LambdaQueryWrapper<UserEvent>()
                 .eq(UserEvent::getUserId, userId)
                 .in(UserEvent::getEventType, "CONTENT_VIEW", "ADD_CART")
                 .orderByDesc(UserEvent::getEffectiveEventTime).last("LIMIT 1"));
-    }
-
-    /**
-     * 优先读取实时画像；Redis 失败时根据今日 MySQL 事件生成有限降级值，并明确标记 MYSQL_FALLBACK 与不可用状态。
-     */
-    private RealtimeResult realtimeMetrics(Long userId) {
-        try {
-            Map<String, String> raw = profileService.getRealtimeMetrics(userId);
-            Map<String, String> normalized = new LinkedHashMap<>();
-            raw.forEach((key, value) -> normalized.put(canonicalRealtimeMetric(key), value));
-            return new RealtimeResult(normalized, "REDIS", true);
-        } catch (Exception ex) {
-            log.info("Realtime profile Redis unavailable for user {}, using MySQL fallback", userId);
-            LocalDateTime todayStart = LocalDate.now().atStartOfDay();
-            List<UserEvent> events = userEventMapper.selectList(
-                    new LambdaQueryWrapper<UserEvent>().eq(UserEvent::getUserId, userId)
-                            .ge(UserEvent::getEffectiveEventTime, todayStart)
-                            .lt(UserEvent::getEffectiveEventTime, todayStart.plusDays(1))
-                            .eq(UserEvent::getEventType, "CONTENT_VIEW"));
-            Map<String, String> fallback = new LinkedHashMap<>();
-            fallback.put("todayViews", String.valueOf(events.size()));
-            fallback.put("cartCount", "0");
-            UserEvent last = lastActivity(userId);
-            fallback.put("lastActiveAt", last == null ? "" : last.getEffectiveEventTime().toString());
-            return new RealtimeResult(fallback, "MYSQL_FALLBACK", false);
-        }
     }
 
     /**
@@ -728,27 +707,13 @@ public class WebQueryService {
     }
 
     /**
-     * 将历史窗口指标别名转换为前端约定名称，未登记的名称原样保留。
+     * 将指标代码转换为用户详情 API 字段名。
      */
     private String canonicalMetric(String key) {
         return switch (key) {
-            case "active_days_7d" -> "activeDays7d";
-            case "order_count_30d" -> "orderCount30d";
-            case "spend_30d" -> "spend30d";
-            default -> key;
-        };
-    }
-
-    /**
-     * 将 Redis 实时指标键转换为前端约定名称，未知键原样保留。
-     */
-    private String canonicalRealtimeMetric(String key) {
-        return switch (key) {
-            case "views" -> "todayViews";
-            case "search_count" -> "todaySearches";
-            case "cart_count" -> "cartCount";
-            case "last_active_at" -> "lastActiveAt";
-            case "last_login_at" -> "lastLoginAt";
+            case BehaviorWindow.ACTIVE_DAYS -> "activeDays7d";
+            case BehaviorWindow.ORDER_COUNT -> "orderCount30d";
+            case BehaviorWindow.SPEND -> "spend30d";
             default -> key;
         };
     }
@@ -860,23 +825,6 @@ public class WebQueryService {
     }
 
     /**
-     * 把数值、数字文本或指标映射中的 value 转换为 BigDecimal；缺失及解析失败时返回零。
-     */
-    private BigDecimal decimal(Object value) {
-        if (value instanceof BigDecimal decimal) {
-            return decimal;
-        }
-        if (value instanceof Number n) {
-            return BigDecimal.valueOf(n.doubleValue());
-        }
-        try {
-            return value == null ? BigDecimal.ZERO : new BigDecimal(value.toString());
-        } catch (NumberFormatException ignored) {
-            return BigDecimal.ZERO;
-        }
-    }
-
-    /**
      * 计算四位小数、四舍五入的展示比率；分母非正时返回四位小数的零。
      */
     private BigDecimal ratio(long numerator, long denominator) {
@@ -911,16 +859,6 @@ public class WebQueryService {
      */
     private String string(Object value) {
         return value == null ? null : value.toString();
-    }
-
-    /**
-     * 把数值、数字文本或指标映射中的 value 转换为 BigDecimal；缺失及解析失败时返回零。
-     */
-    private BigDecimal decimal(Map<String, Object> values) {
-        return decimal(values == null ? null : values.get("value"));
-    }
-
-    private record RealtimeResult(Map<String, String> metrics, String source, boolean available) {
     }
 
     private record PerformanceNumbers(

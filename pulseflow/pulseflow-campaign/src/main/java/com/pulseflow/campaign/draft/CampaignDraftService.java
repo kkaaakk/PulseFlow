@@ -167,7 +167,6 @@ public class CampaignDraftService {
             } catch (Exception e) {
                 log.warn("Audience preview refresh failed for draft {}: {}", draftId, e.getMessage());
                 preview = AudiencePreviewResult.builder()
-                        .estimatedCount(0)
                         .calculationMode("SNAPSHOT")
                         .warnings(List.of("preview failed: " + e.getMessage()))
                         .build();

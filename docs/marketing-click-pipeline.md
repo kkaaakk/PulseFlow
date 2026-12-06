@@ -1,6 +1,6 @@
 # 营销 CLICK 链路与运维说明
 
-## 源码审查结论
+## V8 改造前的源码审查
 
 基线为 `main` / `883a6ca`，开始工作时工作区干净；已读取远程 main 并在 `codex/marketing-click-pipeline` 开发。仓库实际已有 V1–V7，新增 V8，未更改任何历史迁移。旧 `ClickEventService.recordClick(userId, taskId, source)` 没有生产调用方，也没有独立点击采集接口。`EventConsumer` 仅写原始事件和小时指标，Functional Campaign fixture 则手工插入点击，因此既有归因测试不能证明 HTTP/Kafka 闭环。
 
@@ -20,7 +20,7 @@ POST /api/events
         暂不可见 → PENDING + data_compensation_task / MARKETING_CLICK
         确定无效 → REJECTED + 安全原因码
       ORDER_PAID → attribution_task（同事务；提交后发布 Redis）
-    Redis 画像 / DecisionEngine（保留既有 EVENT_REPLAY 失败补偿）
+    DecisionEngine（决策失败记录 EVENT_REPLAY）
   CompensationJob → ClickEventService.retry（锁定并读取 MySQL 原始事件）
   AttributionTaskConsumer → AttributionService → attribution_record
   PerformanceSummaryCalculator / Web / Agent
@@ -42,7 +42,7 @@ POST /api/events
 
 ## 补偿和恢复
 
-未见成功发送回执、任务还在发送中或等待重试时，写 PENDING 原始事件与 `MARKETING_CLICK` 补偿任务，同事务提交。新类型复用现有表、`FOR UPDATE SKIP LOCKED` 领取、超时恢复和 CompensationJob；没有第二套消费机制。使用独立类型是因为既有 EVENT_REPLAY 只重放画像/决策，不能把“发送记录尚不可见”作为整条画像失败，也不应重复执行营销决策。新 payload 仅包含 canonical eventId，重试重新读取数据库，不相信补偿里的用户或属性。
+未见成功发送回执、任务还在发送中或等待重试时，写 PENDING 原始事件与 `MARKETING_CLICK` 补偿任务，同事务提交。两类任务使用同一张表、`FOR UPDATE SKIP LOCKED` 领取、超时恢复和 CompensationJob。`MARKETING_CLICK` 重试点击验证，`EVENT_REPLAY` 从 MySQL 加载事件后重试营销决策。点击补偿 payload 仅包含规范 eventId，重试从数据库读取用户和事件属性。
 
 最多五次补偿尝试，失败后按 60、120、240、480 秒退避；实际执行还取决于现有 XXL-JOB `compensationJob` 调度频率（每次领取一条）。重复 HTTP/Kafka 报告只确保同一补偿行存在，不重置重试预算，不抢占 PROCESSING，不复活 DONE/FAILED。可见性预算耗尽时标记 `REJECTED / DELIVERY_NOT_VISIBLE_EXHAUSTED`，补偿 FAILED，原始事件仍在。确定不存在的任务、用户不符、任务 CANCELLED/FAILED、凭据不可信、点击早于发送等直接终止，不重试。
 

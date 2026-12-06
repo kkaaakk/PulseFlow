@@ -139,17 +139,18 @@ class WebQueryServiceTest {
     }
 
     /**
-     * 验证 Redis 失败时 User 360 标明降级来源并保留 MySQL 指标。
+     * 验证 User 360 使用 MySQL 活动事实，并保留统一窗口指标。
      */
     @Test
-    void user360MarksRedisFallbackAndKeepsMysqlMetrics() {
+    void user360UsesEventFactsAndWindowMetrics() {
         UserProfile profile = UserProfile.builder().userId(1024L).nickname("演示用户").status(1).build();
         when(userProfileMapper.selectOne(any())).thenReturn(profile);
-        when(profileService.getRealtimeMetrics(1024L)).thenThrow(new IllegalStateException("redis down"));
         when(profileService.getWindowMetrics(1024L)).thenReturn(Map.of(
                 "active_days_7d", new BigDecimal("6"), "order_count_30d", BigDecimal.ONE));
-        when(userEventMapper.selectList(any())).thenReturn(List.of(UserEvent.builder()
-                .eventType("CONTENT_VIEW").effectiveEventTime(LocalDateTime.now()).build()));
+        LocalDateTime lastActive = LocalDateTime.now();
+        when(userEventMapper.selectCount(any())).thenReturn(1L);
+        when(userEventMapper.selectOne(any())).thenReturn(UserEvent.builder()
+                .eventType("CONTENT_VIEW").effectiveEventTime(lastActive).build());
         when(userTagMapper.selectList(any())).thenReturn(List.of(UserTag.builder()
                 .tagName("HIGH_VALUE").tagValue("1").calculatedAt(LocalDateTime.now()).build()));
         Page<UserEvent> eventPage = new Page<>(1, 20);
@@ -159,9 +160,8 @@ class WebQueryServiceTest {
 
         WebDtos.UserDetail detail = service.userDetail(1024L, 1, 20);
 
-        assertThat(detail.realtimeSource()).isEqualTo("MYSQL_FALLBACK");
-        assertThat(detail.realtimeAvailable()).isFalse();
-        assertThat(detail.realtimeMetrics()).containsEntry("todayViews", "1");
+        assertThat(detail.lastActiveAt()).isEqualTo(lastActive);
+        assertThat(detail.todayViews()).isEqualTo(1);
         assertThat(detail.windowMetrics()).containsEntry("activeDays7d", new BigDecimal("6"))
                 .containsEntry("orderCount30d", BigDecimal.ONE);
         assertThat(detail.tags()).containsExactly("HIGH_VALUE");

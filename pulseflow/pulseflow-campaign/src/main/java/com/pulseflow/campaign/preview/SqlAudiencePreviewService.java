@@ -8,6 +8,7 @@ import com.pulseflow.campaign.validation.DslToRuleConverter;
 import com.pulseflow.entity.CampaignRule;
 import com.pulseflow.entity.UserProfile;
 import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.profile.service.ProfileService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -30,13 +31,13 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
     private final CampaignFieldRegistry fieldRegistry;
     private final DslToRuleConverter converter;
     private final DecisionEngine decisionEngine;
+    private final ProfileService profileService;
 
     @Override
     public AudiencePreviewResult preview(CampaignDsl dsl) {
         LocalDateTime now = LocalDateTime.now();
         AudiencePreviewResult.AudiencePreviewResultBuilder result = AudiencePreviewResult.builder()
                 .calculatedAt(now)
-                .dataVersion("profile-" + now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")))
                 .calculationMode("SNAPSHOT");
 
         try {
@@ -44,10 +45,12 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
             List<Long> matched = match(dsl, candidates, now);
             List<String> warnings = candidates.size() == CANDIDATE_LIMIT
                     ? List.of("preview limited to 50000 enabled accounts") : List.of();
-            return result.estimatedCount(matched.size()).warnings(warnings).build();
+            return result.estimatedCount((long) matched.size())
+                    .dataVersion("window-" + now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")))
+                    .warnings(warnings).build();
         } catch (RuntimeException e) {
             log.warn("Audience preview failed", e);
-            return result.estimatedCount(0).warnings(List.of("preview failed: " + e.getMessage())).build();
+            return result.warnings(List.of("preview failed: " + e.getMessage())).build();
         }
     }
 
@@ -74,6 +77,9 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
         if (!"AND".equals(dsl.getAudience().getLogic()) || dsl.getAudience().getConditions().stream()
                 .anyMatch(condition -> !fieldRegistry.isEnabled(condition.getField()))) {
             throw new IllegalArgumentException("only enabled recall fields combined with AND can be previewed");
+        }
+        if (!candidates.isEmpty() && !profileService.windowsReady(now.toLocalDate())) {
+            throw new IllegalStateException("Today's window metrics are not ready");
         }
         List<CampaignRule> rules = converter.convert(dsl).stream()
                 .map(rule -> CampaignRule.builder().ruleType(rule.ruleType()).ruleConfig(rule.ruleConfigJson()).build())

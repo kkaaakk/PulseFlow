@@ -12,8 +12,8 @@ import com.pulseflow.entity.CampaignExecution;
 import com.pulseflow.entity.UserProfile;
 import com.pulseflow.mapper.CampaignExecutionMapper;
 import com.pulseflow.mapper.CampaignMapper;
-import com.pulseflow.mapper.UserBehaviorSummaryMapper;
 import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.profile.service.ProfileService;
 import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -34,7 +34,7 @@ public class CampaignSelectionJob {
     private final CampaignExecutionMapper campaignExecutionMapper;
     private final DecisionEngine decisionEngine;
     private final UserProfileMapper userProfileMapper;
-    private final UserBehaviorSummaryMapper behaviorSummaryMapper;
+    private final ProfileService profileService;
     private final TransactionTemplate transactionTemplate;
 
     private static final int PAGE_SIZE = 500;
@@ -53,9 +53,8 @@ public class CampaignSelectionJob {
         // Phase A: Create execution instances for due SCHEDULED campaigns
         LocalDateTime now = LocalDateTime.now();
         BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
-        if (!behaviorSummaryMapper.readyForRecall(window.activityStart(), window.today().atStartOfDay(),
-                now, window.endExclusive())) {
-            log.info("Deferring SCHEDULED campaigns until today's activity snapshot is available");
+        if (!profileService.windowsReady(window.today())) {
+            log.info("Deferring SCHEDULED campaigns until today's window rollup is complete");
             return;
         }
         List<Campaign> activeScheduled = campaignMapper.selectList(

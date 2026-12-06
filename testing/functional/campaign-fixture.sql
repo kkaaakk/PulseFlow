@@ -1,5 +1,5 @@
 -- PulseFlow Phase 1 campaign/frequency/attribution fixture.
--- TEST ONLY: run against pulseflow_test after Flyway V1~V9.
+-- TEST ONLY: run against pulseflow_test after Flyway V1~V12.
 -- The wrapper refuses non-test targets; do not paste this into production.
 
 INSERT INTO campaign (
