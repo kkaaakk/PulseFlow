@@ -12,6 +12,7 @@ import com.pulseflow.mapper.CampaignMapper;
 import com.pulseflow.mapper.CampaignRuleMapper;
 import com.pulseflow.mapper.UserEventMapper;
 import com.pulseflow.profile.service.ProfileService;
+import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
 import com.pulseflow.profile.service.UserPreferenceService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -196,13 +197,14 @@ class DecisionEngineTest {
     }
 
     @Test
-    void scheduledRulesUseDecimalWindowValuesAndRejectRetiredMetricsAndUncomputedUsers() {
+    void scheduledRulesUseDecimalWindowsAndDeferUnavailablePages() {
         LocalDateTime now = LocalDateTime.now();
         List<Long> candidates = List.of(1001L, 1002L);
-        when(profileService.readCurrentWindowMetrics(candidates, now)).thenReturn(Map.of(1001L, Map.of(
-                BehaviorWindow.ACTIVE_DAYS, BigDecimal.valueOf(6),
-                BehaviorWindow.ORDER_COUNT, BigDecimal.ZERO,
-                BehaviorWindow.SPEND, new BigDecimal("120.01"))));
+        when(profileService.requireWindowMetrics(candidates, now)).thenReturn(Map.of(
+                1001L, Map.of(BehaviorWindow.ACTIVE_DAYS, BigDecimal.valueOf(6),
+                        BehaviorWindow.ORDER_COUNT, BigDecimal.ZERO, BehaviorWindow.SPEND, new BigDecimal("120.01")),
+                1002L, Map.of(BehaviorWindow.ACTIVE_DAYS, BigDecimal.ZERO,
+                        BehaviorWindow.ORDER_COUNT, BigDecimal.ZERO, BehaviorWindow.SPEND, BigDecimal.ZERO)));
 
         CampaignRule supported = rule(104L, "PROFILE",
                 "{\"metricType\":\"spend30d\",\"operator\":\"GT\",\"threshold\":120.00}");
@@ -210,6 +212,9 @@ class DecisionEngineTest {
                 "{\"metricType\":\"search_1h\",\"operator\":\"EQ\",\"threshold\":0}");
         assertThat(decisionEngine.matchScheduledAudience(candidates, List.of(supported), now)).containsExactly(1001L);
         assertThat(decisionEngine.matchScheduledAudience(candidates, List.of(retired), now)).isEmpty();
+        when(profileService.requireWindowMetrics(candidates, now)).thenThrow(new WindowMetricsUnavailableException());
+        assertThatThrownBy(() -> decisionEngine.matchScheduledAudience(candidates, List.of(supported), now))
+                .isInstanceOf(WindowMetricsUnavailableException.class);
     }
 
     /**

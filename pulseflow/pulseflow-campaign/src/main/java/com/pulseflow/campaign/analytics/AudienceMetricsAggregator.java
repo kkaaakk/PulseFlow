@@ -24,13 +24,12 @@ public class AudienceMetricsAggregator {
     private final ProfileService profileService;
 
     public AudienceMetrics aggregate(CampaignDsl dsl) {
-        LocalDateTime now = LocalDateTime.now();
         List<Long> candidates = preview.enabledCandidateIds();
-        List<Long> matched = preview.match(dsl, candidates, now);
+        List<Long> matched = preview.match(dsl, candidates);
         if (matched.isEmpty()) return AudienceMetrics.builder().audienceCount(0).build();
 
-        Totals audience = summarize(matched, now);
-        Totals baseline = summarize(candidates, now);
+        Totals audience = summarize(matched);
+        Totals baseline = summarize(candidates);
         AudienceMetrics.AudienceMetricsBuilder result = AudienceMetrics.builder().audienceCount(matched.size());
         if (audience.measured() == matched.size()) {
             result.activeRate7d(average(BigDecimal.valueOf(audience.active()), matched.size(), 4))
@@ -46,14 +45,14 @@ public class AudienceMetricsAggregator {
         return result.build();
     }
 
-    private Totals summarize(List<Long> userIds, LocalDateTime now) {
+    private Totals summarize(List<Long> userIds) {
         int active = 0;
         int measured = 0;
         BigDecimal orders = BigDecimal.ZERO;
         BigDecimal spend = BigDecimal.ZERO;
         for (int offset = 0; offset < userIds.size(); offset += PAGE_SIZE) {
             List<Long> page = userIds.subList(offset, Math.min(offset + PAGE_SIZE, userIds.size()));
-            for (var metrics : profileService.readCurrentWindowMetrics(page, now).values()) {
+            for (var metrics : profileService.readCurrentWindowMetrics(page, LocalDateTime.now()).values()) {
                 measured++;
                 if (metrics.get(BehaviorWindow.ACTIVE_DAYS).signum() > 0) active++;
                 orders = orders.add(metrics.get(BehaviorWindow.ORDER_COUNT));

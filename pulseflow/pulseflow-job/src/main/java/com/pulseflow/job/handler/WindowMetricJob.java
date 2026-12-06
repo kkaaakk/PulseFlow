@@ -67,7 +67,7 @@ public class WindowMetricJob {
             if (page.isEmpty()) break;
             List<Long> userIds = page.stream().map(UserProfile::getUserId).toList();
             var metrics = transaction.execute(status -> calculatePage(userIds, window, calculatedAt));
-            profileService.cacheWindowMetrics(metrics, window);
+            profileService.cacheWindowMetrics(metrics, calculatedAt);
             processed += userIds.size();
             lastId = page.get(page.size() - 1).getId();
         }

@@ -24,6 +24,7 @@ import com.pulseflow.mapper.UserMetricDailyMapper;
 import com.pulseflow.mapper.UserProfileMapper;
 import com.pulseflow.mapper.UserTagMapper;
 import com.pulseflow.profile.service.ProfileService;
+import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
 import com.xxl.job.core.context.XxlJobContext;
 import com.xxl.job.core.executor.impl.XxlJobSpringExecutor;
 import org.junit.jupiter.api.Test;
@@ -759,7 +760,7 @@ class MarketingClickPipelineIT {
         fact(user, "future-order", "ORDER_PAID", window.endExclusive(), Map.of("orderId", "future"));
 
         windows.calculate(now);
-        assertThat(profiles.windowsReady(window.today())).isFalse();
+        assertThat(count("SELECT COUNT(*) FROM user_metric_job_day WHERE job_name='windowMetricJob'")).isZero();
         assertThat(profiles.getWindowMetrics(user)).isEmpty();
         jdbc.update("INSERT INTO user_metric_daily(user_id,metric_date,event_type,event_count) "
                 + "VALUES (?,?,'CONTENT_VIEW',99)", user, window.today());
@@ -770,13 +771,14 @@ class MarketingClickPipelineIT {
         assertThat(count("SELECT event_count FROM user_metric_daily WHERE user_id=? AND metric_date=? AND event_type='ORDER_PAID'",
                 user, window.purchaseStart().toLocalDate())).isEqualTo(2);
         windows.calculate(now);
-        assertThat(profiles.windowsReady(window.today())).isTrue();
+        assertThat(count("SELECT COUNT(*) FROM user_metric_job_day WHERE job_name='windowMetricJob' AND business_date=?",
+                window.today())).isEqualTo(1);
         var first = profiles.getWindowMetrics(user);
         assertThat(first.get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("3");
         assertThat(first.get(BehaviorWindow.ORDER_COUNT)).isEqualByComparingTo("2");
         assertThat(first.get(BehaviorWindow.SPEND)).isEqualByComparingTo("18000000000.00");
         assertThat(redis.<String, String>getMap("user:window:" + user, StringCodec.INSTANCE).readAllMap())
-                .containsOnlyKeys(BehaviorWindow.METRIC_TYPES);
+                .containsOnlyKeys(BehaviorWindow.ACTIVE_DAYS, BehaviorWindow.ORDER_COUNT, BehaviorWindow.SPEND, "calculated_at");
 
         for (int day : List.of(1, 2, 4, 5)) {
             fact(user, "extra-active-" + day, "ADD_CART", today.minusDays(day), Map.of());
@@ -796,7 +798,6 @@ class MarketingClickPipelineIT {
         daily.execute();
         windows.calculate(now);
         assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("7");
-        assertThat(profiles.readCurrentWindowMetrics(List.of(user), window.endExclusive())).isEmpty();
         assertThat(count("SELECT COUNT(*) FROM user_behavior_summary WHERE user_id=? AND metric_type='active_7d'", user))
                 .isEqualTo(1);
     }
@@ -829,9 +830,8 @@ class MarketingClickPipelineIT {
         assertThat(count("SELECT COUNT(*) FROM campaign_execution WHERE campaign_id=?", campaign)).isZero();
         daily.execute();
         windows.calculate(now);
-        assertThat(profiles.getWindowMetrics(buyer).get(BehaviorWindow.ORDER_COUNT)).isZero();
-        post(body(buyer + "-paid", buyer, "ORDER_PAID", LocalDateTime.now(), Map.of("orderId", "free", "price", 0)), null);
-        stored(buyer + "-paid", "NONE");
+        jdbc.update("UPDATE user_metric_job_day SET business_date=? WHERE job_name='windowMetricJob'",
+                now.toLocalDate().minusDays(1));
 
         CampaignDsl dsl = CampaignDsl.builder().audience(AudienceGroup.builder().logic("AND")
                 .conditions(List.of(AudienceCondition.builder().field("activeDays7d").operator("GTE")
@@ -840,8 +840,6 @@ class MarketingClickPipelineIT {
                                 .valueType("INTEGER").value(0).build()))
                 .build()).build();
         assertThat(audiencePreview.enabledCandidateIds()).doesNotContain(disabled);
-        assertThat(audiencePreview.match(dsl, List.of(selected, buyer, insufficient), now.plusSeconds(1)))
-                .containsExactly(selected);
 
         jdbc.execute("CREATE TRIGGER it_reject_execution BEFORE INSERT ON campaign_execution "
                 + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='simulated instance insert failure'");
@@ -854,9 +852,37 @@ class MarketingClickPipelineIT {
             jdbc.execute("DROP TRIGGER it_reject_execution");
         }
 
+        retimeWindows(insufficient, now.minusMinutes(16));
+        jdbc.execute("CREATE TRIGGER it_reject_last_window_page BEFORE INSERT ON user_behavior_summary FOR EACH ROW "
+                + "BEGIN IF NEW.user_id = " + insufficient + " THEN "
+                + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='simulated last window page failure'; END IF; END");
+        try {
+            assertThatThrownBy(() -> windows.calculate(now)).hasStackTraceContaining("simulated last window page failure");
+        } finally {
+            jdbc.execute("DROP TRIGGER it_reject_last_window_page");
+        }
+        assertThat(count("SELECT COUNT(*) FROM user_metric_job_day WHERE job_name='windowMetricJob' AND business_date=?",
+                now.toLocalDate())).isZero();
+        assertThat(profiles.getWindowMetrics(buyer).get(BehaviorWindow.ORDER_COUNT)).isZero();
+        post(body(buyer + "-paid", buyer, "ORDER_PAID", LocalDateTime.now(), Map.of("orderId", "free", "price", 0)), null);
+        stored(buyer + "-paid", "NONE");
+
+        var unavailable = audiencePreview.preview(dsl);
+        assertThat(unavailable.getEstimatedCount()).isNull();
+        assertThat(unavailable.getWarnings()).anyMatch(warning -> warning.contains("incomplete or stale"));
+        selection.execute();
+        long execution = count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign);
+        assertThat(count("SELECT COUNT(*) FROM campaign_execution WHERE id=? AND status='PENDING' "
+                + "AND retry_count=0 AND started_at IS NULL AND finished_at IS NULL", execution)).isEqualTo(1);
+        // Any earlier committed pages are safe to retry with the same execution key.
+        assertThat(jdbc.queryForList("SELECT user_id FROM delivery_task WHERE campaign_id=?", Long.class, campaign))
+                .allMatch(id -> id.equals(selected));
+
+        retimeWindows(insufficient, now);
+        assertThat(audiencePreview.match(dsl, List.of(selected, buyer, insufficient))).containsExactly(selected);
         CompletableFuture.allOf(CompletableFuture.runAsync(selection::execute),
                 CompletableFuture.runAsync(selection::execute)).orTimeout(25, TimeUnit.SECONDS).join();
-        long execution = count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign);
+        assertThat(count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign)).isEqualTo(execution);
         assertThat(jdbc.queryForList("SELECT user_id FROM delivery_task WHERE campaign_id=?", Long.class, campaign))
                 .containsExactly(selected);
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
@@ -869,6 +895,16 @@ class MarketingClickPipelineIT {
                 .isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM campaign WHERE id=? AND next_trigger_at IS NULL", campaign)).isEqualTo(1);
         jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+    }
+
+    private void retimeWindows(long userId, LocalDateTime calculatedAt) {
+        BehaviorWindow window = new BehaviorWindow(calculatedAt.toLocalDate());
+        jdbc.update("""
+                UPDATE user_behavior_summary SET calculated_at=?, window_end=?,
+                    window_start=CASE WHEN metric_type='active_days_7d' THEN ? ELSE ? END
+                WHERE user_id=?
+                """, calculatedAt, window.endExclusive(), window.activityStart(), window.purchaseStart(), userId);
+        redis.getKeys().delete("user:window:" + userId);
     }
 
     @Test
@@ -1059,7 +1095,10 @@ class MarketingClickPipelineIT {
         assertThat(prior.get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
         assertThat(prior.get(BehaviorWindow.ORDER_COUNT)).isEqualByComparingTo("1");
         assertThat(prior.get(BehaviorWindow.SPEND)).isEqualByComparingTo("12.34");
-        assertThat(profiles.getWindowMetrics(user)).isEmpty();
+        assertThat(profiles.readCurrentWindowMetrics(List.of(user), previous.endExclusive().plusMinutes(4)).get(user))
+                .isEqualTo(prior);
+        assertThat(profiles.readCurrentWindowMetrics(List.of(user), previous.endExclusive().plusMinutes(15)))
+                .isEmpty();
 
         daily.execute();
         windows.calculate(now);
@@ -1087,7 +1126,7 @@ class MarketingClickPipelineIT {
                 + "VALUES (?,'active_days_7d',2,?,?,?)", notComputed, now, window.activityStart(), window.endExclusive());
 
         var mapper = mock(com.pulseflow.mapper.UserBehaviorSummaryMapper.class, delegatesTo(behaviorSnapshots));
-        var reader = new ProfileService(redis, mapper, tags, 172800);
+        var reader = new ProfileService(redis, mapper, tags, 600, 900);
         var hitHash = redis.<String, String>getMap("user:window:" + hit, StringCodec.INSTANCE);
         var partialHash = redis.<String, String>getMap("user:window:" + partial, StringCodec.INSTANCE);
         var missHash = redis.<String, String>getMap("user:window:" + miss, StringCodec.INSTANCE);
@@ -1096,21 +1135,82 @@ class MarketingClickPipelineIT {
                 .allSatisfy(value -> assertThat(value).isZero());
         verifyNoInteractions(mapper);
 
-        partialHash.remove(BehaviorWindow.SPEND);
-        missHash.delete();
+        partialHash.remove("calculated_at");
+        LocalDateTime olderCalculation = now.withNano(0).minusMinutes(10);
+        retimeWindows(miss, olderCalculation);
         var loaded = reader.readCurrentWindowMetrics(List.of(hit, partial, miss, notComputed), now);
         assertThat(loaded).containsOnlyKeys(hit, partial, miss);
         assertThat(redis.getKeys().countExists("user:window:" + notComputed)).isZero();
         assertThat(loaded.get(miss).get(BehaviorWindow.SPEND)).isEqualByComparingTo("8.25");
-        verify(mapper).selectCurrentWindows(eq(List.of(partial, miss, notComputed)), any(), any(), any(), any());
-        assertThat(partialHash.readAllMap()).containsOnlyKeys(BehaviorWindow.METRIC_TYPES);
-        assertThat(missHash.getExpireTime()).isEqualTo(window.endExclusive()
-                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        verify(mapper).selectFreshWindows(eq(List.of(partial, miss, notComputed)), any(), any());
+        assertThat(partialHash.readAllMap())
+                .containsOnlyKeys(BehaviorWindow.ACTIVE_DAYS, BehaviorWindow.ORDER_COUNT, BehaviorWindow.SPEND, "calculated_at");
+        long freshnessDeadline = olderCalculation.plusMinutes(15)
+                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        assertThat(missHash.getExpireTime()).isEqualTo(freshnessDeadline);
 
         ids.forEach(id -> redis.getKeys().delete("user:window:" + id));
         assertThat(reader.readCurrentWindowMetrics(ids, now)).containsOnlyKeys(hit, partial, miss);
-        verify(mapper).selectCurrentWindows(eq(ids), any(), any(), any(), any());
+        assertThat(missHash.getExpireTime()).isEqualTo(freshnessDeadline);
+        verify(mapper).selectFreshWindows(eq(ids), any(), any());
         verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void windowFreshnessRejectsFutureStaleAndInconsistentMetricsAcrossMidnight() {
+        long user = 18_500_000 + IDS.addAndGet(10);
+        long todayUser = user + 1;
+        LocalDateTime midnight = LocalDate.now().atStartOfDay();
+        LocalDateTime calculatedAt = midnight.minusMinutes(5);
+        LocalDateTime asOf = midnight.plusMinutes(1);
+        BehaviorWindow window = new BehaviorWindow(calculatedAt.toLocalDate());
+        jdbc.batchUpdate("""
+                INSERT INTO user_behavior_summary(user_id,metric_type,metric_value,calculated_at,window_start,window_end)
+                VALUES (?,?,?,?,?,?)
+                """, List.of(
+                new Object[]{user, BehaviorWindow.ACTIVE_DAYS, 2, calculatedAt, window.activityStart(), midnight},
+                new Object[]{user, BehaviorWindow.ORDER_COUNT, 0, calculatedAt, window.purchaseStart(), midnight},
+                new Object[]{user, BehaviorWindow.SPEND, new BigDecimal("12.34"), calculatedAt, window.purchaseStart(), midnight}));
+        var mapper = mock(com.pulseflow.mapper.UserBehaviorSummaryMapper.class, delegatesTo(behaviorSnapshots));
+        var reader = new ProfileService(redis, mapper, tags, 600, 900);
+        var hash = redis.<String, String>getMap("user:window:" + user, StringCodec.INSTANCE);
+        var fields = Map.of("calculated_at", calculatedAt.toString(),
+                BehaviorWindow.ACTIVE_DAYS, "2.00", BehaviorWindow.ORDER_COUNT, "0.00", BehaviorWindow.SPEND, "12.34");
+        hash.putAll(fields);
+        hash.expire(Duration.ofMinutes(10));
+        var todayHash = redis.<String, String>getMap("user:window:" + todayUser, StringCodec.INSTANCE);
+        todayHash.putAll(Map.of("calculated_at", midnight.toString(),
+                BehaviorWindow.ACTIVE_DAYS, "1", BehaviorWindow.ORDER_COUNT, "0", BehaviorWindow.SPEND, "0"));
+        todayHash.expire(Duration.ofMinutes(10));
+
+        var cached = reader.requireWindowMetrics(List.of(user, todayUser), asOf);
+        assertThat(cached).containsOnlyKeys(user, todayUser);
+        assertThat(cached.get(todayUser).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
+        assertThat(cached.get(user).get(BehaviorWindow.SPEND)).isEqualByComparingTo("12.34");
+        verifyNoInteractions(mapper);
+        hash.delete();
+        assertThat(reader.requireWindowMetrics(List.of(user), asOf).get(user)).isEqualTo(cached.get(user));
+        verify(mapper).selectFreshWindows(List.of(user), asOf.minusMinutes(15), asOf);
+
+        hash.putAll(fields);
+        hash.expire(Duration.ofMinutes(10));
+        LocalDateTime staleRequest = midnight.plusMinutes(11);
+        assertThatThrownBy(() -> reader.requireWindowMetrics(List.of(user), staleRequest))
+                .isInstanceOf(WindowMetricsUnavailableException.class);
+        verify(mapper).selectFreshWindows(List.of(user), staleRequest.minusMinutes(15), staleRequest);
+        assertThat(hash.isExists()).isTrue();
+        LocalDateTime earlyRequest = calculatedAt.minusSeconds(1);
+        assertThat(reader.readCurrentWindowMetrics(List.of(user), earlyRequest)).isEmpty();
+        verify(mapper).selectFreshWindows(List.of(user), earlyRequest.minusMinutes(15), earlyRequest);
+
+        hash.delete();
+        jdbc.update("UPDATE user_behavior_summary SET window_end=? WHERE user_id=? AND metric_type='spend_30d'",
+                window.endExclusive().plusDays(1), user);
+        assertThat(reader.readCurrentWindowMetrics(List.of(user), asOf)).isEmpty();
+        jdbc.update("UPDATE user_behavior_summary SET window_end=?, calculated_at=? "
+                + "WHERE user_id=? AND metric_type='spend_30d'", midnight, calculatedAt.minusMinutes(1), user);
+        assertThat(reader.readCurrentWindowMetrics(List.of(user), asOf)).isEmpty();
+        assertThat(hash.isExists()).isFalse();
     }
 
     @Test
@@ -1139,7 +1239,7 @@ class MarketingClickPipelineIT {
         RedissonClient unavailable = mock(RedissonClient.class);
         when(unavailable.createBatch()).thenThrow(new RedisConnectionException("window cache unavailable"));
         when(unavailable.createBatch(any(BatchOptions.class))).thenThrow(new RedisConnectionException("window cache unavailable"));
-        var fallback = new ProfileService(unavailable, behaviorSnapshots, tags, 600);
+        var fallback = new ProfileService(unavailable, behaviorSnapshots, tags, 600, 900);
         new WindowMetricJob(behaviorSnapshots, dailyMetrics, users, fallback, transactions).calculate(now);
         assertThat(fallback.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
         assertThat(new BigDecimal(hash.get(BehaviorWindow.ACTIVE_DAYS))).isZero();
@@ -1152,9 +1252,9 @@ class MarketingClickPipelineIT {
         assertThat(new BigDecimal(hash.get(BehaviorWindow.ACTIVE_DAYS))).isEqualByComparingTo("1");
 
         var unavailableMapper = mock(com.pulseflow.mapper.UserBehaviorSummaryMapper.class);
-        when(unavailableMapper.selectCurrentWindows(any(), any(), any(), any(), any()))
+        when(unavailableMapper.selectFreshWindows(any(), any(), any()))
                 .thenThrow(new IllegalStateException("database unavailable"));
-        assertThatThrownBy(() -> new ProfileService(unavailable, unavailableMapper, tags, 600).getWindowMetrics(user))
+        assertThatThrownBy(() -> new ProfileService(unavailable, unavailableMapper, tags, 600, 900).getWindowMetrics(user))
                 .hasMessage("database unavailable");
     }
 

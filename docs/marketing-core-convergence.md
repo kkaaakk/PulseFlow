@@ -37,13 +37,21 @@ flowchart LR
 
 `WindowMetricJob` 固定 `user_profile.id` 高水位，每批最多 500 个账号，集合聚合后批量 UPSERT。窗口过期的值可减少至零，无行为账号也写出三个零值。每个账号的三个值与窗口时间在同一批事务中提交。
 
-日汇总和全量窗口计算以 `user_metric_job_day` 记录各自完成的业务日期。该记录区分空数据、部分批次和当天全量完成。首轮窗口等待日汇总提交，定时圈选和预览等待窗口全量完成。新账号在首个包含它的窗口批次完成前暂不匹配。部署后首轮、跨日或任务失败后的预览以提示和空预估数表示尚未就绪。
+日汇总和全量窗口计算以 `user_metric_job_day` 记录各自完成的业务日期。窗口任务在日汇总未记录为当天完成时跳过本轮。窗口完成日期用于运行记录。圈选和预览按账号使用最新的完整结果，允许同时使用不同批次的有效结果。首次部署、缺失或超龄的页面暂停匹配，预览返回提示和空预估数。
 
 ### 窗口缓存一致性
 
-MySQL 是权威来源。窗口 Job 在每批提交后用 Redisson `RBatch` 同步本轮值。读取通过 `RBatch` 批量请求三个 Hash 字段，全部命中时跳过摘要表，部分命中时按缺失用户查询当前自然日的结果并回填。MySQL 校验计算日、窗口边界和三个字段的完整性。查询异常向调用方传播。
+MySQL 是权威来源。窗口 Job 在每批提交后用 Redisson `RBatch` 同步三个指标及原始 `calculated_at`。读取按页比较时间戳，最大陈旧时间默认 900 秒，由 `PULSEFLOW_WINDOW_MAX_AGE_SECONDS` 配置。全部命中时跳过摘要表，部分命中时按缺失用户批量查询并回填。MySQL 检查时间戳处于允许范围、窗口边界对应其实际计算日，且三个指标完整并来自同一计算时间。未来时间和字段缺失均视为不可用。查询异常向调用方传播。
 
-Redis 读取异常时可整批回源。同步失败记录业务日期、起始用户、数量和异常，MySQL 已提交结果可继续读取。回填和主动同步并发时可能暂时覆盖较新的缓存，由下次同步或过期修正。过期时刻取 TTL 截止和下一个业务零点的较早值。
+Redis 读取异常时可整批回源。同步失败记录起始用户、数量和异常，MySQL 已提交结果可继续读取。缓存过期时刻取写入时间加 TTL 与计算时间加最大陈旧时间的较早值。回填沿用数据库中的计算时间。回填和主动同步并发时可能暂时覆盖较新的缓存，由下次同步或过期修正。
+
+| 正常跨日示例 | 指标与圈选行为 |
+|---|---|
+| 23:55 | 窗口任务计算并提交当日结果。 |
+| 00:00 | 日任务开始。如果日汇总还未完成，窗口任务跳过。圈选继续使用仍在时效范围内的上一轮结果。 |
+| 00:05–00:06 | 日汇总已完成时，窗口任务逐批写入新结果，圈选可以读取仍有效的旧批次和已经提交的新批次。 |
+
+调度间隔为 5 分钟，故障恢复时间取决于依赖可用性及任务完成情况。按默认有效期，23:55 计算的结果最迟使用到 00:10，即使缓存被回填。
 
 ## 资源清单
 
@@ -64,7 +72,7 @@ Redis 读取异常时可整批回源。同步失败记录业务日期、起始�
 
 | Key | 类型与职责 | 有效期及恢复 |
 |---|---|---|
-| `user:window:{userId}` | Hash，字段 `active_days_7d`、`order_count_30d`、`spend_30d`，以 StringCodec 编解码普通十进制字符串 | 默认 600 秒，由 `PULSEFLOW_WINDOW_CACHE_TTL_SECONDS` 配置，最迟业务零点过期。主动同步和回源均可重建。 |
+| `user:window:{userId}` | Hash，`active_days_7d`、`order_count_30d`、`spend_30d` 为十进制字符串，`calculated_at` 为业务时区的 ISO 本地时间 | TTL 默认 600 秒，由 `PULSEFLOW_WINDOW_CACHE_TTL_SECONDS` 配置，并受指标最大陈旧时间限制。主动同步和回源均可重建。 |
 | `delay:pending:DELAYED_CAMPAIGN`、`delay:processing:DELAYED_CAMPAIGN` | ZSET，分数为到期或领取毫秒 | 无 TTL。Lua 领取及校验领取所有权，超过 5 分钟迁回 pending。 |
 | `delay:attribution`、`delay:attribution:processing` | ZSET，归因宽限、领取与重试 | 无 TTL，MySQL PENDING 对账可重建。 |
 | `freq:user:{userId}:{date}` | String 用户日计数 | 24 小时，按日期隔离。 |
@@ -72,7 +80,7 @@ Redis 读取异常时可整批回源。同步失败记录业务日期、起始�
 | `freq:reserved:{taskId}` | String 任务重试预占 | 24 小时，重试复用已有预占。 |
 | `dnd:user:{userId}`、`unsub:{channel}` | String 免打扰开关和 Set 渠道退订成员 | 无 TTL，依赖 Redis 持久化或配置重建。 |
 
-下线的键为 `user:rt:*`、`user:daily:*`、`user:cart:*`、`user:cart-version:*`、`event:processed:*`、`user:window:generation`。窗口查询只请求新字段，旧编码的 `calendar_snapshot` 当作缺失。写入以原子批次替换 Hash 并设置绝对过期时刻。停稳旧消费者和执行器后，可在核准的 Redis 实例和逻辑库用 `SCAN` 与有界 `UNLINK` 清理退役命名空间；旧窗口 Hash 可在新版启用前清理，或由新写入和过期逐步替换。
+下线的键为 `user:rt:*`、`user:daily:*`、`user:cart:*`、`user:cart-version:*`、`event:processed:*`、`user:window:generation`。缺少 `calculated_at` 的旧 Hash 和旧编码的 `calendar_snapshot` 视为未命中，由回源和任务同步替换。写入以原子批次替换 Hash 并设置绝对过期时刻。停稳旧消费者和执行器后，可在核准的 Redis 实例和逻辑库用 `SCAN` 与有界 `UNLINK` 清理退役命名空间。
 
 ### Kafka
 
@@ -111,9 +119,11 @@ Redis 读取异常时可整批回源。同步失败记录业务日期、起始�
 
 ### SCHEDULED
 
-当天窗口就绪后，`CampaignSelectionJob` 用版本条件推进计划槽，并同事务生成唯一的 `campaign_execution`。领取 PENDING 后按固定账号 ID 上界分页。`DecisionEngine.evaluateBatch` 用窗口指标匹配近 7 天活跃至少两日且近 30 天无支付的账号，再应用活动规则和触达资格。写事务校验并续约执行租约，复核账号及支付事实后创建当页任务。去重键为执行 ID 与用户 ID。执行异常或 10 分钟租约超时后重新扫描，耗尽三次重试后进入 FAILED。
+到期活动的首个账号页可用后，`CampaignSelectionJob` 用版本条件推进计划槽，并同事务生成唯一的 `campaign_execution`。领取 PENDING 后按固定账号 ID 上界分页。`DecisionEngine.evaluateBatch` 用窗口指标匹配近 7 天活跃至少两日且近 30 天无支付的账号，再应用活动规则和触达资格。写事务校验并续约执行租约，复核账号，并以执行当天的窗口复核支付。去重键为执行 ID 与用户 ID。
 
-预览共享窗口读取、召回谓词、规则比较及支付事实检查。站点基线需要候选指标齐备。实际触达还取决于活动状态、用户偏好与发送频控。支付在最终查询之后提交时仍有竞争窗口，已提交且可见的支付由复核排除。
+首个账号页不可用时保留待触发的计划槽。执行中发现任一页的账号缺少完整有效指标时，原执行退回 PENDING，保留重试次数并记录原因。下次从第一页恢复，已提交的页由执行与用户去重键保护。全轮完成后进入 DONE。基础设施异常或 10 分钟租约过期继续使用既有失败重试，耗尽三次重试后进入 FAILED。
+
+预览共享窗口读取、时效判断、召回谓词、规则比较及支付事实检查。预览遇到不可用页时返回空预估数和提示。站点基线需要候选指标齐备。实际触达还取决于活动状态、用户偏好与发送频控。支付在最终查询之后提交时仍有竞争窗口，已提交且可见的支付由复核排除。
 
 ### DELAYED
 
@@ -194,15 +204,25 @@ EVENT 的指标规则在运行时返回不匹配。运营确认后，可将规�
 
 ### XXL-JOB Admin 配置
 
-1. 在 **执行器管理** 将上述三个任务绑定到只含一个固定实例地址的执行器组。单实例环境可使用 `pulseflow-executor`。多副本环境可为指标和圈选单独配置一个手动注册的执行器组，这三个 Handler 指向同一固定执行器地址，其他调度按原组管理。Admin 和 Java 执行器采用同一业务时区。
-2. 在 **任务管理** 查找三个 Bean Handler，各保留一条启用配置。先停止旧调度并等任务退出。调度类型选 **CRON** 并填写上表表达式，路由选 **FIRST**，阻塞处理选 **单机串行**（`SERIAL_EXECUTION`）。定时参数留空。日任务的错过策略可设为 **立即执行一次**，窗口和圈选使用 **忽略**。首轮手工校验后再启动。
+1. 在 **执行器管理** 将上述三个任务绑定到只含一个固定实例地址的执行器组。单实例环境可使用 `pulseflow-executor`。多副本环境可为指标和圈选单独配置一个手动注册的执行器组，这三个 Handler 指向同一固定执行器地址，其他调度按原组管理。Admin 和 Java 执行器采用同一业务时区并同步时钟。
+2. 在 **任务管理** 查找三个 Bean Handler，各保留一条启用配置。先停止旧调度并等任务退出。调度类型选 **CRON** 并填写上表表达式，路由选 **FIRST**，阻塞处理选 **单机串行**（`SERIAL_EXECUTION`）。定时参数留空。建议使用以下失败重试和错过调度配置，首轮手工校验后再启动。
+
+   | Handler | 失败重试次数 | 错过调度 |
+   |---|---|---|
+   | `dailyMetricJob` | 2 | 立即执行一次（`FIRE_ONCE_NOW`） |
+   | `windowMetricJob` | 1 | 忽略（`DO_NOTHING`），等待下一轮 |
+   | `campaignSelectionJob` | 1 | 忽略（`DO_NOTHING`），下一轮处理到期计划槽 |
+
 3. 单机串行作用于接收实例中同一 Job ID 的任务队列，FIRST 路由取地址列表的首项。固定路由和单地址是这三项任务避免重叠的部署前提。切换地址前停止触发并等旧实例退出。多实例自动注册、多个活动 Job ID 或向不同节点手动触发会绕过此前提。 [XXL-JOB 阻塞策略](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-core/src/main/java/com/xxl/job/core/enums/ExecutorBlockStrategyEnum.java) [FIRST 路由实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/core/route/strategy/ExecutorRouteFirst.java)
-4. 在 **任务日志** 核查首次日汇总、窗口同步和圈选的执行结果。也可在 Admin 的独立数据库读取实际配置，确认每个 Handler 只有一条启用记录且地址列表只有一个目标。若仍有历史 `tagRecalcJob`，继续使用原下线说明。 [历史任务下线 SQL](operations/retire-tag-recalc-xxl.sql)
+4. 在 Admin 配置 SMTP（`spring.mail.*`），为三个任务填写值班告警邮箱，并在测试环境验证失败日志和邮件。Admin 可在重试期间发送失败告警。日指标未就绪导致的窗口跳过和指标超龄导致的圈选暂停属于业务等待，可通过执行日志、`user_metric_job_day` 和抽样的 `calculated_at` 核验。 [失败监控实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/core/thread/JobFailMonitorHelper.java) [邮件告警实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/core/alarm/impl/EmailJobAlarm.java)
+5. 重试耗尽时，先在 **任务日志** 查看调度和执行错误并修复依赖。日汇总失败时，以空参数执行一次 `dailyMetricJob`，确认业务日期更新后执行 `windowMetricJob`。窗口任务单独失败时，日汇总就绪后补跑窗口任务即可。确认样本窗口有完整且未超龄的三个指标后，等待下一分钟或手动执行一次 `campaignSelectionJob`。逐活动的 PENDING 实例由原执行机制恢复。人工补跑沿用同一 Job ID 和固定地址。
+6. 在 Admin 的独立数据库核查每个 Handler 只有一条启用记录且地址列表只有一个目标。若仍有历史 `tagRecalcJob`，继续使用原下线说明。 [历史任务下线 SQL](operations/retire-tag-recalc-xxl.sql)
 
    ```sql
    SELECT j.id, g.app_name, g.address_type, g.address_list, j.executor_handler,
           j.schedule_type, j.schedule_conf, j.executor_param, j.executor_route_strategy,
-          j.executor_block_strategy, j.misfire_strategy, j.trigger_status
+          j.executor_block_strategy, j.misfire_strategy, j.executor_fail_retry_count,
+          j.alarm_email, j.trigger_status
    FROM xxl_job_info j JOIN xxl_job_group g ON g.id = j.job_group
    WHERE j.glue_type = 'BEAN'
      AND j.executor_handler IN ('dailyMetricJob', 'windowMetricJob', 'campaignSelectionJob')
@@ -211,6 +231,6 @@ EVENT 的指标规则在运行时返回不匹配。运营确认后，可将规�
 
 ## 验证范围
 
-本次通过 Java 多模块构建、59 项定向单元测试和 16 项 MySQL、Redis、Kafka 集成用例，涵盖从 V11 迁移到 V12、批量读写及回源、日重算、迟到事件、跨日、支付复核、延迟任务与补偿重试。控制台 TypeScript 类型检查和 7 项单测通过，Functional 归属与结果校验的 9 项离线用例通过。
+时效调整通过 Java 多模块构建、31 项定向单测、11 项 MySQL、Redis、Kafka 集成用例和 9 项 Functional 离线用例。覆盖日汇总就绪检查、跨日读取、Redis 与 MySQL 时效一致性、回填期限、后续分页暂停恢复以及支付复核、补偿和延迟触达。V12 及原链路的验证见 [PR #26 记录](https://github.com/kkaaakk/PulseFlow/pull/26)。
 
-线上规则清单、目标 Admin 配置、生产 MySQL 迁移耗时与高水位下的窗口计算成本在部署环境核验。本次未执行全部后端用例、完整 Functional Replay 或容量压测。上一轮营销主链路的历史验收见 [PR #25 合并评审](validation/pr25-final-review.md)。
+目标 Admin 配置、SMTP 告警和规模化窗口刷新仍需在目标环境核验。本地验证采用定向用例，完整 Functional Replay 和容量压测未执行。上一轮营销主链路的历史验收见 [PR #25 合并评审](validation/pr25-final-review.md)。

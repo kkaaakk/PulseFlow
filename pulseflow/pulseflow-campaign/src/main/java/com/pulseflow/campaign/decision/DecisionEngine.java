@@ -143,10 +143,10 @@ public class DecisionEngine {
     }
 
     private List<Long> matchWindowAudience(List<Long> userIds, List<CampaignRule> rules, LocalDateTime now) {
-        Map<Long, Map<String, BigDecimal>> snapshots = profileService.readCurrentWindowMetrics(userIds, now);
+        Map<Long, Map<String, BigDecimal>> snapshots = profileService.requireWindowMetrics(userIds, now);
         return userIds.stream().filter(userId -> {
             Map<String, BigDecimal> metrics = snapshots.get(userId);
-            return metrics != null && metrics.get(BehaviorWindow.ACTIVE_DAYS)
+            return metrics.get(BehaviorWindow.ACTIVE_DAYS)
                             .compareTo(BigDecimal.valueOf(2)) >= 0
                     && metrics.get(BehaviorWindow.ORDER_COUNT).signum() == 0
                     && allRulesMatched(rules, userId, Map.of(), metrics);

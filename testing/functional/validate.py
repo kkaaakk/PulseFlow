@@ -1120,8 +1120,9 @@ def validate_redis(args: argparse.Namespace, manifest: dict[str, Any], checks: l
     user_sql = ", ".join(str(int(user_id)) for user_id in sample_users)
     until = sql_literal((datetime.now().date() + timedelta(days=1)).isoformat())
     metrics = {"active_days_7d", "order_count_30d", "spend_30d"}
+    expected_fields = metrics | {"calculated_at"}
     query = (
-        "SELECT user_id, metric_type, metric_value FROM user_behavior_summary "
+        "SELECT user_id, metric_type, metric_value, calculated_at FROM user_behavior_summary "
         f"WHERE user_id IN ({user_sql}) AND window_end = {until} "
         "AND metric_type IN ('active_days_7d','order_count_30d','spend_30d')"
     )
@@ -1133,10 +1134,13 @@ def validate_redis(args: argparse.Namespace, manifest: dict[str, Any], checks: l
         return "PASS"
 
     expected: dict[str, dict[str, str]] = defaultdict(dict)
-    for user_id, metric, value in rows:
-        expected[user_id][metric] = value
     actual = {}
     matches = True
+    for user_id, metric, value, calculated_at in rows:
+        snapshot = expected[user_id]
+        snapshot[metric] = value
+        if snapshot.setdefault("calculated_at", calculated_at) != calculated_at:
+            matches = False
     for user_id, snapshot in expected.items():
         key = f"user:window:{user_id}"
         fields, hash_error = redis_hash(args, key)
@@ -1148,10 +1152,13 @@ def validate_redis(args: argparse.Namespace, manifest: dict[str, Any], checks: l
         ttl = int(expiry[0]) if expiry else -2
         actual[user_id] = {"fields": fields, "ttlSeconds": ttl}
         try:
-            matches = (matches and ttl >= 0 and fields is not None
-                       and fields.keys() == snapshot.keys() == metrics
-                       and all(Decimal(fields[name]) == Decimal(snapshot[name]) for name in metrics))
-        except InvalidOperation:
+            matches = (
+                matches and ttl >= 0 and fields is not None
+                and fields.keys() == snapshot.keys() == expected_fields
+                and datetime.fromisoformat(fields["calculated_at"]) == datetime.fromisoformat(snapshot["calculated_at"])
+                and all(Decimal(fields[name]) == Decimal(snapshot[name]) for name in metrics)
+            )
+        except (InvalidOperation, ValueError):
             matches = False
     status = "PASS" if matches else "FAIL"
     add_check(checks, "redis-window-values", "Redis", description, status, expected=dict(expected), actual=actual)

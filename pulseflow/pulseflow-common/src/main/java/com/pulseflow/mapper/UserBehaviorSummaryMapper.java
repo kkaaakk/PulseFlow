@@ -79,30 +79,30 @@ public interface UserBehaviorSummaryMapper extends BaseMapper<UserBehaviorSummar
 
     @Select("""
             <script>
-            SELECT user_id, metric_type, metric_value
-            FROM user_behavior_summary
-            WHERE user_id IN
+            SELECT user_id, metric_type, metric_value, calculated_at
+            FROM (
+                SELECT user_id, metric_type, metric_value, calculated_at,
+                       COUNT(*) OVER (PARTITION BY user_id, calculated_at) AS metric_count
+                FROM user_behavior_summary
+                WHERE user_id IN
             """ + USER_IDS + """
-              AND calculated_at >= #{today} AND calculated_at &lt; #{until} AND window_end = #{until}
-              AND ((metric_type = 'active_days_7d' AND window_start = #{activityStart})
-                OR (metric_type IN ('order_count_30d', 'spend_30d') AND window_start = #{purchaseStart}))
+                  AND calculated_at >= #{earliest} AND calculated_at &lt;= #{now}
+                  AND metric_value IS NOT NULL
+                  AND window_end = DATE_ADD(DATE(calculated_at), INTERVAL 1 DAY)
+                  AND ((metric_type = 'active_days_7d'
+                        AND window_start = DATE_SUB(DATE(calculated_at), INTERVAL 6 DAY))
+                    OR (metric_type IN ('order_count_30d', 'spend_30d')
+                        AND window_start = DATE_SUB(DATE(calculated_at), INTERVAL 29 DAY)))
+            ) valid WHERE metric_count = 3
             </script>
             """)
-    List<UserBehaviorSummary> selectCurrentWindows(@Param("userIds") List<Long> userIds,
-                                                   @Param("today") LocalDateTime today,
-                                                   @Param("until") LocalDateTime until,
-                                                   @Param("activityStart") LocalDateTime activityStart,
-                                                   @Param("purchaseStart") LocalDateTime purchaseStart);
+    List<UserBehaviorSummary> selectFreshWindows(@Param("userIds") List<Long> userIds,
+                                                 @Param("earliest") LocalDateTime earliest,
+                                                 @Param("now") LocalDateTime now);
 
     @Insert("""
             INSERT INTO user_metric_job_day (job_name, business_date) VALUES ('windowMetricJob', #{today})
             ON DUPLICATE KEY UPDATE business_date = GREATEST(business_date, VALUES(business_date))
             """)
     void markReady(LocalDate today);
-
-    @Select("""
-            SELECT EXISTS (SELECT 1 FROM user_metric_job_day
-                WHERE job_name = 'windowMetricJob' AND business_date = #{today})
-            """)
-    boolean isReady(LocalDate today);
 }

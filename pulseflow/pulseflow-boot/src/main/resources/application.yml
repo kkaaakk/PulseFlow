@@ -106,6 +106,7 @@ logging:
 pulseflow:
   metrics:
     window-cache-ttl-seconds: ${PULSEFLOW_WINDOW_CACHE_TTL_SECONDS:600}
+    window-max-age-seconds: ${PULSEFLOW_WINDOW_MAX_AGE_SECONDS:900}
   events:
     # Only a trusted backend may hold this token. Empty disables marketing promotion.
     trusted-source-token: ${PULSEFLOW_EVENTS_TRUSTED_SOURCE_TOKEN:}

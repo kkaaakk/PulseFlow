@@ -68,7 +68,7 @@ Kafka 原始事件
 
 `DailyMetricJob` 每天覆盖重算最近 29 个已结束自然日。`WindowMetricJob` 每 5 分钟按账号主键分页合成历史日指标和今日小时指标，支付订单数用原始支付事实去重。每批用户的三个指标一起提交到 `user_behavior_summary`，成功提交后用 Redisson `RBatch` 写入 Hash 并设置 TTL。
 
-`ProfileService` 批量读 Redis，将缺失或不完整的用户一起回源 MySQL，并回填已计算完整的结果。零值显式保存。Redis 键最迟在自然日结束时过期，MySQL 只返回目标自然日的完整窗口。日汇总和首轮窗口计算完成后，定时圈选才推进活动槽。指标、迁移与调度见 [主业务架构与部署](docs/marketing-core-convergence.md)。
+`ProfileService` 批量读取 Redis，将缺失、不完整或超龄的用户一起回源 MySQL，并按原始 `calculated_at` 回填。零值显式保存。窗口结果默认在计算后 15 分钟内有效，可以跨业务零点。Redis 同时受自身 TTL 和计算时间限制。窗口计算等待当天日汇总完成，定时圈选按各页的指标时效推进。指标、迁移与调度见 [主业务架构与部署](docs/marketing-core-convergence.md)。
 
 ---
 
@@ -144,7 +144,7 @@ CampaignSelectionJob
 流程：
 
 ```text
-确认当天窗口就绪，扫描到期 ACTIVE + SCHEDULED Campaign
+扫描到期 ACTIVE + SCHEDULED Campaign，检查首个账号页的窗口时效
   ↓
 同事务推进 next_trigger_at + version 并创建 campaign_execution(PENDING)
   ↓
@@ -183,7 +183,7 @@ execution DONE
   → 向上抛
 ```
 
-事件触发场景由 `EventConsumer` 将基础设施失败转成 `EVENT_REPLAY` 补偿；定时场景则由 `CampaignSelectionJob` 将 execution 重新置为待重试状态。
+事件触发场景由 `EventConsumer` 将基础设施失败转成 `EVENT_REPLAY` 补偿。定时场景由 `CampaignSelectionJob` 将 execution 置为待重试状态。若发现窗口页缺失或超龄，则保留原执行为 PENDING 并等待窗口恢复，重试次数保留原值。
 
 ---
 
