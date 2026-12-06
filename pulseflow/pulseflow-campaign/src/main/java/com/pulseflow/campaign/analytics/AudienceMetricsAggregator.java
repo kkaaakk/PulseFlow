@@ -24,43 +24,47 @@ public class AudienceMetricsAggregator {
     private final ProfileService profileService;
 
     public AudienceMetrics aggregate(CampaignDsl dsl) {
-        LocalDateTime now = LocalDateTime.now();
         List<Long> candidates = preview.enabledCandidateIds();
-        List<Long> matched = preview.match(dsl, candidates, now);
+        List<Long> matched = preview.match(dsl, candidates);
         if (matched.isEmpty()) return AudienceMetrics.builder().audienceCount(0).build();
 
-        Totals audience = summarize(matched, now);
-        Totals baseline = summarize(candidates, now);
-        return AudienceMetrics.builder()
-                .audienceCount(matched.size())
-                .activeRate7d(average(BigDecimal.valueOf(audience.active()), matched.size(), 4))
-                .averageSpend30d(average(audience.spend(), matched.size(), 2))
-                .averageOrderCount30d(average(audience.orders(), matched.size(), 2))
-                .baseline(Map.of(
-                        "activeRate7d", average(BigDecimal.valueOf(baseline.active()), candidates.size(), 4),
-                        "averageSpend30d", average(baseline.spend(), candidates.size(), 2),
-                        "averageOrderCount30d", average(baseline.orders(), candidates.size(), 2)))
-                .build();
+        Totals audience = summarize(matched);
+        Totals baseline = summarize(candidates);
+        AudienceMetrics.AudienceMetricsBuilder result = AudienceMetrics.builder().audienceCount(matched.size());
+        if (audience.measured() == matched.size()) {
+            result.activeRate7d(average(BigDecimal.valueOf(audience.active()), matched.size(), 4))
+                    .averageSpend30d(average(audience.spend(), matched.size(), 2))
+                    .averageOrderCount30d(average(audience.orders(), matched.size(), 2));
+        }
+        if (baseline.measured() == candidates.size()) {
+            result.baseline(Map.of(
+                    "activeRate7d", average(BigDecimal.valueOf(baseline.active()), candidates.size(), 4),
+                    "averageSpend30d", average(baseline.spend(), candidates.size(), 2),
+                    "averageOrderCount30d", average(baseline.orders(), candidates.size(), 2)));
+        }
+        return result.build();
     }
 
-    private Totals summarize(List<Long> userIds, LocalDateTime now) {
+    private Totals summarize(List<Long> userIds) {
         int active = 0;
+        int measured = 0;
         BigDecimal orders = BigDecimal.ZERO;
         BigDecimal spend = BigDecimal.ZERO;
         for (int offset = 0; offset < userIds.size(); offset += PAGE_SIZE) {
             List<Long> page = userIds.subList(offset, Math.min(offset + PAGE_SIZE, userIds.size()));
-            for (var metrics : profileService.readCurrentWindowMetrics(page, now).values()) {
-                if (metrics.getOrDefault(BehaviorWindow.ACTIVE_DAYS, BigDecimal.ZERO).signum() > 0) active++;
-                orders = orders.add(metrics.getOrDefault(BehaviorWindow.ORDER_COUNT, BigDecimal.ZERO));
-                spend = spend.add(metrics.getOrDefault(BehaviorWindow.SPEND, BigDecimal.ZERO));
+            for (var metrics : profileService.readCurrentWindowMetrics(page, LocalDateTime.now()).values()) {
+                measured++;
+                if (metrics.get(BehaviorWindow.ACTIVE_DAYS).signum() > 0) active++;
+                orders = orders.add(metrics.get(BehaviorWindow.ORDER_COUNT));
+                spend = spend.add(metrics.get(BehaviorWindow.SPEND));
             }
         }
-        return new Totals(active, orders, spend);
+        return new Totals(measured, active, orders, spend);
     }
 
     private BigDecimal average(BigDecimal total, int size, int scale) {
         return total.divide(BigDecimal.valueOf(size), scale, RoundingMode.HALF_UP);
     }
 
-    private record Totals(int active, BigDecimal orders, BigDecimal spend) {}
+    private record Totals(int measured, int active, BigDecimal orders, BigDecimal spend) {}
 }

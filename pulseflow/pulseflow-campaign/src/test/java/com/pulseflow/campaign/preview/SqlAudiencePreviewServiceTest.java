@@ -10,6 +10,7 @@ import com.pulseflow.campaign.validation.CampaignFieldRegistry;
 import com.pulseflow.campaign.validation.DslToRuleConverter;
 import com.pulseflow.entity.UserProfile;
 import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.Test;
 
@@ -20,11 +21,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class SqlAudiencePreviewServiceTest {
-    /**
-     * 验证人群预估来自画像事实并携带数据版本。
-     */
     @Test
-    void returnsEstimatedAudienceAndDataVersionFromProfileFacts() {
+    void reportsUnavailableWindowsAndUsesTheSharedMatcherWhenTheyRecover() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), UserProfile.class);
         UserProfileMapper profiles = mock(UserProfileMapper.class);
         DecisionEngine decision = mock(DecisionEngine.class);
@@ -33,17 +31,23 @@ class SqlAudiencePreviewServiceTest {
         when(profiles.selectList(any())).thenReturn(List.of(
                 UserProfile.builder().userId(10L).status(1).build(),
                 UserProfile.builder().userId(11L).status(1).build()));
-        when(decision.matchScheduledAudience(eq(List.of(10L, 11L)), any(), any())).thenReturn(List.of(10L));
+        when(decision.matchScheduledAudience(eq(List.of(10L, 11L)), any(), any()))
+                .thenThrow(new WindowMetricsUnavailableException()).thenReturn(List.of(10L));
         CampaignDsl dsl = CampaignDsl.builder().audience(AudienceGroup.builder()
                 .logic("AND").conditions(List.of(AudienceCondition.builder()
                         .field("activeDays7d").operator("GTE").valueType("INTEGER").value(2).build()))
                 .build()).build();
 
-        AudiencePreviewResult result = new SqlAudiencePreviewService(
-                profiles, fields, new DslToRuleConverter(fields), decision).preview(dsl);
+        SqlAudiencePreviewService preview = new SqlAudiencePreviewService(
+                profiles, fields, new DslToRuleConverter(fields), decision);
+        AudiencePreviewResult pending = preview.preview(dsl);
+        assertThat(pending.getEstimatedCount()).isNull();
+        assertThat(pending.getWarnings()).anyMatch(warning -> warning.contains("incomplete or stale"));
+
+        AudiencePreviewResult result = preview.preview(dsl);
 
         assertThat(result.getEstimatedCount()).isEqualTo(1L);
-        assertThat(result.getDataVersion()).startsWith("profile-");
+        assertThat(result.getDataVersion()).startsWith("window-");
         assertThat(result.getWarnings()).isEmpty();
     }
 }

@@ -13,7 +13,7 @@ import java.util.List;
  *
  * <p>{@code calculationMode} tells the frontend whether the count is a real
  * count (SNAPSHOT) or an estimate (ESTIMATE). {@code dataVersion} identifies
- * the profile snapshot used.</p>
+ * the window used.</p>
  */
 @Data
 @Builder
@@ -21,7 +21,8 @@ import java.util.List;
 @AllArgsConstructor
 public class AudiencePreviewResult {
 
-    private long estimatedCount;
+    /** Null when the preview could not be computed. */
+    private Long estimatedCount;
     private LocalDateTime calculatedAt;
     private String dataVersion;
     /** SNAPSHOT (real count via SQL) or ESTIMATE (sampled). v1 always SNAPSHOT. */

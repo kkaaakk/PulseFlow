@@ -157,7 +157,7 @@ export const demoData = {
    */
   userDetail: (userId: number): UserDetail => {
     const user = userRows.find((row) => row.userId === userId) ?? userRows[0]
-    return { profile: { userId: user.userId, nickname: user.nickname, status: user.status, createdAt: at(60 * 24 * 90), updatedAt: at(18) }, realtimeMetrics: { todayViews: '42', cartCount: '2', lastActiveAt: user.lastActiveAt ?? '' }, realtimeSource: 'REDIS', realtimeAvailable: true, windowMetrics: { activeDays7d: user.activeDays7d, spend30d: user.spend30d, orderCount30d: user.orderCount30d }, tags: user.tags, recentEvents: page(eventRows.filter((event) => event.userId === user.userId), 1, 20) }
+    return { profile: { userId: user.userId, nickname: user.nickname, status: user.status, createdAt: at(60 * 24 * 90), updatedAt: at(18) }, lastActiveAt: user.lastActiveAt, todayViews: 42, windowMetrics: { activeDays7d: user.activeDays7d, spend30d: user.spend30d, orderCount30d: user.orderCount30d }, tags: user.tags, recentEvents: page(eventRows.filter((event) => event.userId === user.userId), 1, 20) }
   },
   /**
    * 按可选事件类型和用户 ID 筛选演示事件，并返回分页结果。

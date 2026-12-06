@@ -142,9 +142,9 @@ class CampaignDraftServiceTest {
         CampaignDraft draft = draftService.createDraft(
                 "req-refresh", 1024L, "refresh audience", dsl,
                 validator.validate(dsl), AudiencePreviewResult.builder()
-                        .estimatedCount(2).dataVersion("old-version").calculationMode("SNAPSHOT").build());
+                        .estimatedCount(2L).dataVersion("old-version").calculationMode("SNAPSHOT").build());
         when(previewService.preview(any(CampaignDsl.class))).thenReturn(
-                AudiencePreviewResult.builder().estimatedCount(9)
+                AudiencePreviewResult.builder().estimatedCount(9L)
                         .dataVersion("new-version").calculationMode("SNAPSHOT").build());
 
         CampaignDraftService.DraftUpdateResult refreshed =

@@ -6,7 +6,6 @@ import com.pulseflow.campaign.delivery.DeliveryService;
 import com.pulseflow.common.dto.DeliveryTaskDto;
 import com.pulseflow.common.enums.CampaignStatus;
 import com.pulseflow.common.enums.TriggerType;
-import com.pulseflow.common.exception.PulseFlowException;
 import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.common.util.CartEvent;
 import com.pulseflow.common.util.DedupKeyUtil;
@@ -22,7 +21,6 @@ import com.pulseflow.profile.service.ProfileService;
 import com.pulseflow.profile.service.UserPreferenceService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -53,12 +51,10 @@ public class DecisionEngine {
     /**
      * Evaluate an event against matching active campaigns.
      * Handles both EVENT (immediate) and DELAYED (scheduled) trigger types.
-     * Called from EventConsumer Phase 3.
+     * Called after event persistence commits and by EVENT_REPLAY.
      *
      * <p><b>异常传播契约</b>：业务跳过（规则不匹配、预过滤不通过、dedup 命中）
-     * 在内部消化；基础设施异常（DB / Redis / Kafka 调用失败）必须向外抛——
-     * 否则 EventConsumer 会认为 Phase 3 成功，不写补偿任务，导致决策丢失。
-     * 这与简历亮点"Redis/决策失败后补偿恢复"直接相关。</p>
+     * 在内部处理，基础设施异常向外传播以触发补偿。</p>
      */
     @Transactional
     public void evaluate(Map<String, Object> eventMap) {
@@ -74,46 +70,20 @@ public class DecisionEngine {
                         .apply("FIND_IN_SET({0}, event_types) > 0", eventType));
 
         for (Campaign campaign : immediateCampaigns) {
-            try {
-                if (!inActiveWindow(campaign)) continue;
-
-                List<CampaignRule> rules = loadRules(campaign.getId());
-                if (allRulesMatched(rules, userId, eventMap, null)) {
-                    // Quick pre-filter: DND / unsubscribed / already converted.
-                    if (!userPreferenceService.canDeliver(
-                            userId, campaign.getId(), campaign.getChannel())) {
-                        continue;
-                    }
-
-                    String dedupKey = DedupKeyUtil.forEvent(campaign.getId(), userId, eventId);
-
-                    DeliveryTaskDto dto = DeliveryTaskDto.builder()
-                            .campaignId(campaign.getId())
-                            .userId(userId)
-                            .dedupKey(dedupKey)
-                            .triggerEventId(eventId)
-                            .channel(campaign.getChannel())
-                            .messageContent(campaign.getMessageTemplate())
-                            .createdAt(LocalDateTime.now())
-                            .build();
-
-                    deliveryService.createDeliveryTask(dto);
-                    log.info("EVENT rule matched: campaign={}, userId={}, eventId={}",
-                            campaign.getId(), userId, eventId);
-                }
-            } catch (Exception e) {
-                // 业务异常（dedup 命中 / 应用层 PulseFlowException）记录后继续下一个活动；
-                // 基础设施异常（DB/Redis/Kafka 失败，典型如 DataAccessException、
-                // RedisException、KafkaException）必须 re-throw，让 EventConsumer 写补偿任务。
-                if (isBusinessException(e)) {
-                    log.info("Decision evaluation skipped for campaign {}: {}",
-                            campaign.getId(), e.getMessage());
-                    continue;
-                }
-                log.error("Decision evaluation infrastructure failure for campaign {}: {}",
-                        campaign.getId(), e.getMessage(), e);
-                throw e;
+            if (!inActiveWindow(campaign)
+                    || !allRulesMatched(loadRules(campaign.getId()), userId, eventMap, null)
+                    || !userPreferenceService.canDeliver(userId, campaign.getId(), campaign.getChannel())) {
+                continue;
             }
+            DeliveryTaskDto dto = DeliveryTaskDto.builder()
+                    .campaignId(campaign.getId()).userId(userId)
+                    .dedupKey(DedupKeyUtil.forEvent(campaign.getId(), userId, eventId))
+                    .triggerEventId(eventId).channel(campaign.getChannel())
+                    .messageContent(campaign.getMessageTemplate()).createdAt(LocalDateTime.now())
+                    .build();
+            deliveryService.createDeliveryTask(dto);
+            log.info("EVENT rule matched: campaign={}, userId={}, eventId={}",
+                    campaign.getId(), userId, eventId);
         }
 
         if (!"ADD_CART".equals(eventType)) return;
@@ -128,56 +98,30 @@ public class DecisionEngine {
                         .apply("FIND_IN_SET({0}, event_types) > 0", eventType));
 
         for (Campaign campaign : delayedCampaigns) {
-            try {
-                if (!inActiveWindow(campaign)) continue;
+            if (!inActiveWindow(campaign)) continue;
 
-                String cartItemId = CartEvent.itemId(getProperties(eventMap));
-                if (cartItemId == null) {
-                    log.warn("DELAYED campaign {} matched event {} but no cartItemId in properties, skip",
-                            campaign.getId(), eventId);
-                    continue;
-                }
-
-                int delaySeconds = campaign.getDelaySeconds() != null ? campaign.getDelaySeconds() : 0;
-                if (delaySeconds <= 0) {
-                    log.warn("DELAYED campaign {} has non-positive delay_seconds, skip", campaign.getId());
-                    continue;
-                }
-
-                String taskId = DedupKeyUtil.forDelayed(
-                        campaign.getId(), userId, cartItemId, eventId);
-                String time = (String) eventMap.get("effectiveEventTime");
-                LocalDateTime addedAt = time == null ? LocalDateTime.now()
-                        : LocalDateTime.parse(time.replace(' ', 'T'));
-                long executeAtMillis = addedAt.plusSeconds(delaySeconds)
-                        .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
-
-                delayedTaskManager.addDelayedTask(DELAYED_TASK_TYPE, taskId, executeAtMillis);
-                log.info("DELAYED task scheduled: campaign={}, userId={}, cartItemId={}, executeAt={}",
-                        campaign.getId(), userId, cartItemId, executeAtMillis);
-            } catch (Exception e) {
-                if (isBusinessException(e)) {
-                    log.info("Delayed scheduling skipped for campaign {}: {}",
-                            campaign.getId(), e.getMessage());
-                    continue;
-                }
-                log.error("Delayed scheduling infrastructure failure for campaign {}: {}",
-                        campaign.getId(), e.getMessage(), e);
-                throw e;
+            String cartItemId = CartEvent.itemId(getProperties(eventMap));
+            if (cartItemId == null) {
+                log.warn("DELAYED campaign {} matched event {} but no cartItemId in properties",
+                        campaign.getId(), eventId);
+                continue;
             }
-        }
-    }
 
-    /**
-     * 判断异常是否为业务可跳过类型。
-     * - DuplicateKeyException：dedup_key 命中，幂等跳过
-     * - PulseFlowException：应用层业务异常
-     * 其余视为基础设施异常（DB/Redis/Kafka 故障），必须抛出触发补偿。
-     */
-    private boolean isBusinessException(Exception e) {
-        return e instanceof DuplicateKeyException
-                || e instanceof PulseFlowException
-                || e instanceof IllegalArgumentException;
+            int delaySeconds = campaign.getDelaySeconds() != null ? campaign.getDelaySeconds() : 0;
+            if (delaySeconds <= 0) {
+                log.warn("DELAYED campaign {} has non-positive delay_seconds", campaign.getId());
+                continue;
+            }
+
+            String taskId = DedupKeyUtil.forDelayed(campaign.getId(), userId, cartItemId, eventId);
+            String time = (String) eventMap.get("effectiveEventTime");
+            LocalDateTime addedAt = time == null ? LocalDateTime.now() : LocalDateTime.parse(time.replace(' ', 'T'));
+            long executeAtMillis = addedAt.plusSeconds(delaySeconds)
+                    .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            delayedTaskManager.addDelayedTask(DELAYED_TASK_TYPE, taskId, executeAtMillis);
+            log.info("DELAYED task scheduled: campaign={}, userId={}, cartItemId={}, executeAt={}",
+                    campaign.getId(), userId, cartItemId, executeAtMillis);
+        }
     }
 
     /** Select a page outside a transaction, then fence its short write against the current lease. */
@@ -199,12 +143,12 @@ public class DecisionEngine {
     }
 
     private List<Long> matchWindowAudience(List<Long> userIds, List<CampaignRule> rules, LocalDateTime now) {
-        Map<Long, Map<String, BigDecimal>> snapshots = profileService.readCurrentWindowMetrics(userIds, now);
+        Map<Long, Map<String, BigDecimal>> snapshots = profileService.requireWindowMetrics(userIds, now);
         return userIds.stream().filter(userId -> {
-            Map<String, BigDecimal> metrics = snapshots.getOrDefault(userId, Map.of());
-            return metrics.getOrDefault(BehaviorWindow.ACTIVE_DAYS, BigDecimal.ZERO)
+            Map<String, BigDecimal> metrics = snapshots.get(userId);
+            return metrics.get(BehaviorWindow.ACTIVE_DAYS)
                             .compareTo(BigDecimal.valueOf(2)) >= 0
-                    && metrics.getOrDefault(BehaviorWindow.ORDER_COUNT, BigDecimal.ZERO).signum() == 0
+                    && metrics.get(BehaviorWindow.ORDER_COUNT).signum() == 0
                     && allRulesMatched(rules, userId, Map.of(), metrics);
         }).toList();
     }
@@ -265,7 +209,7 @@ public class DecisionEngine {
         if (config == null) return false;
         String ruleType = rule.getRuleType();
         String operator = String.valueOf(config.get("operator"));
-        if ("PROFILE".equals(ruleType) && config.get("tagName") != null) {
+        if ("PROFILE".equals(ruleType) && config.get("tagName") != null && !config.containsKey("metricType")) {
             if (!(config.get("tagName") instanceof String tagName) || tagName.isBlank()) return false;
             String value = String.valueOf(config.get("value"));
             if ("EQ".equals(operator) && !"1".equals(value) && !"0".equals(value)) return false;
@@ -274,6 +218,11 @@ public class DecisionEngine {
         }
         if (("PROFILE".equals(ruleType) || "FREQUENCY".equals(ruleType))
                 && config.get("metricType") instanceof String metricType) {
+            String type = BehaviorWindow.ruleMetricType(metricType);
+            if (windowMetrics == null || config.containsKey("tagName") || !BehaviorWindow.METRIC_TYPES.contains(type)) {
+                log.debug("Unsupported metric {} for rule {}", metricType, rule.getId());
+                return false;
+            }
             BigDecimal threshold;
             try {
                 threshold = new BigDecimal(String.valueOf(config.get("threshold")));
@@ -281,24 +230,20 @@ public class DecisionEngine {
                 log.warn("Invalid metric threshold for rule {}", rule.getId());
                 return false;
             }
-            String type = ProfileService.ruleMetricType(metricType);
-            BigDecimal value = windowMetrics != null && ProfileService.isCurrentMetric(type)
-                    ? windowMetrics.getOrDefault(type, BigDecimal.ZERO)
-                    : profileService.getRuleMetric(userId, type);
-            return compare(value, operator, threshold);
+            return compare(windowMetrics.get(type), operator, threshold);
         }
         if ("EVENT".equals(ruleType)) {
-            return config.get("propertyKey") instanceof String propKey && !propKey.isBlank()
+            return windowMetrics == null && config.get("propertyKey") instanceof String propKey && !propKey.isBlank()
                     && config.containsKey("propertyValue")
                     && String.valueOf(config.get("propertyValue"))
                     .equals(String.valueOf(getProperties(eventMap).get(propKey)));
         }
-        // Keep the extension behavior for unknown legacy rule types, but do not broaden known rules.
-        return !"PROFILE".equals(ruleType) && !"FREQUENCY".equals(ruleType);
+        return false;
     }
 
     private boolean compare(BigDecimal left, String operator, BigDecimal right) {
-        int result = (left == null ? BigDecimal.ZERO : left).compareTo(right);
+        if (left == null) return false;
+        int result = left.compareTo(right);
         return switch (operator) {
             case "GT" -> result > 0;
             case "LT" -> result < 0;

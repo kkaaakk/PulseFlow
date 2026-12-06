@@ -134,11 +134,38 @@ class DeliveryTaskMigrationIT {
                 INSERT INTO attribution_task(target_event_id,user_id,target_event_type,target_event_time,grace_until)
                 VALUES ('order-a',10,'ORDER_PAID',NOW(),NOW()), ('order-b',10,'ORDER_PAID',NOW(),NOW())
                 """);
-        assertThat(flyway(null).migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(flyway("11").migrate().migrationsExecuted).isEqualTo(1);
         assertThat(n("SELECT COUNT(*) FROM attribution_task WHERE paid_order_id IS NULL")).isEqualTo(2);
         assertThat(n("SELECT COUNT(*) FROM user_event WHERE cart_cancelled=1 AND cart_item_id='sku-a'")).isEqualTo(2);
-        assertThat(flyway(null).migrate().migrationsExecuted).isZero();
-        flyway(null).validate();
+        assertThat(flyway("11").migrate().migrationsExecuted).isZero();
+        flyway("11").validate();
+    }
+
+    @Test
+    void v12KeepsLatestValidPerMetricAndRejectsNewDuplicates() {
+        flyway("11").migrate();
+        jdbc.execute("""
+                INSERT INTO user_behavior_summary(user_id,metric_type,metric_value,calculated_at,window_start,window_end)
+                VALUES (10,'active_days_7d',4,'2026-10-02 00:05','2026-09-26','2026-10-03'),
+                       (10,'active_days_7d',3,'2026-10-03 00:05','2026-09-27','2026-10-04'),
+                       (10,'active_days_7d',2,'2026-10-03 00:10','2026-09-27','2026-10-04'),
+                       (10,'active_days_7d',99,'2026-10-03 00:15',NULL,NULL),
+                       (10,'search_1h',22,'2026-10-02 00:00',NULL,NULL),
+                       (10,'search_1h',23,'2026-10-03 00:00',NULL,NULL),
+                       (11,'active_days_7d',0,'2026-10-03 00:10','2026-09-27','2026-10-04')
+                """);
+        assertThat(flyway("12").migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(n("SELECT COUNT(*) FROM user_behavior_summary")).isEqualTo(3);
+        assertThat(n("SELECT metric_value FROM user_behavior_summary WHERE user_id=10 AND metric_type='active_days_7d'"))
+                .isEqualTo(2);
+        assertThat(n("SELECT metric_value FROM user_behavior_summary WHERE user_id=10 AND metric_type='search_1h'"))
+                .isEqualTo(23);
+        assertThat(n("SELECT COUNT(*) FROM user_metric_job_day")).isZero();
+        assertThatThrownBy(() -> jdbc.execute("""
+                INSERT INTO user_behavior_summary(user_id,metric_type,metric_value,calculated_at)
+                VALUES (10,'active_days_7d',5,'2026-10-04')
+                """)).isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        flyway("12").validate();
     }
 
 }

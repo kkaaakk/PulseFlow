@@ -12,8 +12,9 @@ import com.pulseflow.entity.CampaignExecution;
 import com.pulseflow.entity.UserProfile;
 import com.pulseflow.mapper.CampaignExecutionMapper;
 import com.pulseflow.mapper.CampaignMapper;
-import com.pulseflow.mapper.UserBehaviorSummaryMapper;
 import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.profile.service.ProfileService;
+import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
 import com.xxl.job.core.handler.annotation.XxlJob;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -34,7 +35,7 @@ public class CampaignSelectionJob {
     private final CampaignExecutionMapper campaignExecutionMapper;
     private final DecisionEngine decisionEngine;
     private final UserProfileMapper userProfileMapper;
-    private final UserBehaviorSummaryMapper behaviorSummaryMapper;
+    private final ProfileService profileService;
     private final TransactionTemplate transactionTemplate;
 
     private static final int PAGE_SIZE = 500;
@@ -53,11 +54,6 @@ public class CampaignSelectionJob {
         // Phase A: Create execution instances for due SCHEDULED campaigns
         LocalDateTime now = LocalDateTime.now();
         BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
-        if (!behaviorSummaryMapper.readyForRecall(window.activityStart(), window.today().atStartOfDay(),
-                now, window.endExclusive())) {
-            log.info("Deferring SCHEDULED campaigns until today's activity snapshot is available");
-            return;
-        }
         List<Campaign> activeScheduled = campaignMapper.selectList(
                 new LambdaQueryWrapper<Campaign>()
                         .eq(Campaign::getStatus, CampaignStatus.ACTIVE.name())
@@ -65,6 +61,21 @@ public class CampaignSelectionJob {
                         .le(Campaign::getNextTriggerAt, now)
                         .and(q -> q.isNull(Campaign::getStartTime).or().le(Campaign::getStartTime, now))
                         .and(q -> q.isNull(Campaign::getEndTime).or().ge(Campaign::getEndTime, now)));
+
+        // Keep due slots in place when the first page cannot be evaluated yet.
+        if (!activeScheduled.isEmpty()) {
+            Long highWatermark = userProfileMapper.selectHighWatermark();
+            if (highWatermark != null) {
+                try {
+                    profileService.requireWindowMetrics(
+                            selectUserPage(0, highWatermark).stream().map(UserProfile::getUserId).toList(),
+                            LocalDateTime.now());
+                } catch (WindowMetricsUnavailableException e) {
+                    log.info("Deferring SCHEDULED campaign slots: {}", e.getMessage());
+                    return;
+                }
+            }
+        }
 
         for (Campaign campaign : activeScheduled) {
             try {
@@ -205,14 +216,7 @@ public class CampaignSelectionJob {
                 Long highWatermark = userProfileMapper.selectHighWatermark();
                 long lastId = 0L;
                 while (highWatermark != null && lastId < highWatermark) {
-                    List<UserProfile> page = userProfileMapper.selectList(
-                            new LambdaQueryWrapper<UserProfile>()
-                                    .select(UserProfile::getId, UserProfile::getUserId)
-                                    .eq(UserProfile::getStatus, 1)
-                                    .gt(UserProfile::getId, lastId)
-                                    .le(UserProfile::getId, highWatermark)
-                                    .orderByAsc(UserProfile::getId)
-                                    .last("LIMIT " + PAGE_SIZE));
+                    List<UserProfile> page = selectUserPage(lastId, highWatermark);
                     if (page.isEmpty()) break;
 
                     // Ownership is checked and renewed inside the same transaction as the page insert.
@@ -230,6 +234,12 @@ public class CampaignSelectionJob {
             if (completed == 1) {
                 log.info("Campaign execution {} finished: scanned={} users", execution.getId(), scanned);
             }
+        } catch (WindowMetricsUnavailableException e) {
+            int deferred = campaignExecutionMapper.update(null, ownedAttempt(execution)
+                    .set(CampaignExecution::getStatus, ExecutionStatus.PENDING.name())
+                    .set(CampaignExecution::getStartedAt, null)
+                    .set(CampaignExecution::getLastError, e.getMessage()));
+            if (deferred == 1) log.info("Deferring campaign execution {}: {}", execution.getId(), e.getMessage());
         } catch (Exception e) {
             log.error("Campaign execution {} failed", execution.getId(), e);
             boolean exhausted = execution.getRetryCount() >= MAX_RETRIES;
@@ -241,6 +251,16 @@ public class CampaignSelectionJob {
                     .set(CampaignExecution::getFinishedAt, exhausted ? LocalDateTime.now() : null)
                     .set(CampaignExecution::getLastError, error.substring(0, Math.min(512, error.length()))));
         }
+    }
+
+    private List<UserProfile> selectUserPage(long lastId, long highWatermark) {
+        return userProfileMapper.selectList(new LambdaQueryWrapper<UserProfile>()
+                .select(UserProfile::getId, UserProfile::getUserId)
+                .eq(UserProfile::getStatus, 1)
+                .gt(UserProfile::getId, lastId)
+                .le(UserProfile::getId, highWatermark)
+                .orderByAsc(UserProfile::getId)
+                .last("LIMIT " + PAGE_SIZE));
     }
 
     private LambdaUpdateWrapper<CampaignExecution> ownedAttempt(CampaignExecution execution) {

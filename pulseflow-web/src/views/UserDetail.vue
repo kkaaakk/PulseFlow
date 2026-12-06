@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, ShoppingCart, View } from '@element-plus/icons-vue'
+import { ArrowLeft, View } from '@element-plus/icons-vue'
 
 import { getUser } from '@/api/users'
 import JsonDrawer from '@/components/JsonDrawer.vue'
@@ -18,7 +18,6 @@ const selectedEvent = ref<EventView>()
 const userId = computed(() => Number(route.params.id))
 const profile = computed(() => user.value?.profile)
 const initials = computed(() => (profile.value?.nickname || String(profile.value?.userId || 'U')).slice(0, 1))
-const realtime = computed(() => user.value?.realtimeMetrics ?? {})
 const windowMetrics = computed(() => user.value?.windowMetrics ?? {})
 
 /**
@@ -44,14 +43,13 @@ onMounted(load)
   <div v-if="loading" class="panel empty-state">正在加载 User 360…</div>
   <template v-else-if="user && profile">
     <div class="page-heading">
-      <div><button class="text-button" @click="router.push('/users')"><el-icon><ArrowLeft /></el-icon>返回 Users</button><div class="profile-summary" style="margin-top:16px"><span class="profile-avatar">{{ initials }}</span><div><h1 class="detail-title">{{ profile.nickname || `用户 #${profile.userId}` }}</h1><div class="profile-id">User ID #{{ profile.userId }} · 最近活跃 {{ formatDateTime(realtime.lastActiveAt) }}</div></div></div></div>
+      <div><button class="text-button" @click="router.push('/users')"><el-icon><ArrowLeft /></el-icon>返回 Users</button><div class="profile-summary" style="margin-top:16px"><span class="profile-avatar">{{ initials }}</span><div><h1 class="detail-title">{{ profile.nickname || `用户 #${profile.userId}` }}</h1><div class="profile-id">User ID #{{ profile.userId }} · 最近活跃 {{ formatDateTime(user.lastActiveAt) }}</div></div></div></div>
     </div>
 
     <section class="panel">
-      <div class="panel-header"><h2 class="panel-title">实时画像</h2><span class="panel-subtitle">来源：{{ user.realtimeSource }}<span v-if="!user.realtimeAvailable"> · Redis 不可用，已使用 MySQL fallback</span></span></div>
+      <div class="panel-header"><h2 class="panel-title">今日行为</h2></div>
       <div class="panel-body profile-sections">
-        <div class="profile-metric"><div class="profile-metric-label"><el-icon><View /></el-icon> 今日浏览</div><div class="profile-metric-value">{{ realtime.todayViews ?? '0' }}</div></div>
-        <div class="profile-metric"><div class="profile-metric-label"><el-icon><ShoppingCart /></el-icon> 购物车</div><div class="profile-metric-value">{{ realtime.cartCount ?? '0' }}</div></div>
+        <div class="profile-metric"><div class="profile-metric-label"><el-icon><View /></el-icon> 今日浏览</div><div class="profile-metric-value">{{ formatNumber(user.todayViews) }}</div></div>
       </div>
     </section>
 
@@ -63,15 +61,15 @@ onMounted(load)
       <div class="panel-body profile-sections">
         <div class="profile-metric">
           <div class="profile-metric-label">近 7 天活跃天数</div>
-          <div class="profile-metric-value">{{ formatNumber(Number(windowMetrics.activeDays7d ?? 0), 0) }} 天</div>
+          <div class="profile-metric-value">{{ windowMetrics.activeDays7d == null ? '—' : `${formatNumber(windowMetrics.activeDays7d)} 天` }}</div>
         </div>
         <div class="profile-metric">
           <div class="profile-metric-label">近 30 天支付订单</div>
-          <div class="profile-metric-value">{{ formatNumber(Number(windowMetrics.orderCount30d ?? 0), 0) }} 单</div>
+          <div class="profile-metric-value">{{ windowMetrics.orderCount30d == null ? '—' : `${formatNumber(windowMetrics.orderCount30d)} 单` }}</div>
         </div>
         <div class="profile-metric">
           <div class="profile-metric-label">近 30 天消费金额</div>
-          <div class="profile-metric-value">{{ formatCurrency(Number(windowMetrics.spend30d ?? 0)) }}</div>
+          <div class="profile-metric-value">{{ formatCurrency(windowMetrics.spend30d) }}</div>
         </div>
       </div>
     </section>

@@ -20,11 +20,19 @@ import com.pulseflow.job.handler.CampaignSelectionJob;
 import com.pulseflow.job.handler.CompensationJob;
 import com.pulseflow.job.handler.DailyMetricJob;
 import com.pulseflow.job.handler.WindowMetricJob;
+import com.pulseflow.mapper.UserMetricDailyMapper;
+import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.mapper.UserTagMapper;
 import com.pulseflow.profile.service.ProfileService;
+import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
+import com.xxl.job.core.context.XxlJobContext;
 import com.xxl.job.core.executor.impl.XxlJobSpringExecutor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.redisson.api.BatchOptions;
+import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
+import org.redisson.client.RedisConnectionException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -35,6 +43,7 @@ import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -43,13 +52,16 @@ import org.testcontainers.kafka.KafkaContainer;
 
 import java.math.BigDecimal;
 import java.time.*;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
 
 /** Real HTTP -> Kafka -> MySQL/Redis -> attribution -> Web/Agent acceptance.
  * Only the external XXL admin executor is disabled. No business bean is mocked.
@@ -92,6 +104,10 @@ class MarketingClickPipelineIT {
     @Autowired DailyMetricJob daily;
     @Autowired WindowMetricJob windows;
     @Autowired com.pulseflow.mapper.UserBehaviorSummaryMapper behaviorSnapshots;
+    @Autowired UserMetricDailyMapper dailyMetrics;
+    @Autowired UserProfileMapper users;
+    @Autowired UserTagMapper tags;
+    @Autowired PlatformTransactionManager transactions;
     @Autowired CampaignSelectionJob selection;
     @Autowired ProfileService profiles;
     @Autowired SqlAudiencePreviewService audiencePreview;
@@ -716,8 +732,10 @@ class MarketingClickPipelineIT {
         LocalDateTime now = LocalDateTime.now().withNano(0);
         BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
         LocalDateTime today = now.toLocalDate().atStartOfDay();
+        jdbc.update("INSERT INTO user_profile(user_id) VALUES (?)", user);
+        jdbc.update("DELETE FROM user_metric_job_day WHERE job_name IN ('dailyMetricJob','windowMetricJob')");
         var oldCache = redis.<String, Object>getMap("user:window:" + user);
-        oldCache.put("active_7d", 99);
+        oldCache.put("calendar_snapshot", Map.of("active_days_7d", 99));
         jdbc.update("INSERT INTO user_behavior_summary (user_id,metric_type,metric_value,calculated_at) "
                 + "VALUES (?,'active_7d',99,?)", user, now);
 
@@ -733,28 +751,53 @@ class MarketingClickPipelineIT {
         fact(user, "old-order-replay", "ORDER_PAID", today, Map.of("orderId", "old"));
         fact(user, "first-paid", "ORDER_PAID", window.purchaseStart(),
                 Map.of("orderId", "one", "price", 6_000_000_000L));
+        fact(user, "another-hour", "ORDER_PAID", window.purchaseStart().plusHours(1),
+                Map.of("orderId", "one", "price", 6_000_000_000L));
         fact(user, "first-paid-replay", "ORDER_PAID", today,
                 Map.of("orderId", "one", "price", 6_000_000_000L));
         fact(user, "no-order-id", "ORDER_PAID", today, Map.of());
         fact(user, "no-order-id", "ORDER_PAID", today, Map.of());
         fact(user, "future-order", "ORDER_PAID", window.endExclusive(), Map.of("orderId", "future"));
 
-        assertThat(behaviorSnapshots.readyForRecall(window.activityStart(), today, today.minusNanos(1),
-                window.endExclusive())).isFalse();
-        LocalDateTime firstCalculation = now.equals(today) ? now : now.minusSeconds(1);
-        windows.calculate(firstCalculation);
-        assertThat(behaviorSnapshots.readyForRecall(window.activityStart(), today, now, window.endExclusive())).isTrue();
-        assertThat(profiles.getWindowMetrics(user)).containsEntry("active_days_7d", new BigDecimal("3.00"))
-                .containsEntry("order_count_30d", new BigDecimal("2.00"))
-                .containsEntry("spend_30d", new BigDecimal("12000000000.00"))
-                .doesNotContainKey("active_7d");
+        windows.calculate(now);
+        assertThat(count("SELECT COUNT(*) FROM user_metric_job_day WHERE job_name='windowMetricJob'")).isZero();
+        assertThat(profiles.getWindowMetrics(user)).isEmpty();
+        jdbc.update("INSERT INTO user_metric_daily(user_id,metric_date,event_type,event_count) "
+                + "VALUES (?,?,'CONTENT_VIEW',99)", user, window.today());
         daily.execute();
+        daily.execute();
+        assertThat(count("SELECT COUNT(*) FROM user_metric_daily WHERE user_id=? AND metric_date>=?", user, window.today()))
+                .isZero();
+        assertThat(count("SELECT event_count FROM user_metric_daily WHERE user_id=? AND metric_date=? AND event_type='ORDER_PAID'",
+                user, window.purchaseStart().toLocalDate())).isEqualTo(2);
+        windows.calculate(now);
+        assertThat(count("SELECT COUNT(*) FROM user_metric_job_day WHERE job_name='windowMetricJob' AND business_date=?",
+                window.today())).isEqualTo(1);
+        var first = profiles.getWindowMetrics(user);
+        assertThat(first.get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("3");
+        assertThat(first.get(BehaviorWindow.ORDER_COUNT)).isEqualByComparingTo("2");
+        assertThat(first.get(BehaviorWindow.SPEND)).isEqualByComparingTo("18000000000.00");
+        assertThat(redis.<String, String>getMap("user:window:" + user, StringCodec.INSTANCE).readAllMap())
+                .containsOnlyKeys(BehaviorWindow.ACTIVE_DAYS, BehaviorWindow.ORDER_COUNT, BehaviorWindow.SPEND, "calculated_at");
+
         for (int day : List.of(1, 2, 4, 5)) {
             fact(user, "extra-active-" + day, "ADD_CART", today.minusDays(day), Map.of());
         }
         windows.calculate(now);
-        assertThat(profiles.getWindowMetrics(user)).containsEntry("active_days_7d", new BigDecimal("7.00"));
-        assertThat(profiles.readCurrentWindowMetrics(List.of(user), window.endExclusive())).isEmpty();
+        assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("3");
+        String earlierDate = window.today().minusDays(1).toString();
+        XxlJobContext previous = XxlJobContext.getXxlJobContext();
+        XxlJobContext.setXxlJobContext(new XxlJobContext(1L, earlierDate, "", 0, 1));
+        try {
+            daily.execute();
+        } finally {
+            XxlJobContext.setXxlJobContext(previous);
+        }
+        windows.calculate(now);
+        assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("4");
+        daily.execute();
+        windows.calculate(now);
+        assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("7");
         assertThat(count("SELECT COUNT(*) FROM user_behavior_summary WHERE user_id=? AND metric_type='active_7d'", user))
                 .isEqualTo(1);
     }
@@ -778,10 +821,17 @@ class MarketingClickPipelineIT {
             fact(user, "today", "ADD_CART", now, Map.of());
             if (user != insufficient) fact(user, "yesterday", "CONTENT_VIEW", now.minusDays(1), Map.of());
         }
+        jdbc.update("INSERT INTO campaign(id,name,trigger_type,channel,message_template,status,next_trigger_at) "
+                + "VALUES (?,?,'SCHEDULED','IN_APP','召回优惠','ACTIVE',?)", campaign, "PF_TEST_RECALL_" + campaign, due);
+        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
+                + "VALUES (?,'legacy active alias','PROFILE','{\"metricType\":\"active_7d\",\"operator\":\"GTE\",\"threshold\":2}')", campaign);
+        jdbc.update("DELETE FROM user_metric_job_day WHERE job_name='windowMetricJob'");
+        selection.execute();
+        assertThat(count("SELECT COUNT(*) FROM campaign_execution WHERE campaign_id=?", campaign)).isZero();
+        daily.execute();
         windows.calculate(now);
-        assertThat(profiles.getWindowMetrics(buyer)).containsEntry("order_count_30d", BigDecimal.ZERO);
-        post(body(buyer + "-paid", buyer, "ORDER_PAID", LocalDateTime.now(), Map.of("orderId", "free", "price", 0)), null);
-        stored(buyer + "-paid", "NONE");
+        jdbc.update("UPDATE user_metric_job_day SET business_date=? WHERE job_name='windowMetricJob'",
+                now.toLocalDate().minusDays(1));
 
         CampaignDsl dsl = CampaignDsl.builder().audience(AudienceGroup.builder().logic("AND")
                 .conditions(List.of(AudienceCondition.builder().field("activeDays7d").operator("GTE")
@@ -790,13 +840,6 @@ class MarketingClickPipelineIT {
                                 .valueType("INTEGER").value(0).build()))
                 .build()).build();
         assertThat(audiencePreview.enabledCandidateIds()).doesNotContain(disabled);
-        assertThat(audiencePreview.match(dsl, List.of(selected, buyer, insufficient), now.plusSeconds(1)))
-                .containsExactly(selected);
-
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,channel,message_template,status,next_trigger_at) "
-                + "VALUES (?,?,'SCHEDULED','IN_APP','召回优惠','ACTIVE',?)", campaign, "PF_TEST_RECALL_" + campaign, due);
-        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
-                + "VALUES (?,'legacy active alias','PROFILE','{\"metricType\":\"active_7d\",\"operator\":\"GTE\",\"threshold\":2}')", campaign);
 
         jdbc.execute("CREATE TRIGGER it_reject_execution BEFORE INSERT ON campaign_execution "
                 + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='simulated instance insert failure'");
@@ -809,9 +852,37 @@ class MarketingClickPipelineIT {
             jdbc.execute("DROP TRIGGER it_reject_execution");
         }
 
+        retimeWindows(insufficient, now.minusMinutes(16));
+        jdbc.execute("CREATE TRIGGER it_reject_last_window_page BEFORE INSERT ON user_behavior_summary FOR EACH ROW "
+                + "BEGIN IF NEW.user_id = " + insufficient + " THEN "
+                + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='simulated last window page failure'; END IF; END");
+        try {
+            assertThatThrownBy(() -> windows.calculate(now)).hasStackTraceContaining("simulated last window page failure");
+        } finally {
+            jdbc.execute("DROP TRIGGER it_reject_last_window_page");
+        }
+        assertThat(count("SELECT COUNT(*) FROM user_metric_job_day WHERE job_name='windowMetricJob' AND business_date=?",
+                now.toLocalDate())).isZero();
+        assertThat(profiles.getWindowMetrics(buyer).get(BehaviorWindow.ORDER_COUNT)).isZero();
+        post(body(buyer + "-paid", buyer, "ORDER_PAID", LocalDateTime.now(), Map.of("orderId", "free", "price", 0)), null);
+        stored(buyer + "-paid", "NONE");
+
+        var unavailable = audiencePreview.preview(dsl);
+        assertThat(unavailable.getEstimatedCount()).isNull();
+        assertThat(unavailable.getWarnings()).anyMatch(warning -> warning.contains("incomplete or stale"));
+        selection.execute();
+        long execution = count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign);
+        assertThat(count("SELECT COUNT(*) FROM campaign_execution WHERE id=? AND status='PENDING' "
+                + "AND retry_count=0 AND started_at IS NULL AND finished_at IS NULL", execution)).isEqualTo(1);
+        // Any earlier committed pages are safe to retry with the same execution key.
+        assertThat(jdbc.queryForList("SELECT user_id FROM delivery_task WHERE campaign_id=?", Long.class, campaign))
+                .allMatch(id -> id.equals(selected));
+
+        retimeWindows(insufficient, now);
+        assertThat(audiencePreview.match(dsl, List.of(selected, buyer, insufficient))).containsExactly(selected);
         CompletableFuture.allOf(CompletableFuture.runAsync(selection::execute),
                 CompletableFuture.runAsync(selection::execute)).orTimeout(25, TimeUnit.SECONDS).join();
-        long execution = count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign);
+        assertThat(count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign)).isEqualTo(execution);
         assertThat(jdbc.queryForList("SELECT user_id FROM delivery_task WHERE campaign_id=?", Long.class, campaign))
                 .containsExactly(selected);
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
@@ -826,6 +897,16 @@ class MarketingClickPipelineIT {
         jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
     }
 
+    private void retimeWindows(long userId, LocalDateTime calculatedAt) {
+        BehaviorWindow window = new BehaviorWindow(calculatedAt.toLocalDate());
+        jdbc.update("""
+                UPDATE user_behavior_summary SET calculated_at=?, window_end=?,
+                    window_start=CASE WHEN metric_type='active_days_7d' THEN ? ELSE ? END
+                WHERE user_id=?
+                """, calculatedAt, window.endExclusive(), window.activityStart(), window.purchaseStart(), userId);
+        redis.getKeys().delete("user:window:" + userId);
+    }
+
     @Test
     void delayedCartReminderSendsOnceAndCancelsForRemoveOrCommittedPayment() {
         long campaign = IDS.addAndGet(100);
@@ -834,12 +915,12 @@ class MarketingClickPipelineIT {
         long sends = campaign + 11_000_000;
         long removed = sends + 1;
         long paid = sends + 2;
-        long paymentPendingRedis = sends + 3;
+        long paidDirectly = sends + 3;
         String item = "sku-reminder";
         String type = "DELAYED_CAMPAIGN";
         var pending = redis.<String>getScoredSortedSet("delay:pending:" + type);
         var processing = redis.<String>getScoredSortedSet("delay:processing:" + type);
-        for (long user : List.of(sends, removed, paid, paymentPendingRedis)) {
+        for (long user : List.of(sends, removed, paid, paidDirectly)) {
             String eventId = user + "-add";
             Map<String, Object> add = body(eventId, user, "ADD_CART", LocalDateTime.now(), Map.of("cartItemId", item));
             post(add, null);
@@ -848,18 +929,13 @@ class MarketingClickPipelineIT {
             await().atMost(Duration.ofSeconds(30)).until(() -> pending.contains(task));
         }
         post(body(removed + "-remove", removed, "REMOVE_CART", LocalDateTime.now(), Map.of("cartItemId", item)), null);
-        var removedCart = redis.<String, String>getMap("user:cart:" + removed, StringCodec.INSTANCE);
-        await().atMost(Duration.ofSeconds(30)).until(() -> !removedCart.containsKey(item));
+        stored(removed + "-remove", "NONE");
 
         post(body(paid + "-paid", paid, "ORDER_PAID", LocalDateTime.now(), Map.of("cartItemId", item, "orderId", "paid")), null);
-        var paidCart = redis.<String, String>getMap("user:cart:" + paid, StringCodec.INSTANCE);
-        await().atMost(Duration.ofSeconds(30)).until(() -> !paidCart.containsKey(item));
+        stored(paid + "-paid", "NONE");
 
-        // Persisted payment with Redis Phase 2 still outstanding.
-        fact(paymentPendingRedis, "paid", "ORDER_PAID", LocalDateTime.now(), Map.of("cartItemId", item, "orderId", "paid"));
-        assertThat(redis.<String, String>getMap("user:cart:" + paymentPendingRedis, StringCodec.INSTANCE)
-                .containsKey(item)).isTrue();
-        for (long user : List.of(sends, removed, paid, paymentPendingRedis)) {
+        fact(paidDirectly, "paid", "ORDER_PAID", LocalDateTime.now(), Map.of("cartItemId", item, "orderId", "paid"));
+        for (long user : List.of(sends, removed, paid, paidDirectly)) {
             String task = DedupKeyUtil.forDelayed(campaign, user, item, user + "-add");
             pending.add(System.currentTimeMillis() - 1, task);
             await().atMost(Duration.ofSeconds(30)).until(() -> !pending.contains(task) && !processing.contains(task));
@@ -867,6 +943,9 @@ class MarketingClickPipelineIT {
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
                 assertThat(jdbc.queryForList("SELECT user_id FROM delivery_task WHERE campaign_id=? AND status='SENT'",
                         Long.class, campaign)).containsExactly(sends));
+        String repeated = DedupKeyUtil.forDelayed(campaign, sends, item, sends + "-add");
+        pending.add(System.currentTimeMillis() - 1, repeated);
+        await().atMost(Duration.ofSeconds(30)).until(() -> !pending.contains(repeated) && !processing.contains(repeated));
         assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
         jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
     }
@@ -911,7 +990,7 @@ class MarketingClickPipelineIT {
     }
 
     @Test
-    void eventCompensationReplaysAfterRedisFailureAndKeepsRuleAndDeliveryIdempotency() {
+    void brokenWindowCacheDoesNotBlockEventDecisionOrRepeatTheHourlyWrite() {
         long campaign = IDS.addAndGet(100);
         long user = campaign + 12_000_000;
         LocalDateTime time = LocalDateTime.now();
@@ -919,36 +998,28 @@ class MarketingClickPipelineIT {
                 + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','浏览优惠','ACTIVE')", campaign, "PF_TEST_VIEW_" + campaign);
         jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
                 + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"it-category\"}')", campaign);
-        post(body(user + "-no-match", user, "CONTENT_VIEW", time, Map.of("category", "other")), null);
-        stored(user + "-no-match", "NONE");
-        String day = time.toLocalDate().format(DateTimeFormatter.BASIC_ISO_DATE);
-        String dailyKey = "user:daily:" + user + ":" + day;
-        await().atMost(Duration.ofSeconds(30)).until(() ->
-                "1".equals(redis.<String, String>getMap(dailyKey, StringCodec.INSTANCE).get("views")));
-        redis.getKeys().delete(dailyKey);
-        var wrongType = redis.<String>getBucket(dailyKey, StringCodec.INSTANCE);
+        var wrongType = redis.<String>getBucket("user:window:" + user, StringCodec.INSTANCE);
         wrongType.set("simulated WRONGTYPE");
         Map<String, Object> matching = body(user + "-match", user, "CONTENT_VIEW", time, Map.of("category", "it-category"));
         try {
+            post(body(user + "-no-match", user, "CONTENT_VIEW", time, Map.of("category", "other")), null);
+            stored(user + "-no-match", "NONE");
             post(matching, null);
-            await().atMost(Duration.ofSeconds(30)).until(() -> count(
-                    "SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='PENDING'", user + "-match") == 1);
-            assertThat(status(user + "-match")).isEqualTo("NONE");
-            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
+            post(matching, null);
+            String barrier = user + "-barrier";
+            post(body(barrier, user, "CLICK", time, Map.of()), null);
+            stored(barrier, "NONE");
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(count(
+                    "SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND status='SENT' AND trigger_event_id=?",
+                    campaign, user + "-match")).isEqualTo(1));
+            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
+            assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?", user + "-match")).isZero();
+            assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
+                    user)).isEqualTo(2);
         } finally {
             wrongType.delete();
+            jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
         }
-        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
-            compensation.execute();
-            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND status='SENT'", campaign)).isEqualTo(1);
-        });
-        post(matching, null);
-        String barrier = user + "-barrier";
-        post(body(barrier, user, "CLICK", time, Map.of()), null);
-        stored(barrier, "NONE");
-        assertThat(redis.<String, String>getMap(dailyKey, StringCodec.INSTANCE).get("views")).isEqualTo("1");
-        assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
-        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
     }
 
 
@@ -961,7 +1032,6 @@ class MarketingClickPipelineIT {
         String oldAddId = "review:old-add:" + user;
         String newAddId = "review:new-add:" + user;
         LocalDateTime time = LocalDateTime.now().withNano(0);
-        var cart = redis.<String, String>getMap("user:cart:" + user, StringCodec.INSTANCE);
         var pending = redis.<String>getScoredSortedSet("delay:pending:DELAYED_CAMPAIGN");
         var processing = redis.<String>getScoredSortedSet("delay:processing:DELAYED_CAMPAIGN");
         jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,delay_seconds,channel,message_template,status) "
@@ -971,10 +1041,6 @@ class MarketingClickPipelineIT {
             post(body(oldAddId, user, "ADD_CART", time, Map.of("cartItemId", item)), null);
             String oldKey = DedupKeyUtil.forDelayed(campaign, user, item, oldAddId);
             await().atMost(Duration.ofSeconds(20)).until(() -> pending.contains(oldKey));
-            assertThat(cart.containsKey(item)).isFalse();
-
-            // An obsolete Redis value must still lose to the committed cancellation at insert time.
-            cart.put(item, "{}");
             pending.add(System.currentTimeMillis() - 1, oldKey);
             await().atMost(Duration.ofSeconds(15)).until(() -> !pending.contains(oldKey) && !processing.contains(oldKey));
             assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
@@ -982,6 +1048,9 @@ class MarketingClickPipelineIT {
             post(body(newAddId, user, "ADD_CART", time.plusSeconds(1), Map.of("cartItemId", item)), null);
             String newKey = DedupKeyUtil.forDelayed(campaign, user, item, newAddId);
             await().atMost(Duration.ofSeconds(20)).until(() -> pending.contains(newKey));
+            pending.add(System.currentTimeMillis() - 1, oldKey);
+            await().atMost(Duration.ofSeconds(15)).until(() -> !pending.contains(oldKey) && !processing.contains(oldKey));
+            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
             pending.add(System.currentTimeMillis() - 1, newKey);
             await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
                     assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE dedup_key=? AND status='SENT'", newKey)).isEqualTo(1));
@@ -997,14 +1066,196 @@ class MarketingClickPipelineIT {
         long user = 14_000_000 + IDS.incrementAndGet();
         LocalDateTime now = LocalDateTime.now().withNano(0);
         BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
+        jdbc.update("INSERT INTO user_profile(user_id) VALUES (?)", user);
         fact(user, "reported", "ORDER_PAID", now, Map.of("orderId", "one", "price", 0));
+        daily.execute();
         windows.calculate(now);
-        assertThat(profiles.getWindowMetrics(user)).containsEntry("order_count_30d", new BigDecimal("1.00"));
+        assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ORDER_COUNT)).isEqualByComparingTo("1");
         fact(user, "earlier", "ORDER_PAID", window.purchaseStart().minusSeconds(1), Map.of("orderId", "one", "price", 0));
         windows.calculate(now);
-        assertThat(profiles.getWindowMetrics(user)).containsEntry("order_count_30d", new BigDecimal("0.00"));
+        assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ORDER_COUNT)).isZero();
         assertThat(count("SELECT COUNT(*) FROM attribution_task WHERE user_id=?", user)).isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM attribution_task WHERE target_event_id=?", user + "-reported")).isEqualTo(1);
+    }
+
+    @Test
+    void movingCalendarWindowsReplacesPriorPositiveValuesWithExplicitZeros() {
+        long user = 15_000_000 + IDS.incrementAndGet();
+        LocalDateTime now = LocalDateTime.now();
+        LocalDate yesterday = now.toLocalDate().minusDays(1);
+        BehaviorWindow previous = new BehaviorWindow(yesterday);
+        jdbc.update("INSERT INTO user_profile(user_id) VALUES (?)", user);
+        jdbc.update("DELETE FROM user_metric_job_day WHERE job_name IN ('dailyMetricJob','windowMetricJob')");
+        fact(user, "aged-view", "CONTENT_VIEW", previous.activityStart(), Map.of());
+        fact(user, "aged-order", "ORDER_PAID", previous.purchaseStart(), Map.of("price", "12.34"));
+
+        daily.rebuildRecentDays(yesterday);
+        windows.calculate(yesterday.atTime(23, 59));
+        var prior = profiles.readCurrentWindowMetrics(List.of(user), yesterday.atTime(23, 59)).get(user);
+        assertThat(prior.get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
+        assertThat(prior.get(BehaviorWindow.ORDER_COUNT)).isEqualByComparingTo("1");
+        assertThat(prior.get(BehaviorWindow.SPEND)).isEqualByComparingTo("12.34");
+        assertThat(profiles.readCurrentWindowMetrics(List.of(user), previous.endExclusive().plusMinutes(4)).get(user))
+                .isEqualTo(prior);
+        assertThat(profiles.readCurrentWindowMetrics(List.of(user), previous.endExclusive().plusMinutes(15)))
+                .isEmpty();
+
+        daily.execute();
+        windows.calculate(now);
+        var current = profiles.getWindowMetrics(user);
+        assertThat(current).containsOnlyKeys(BehaviorWindow.METRIC_TYPES);
+        assertThat(current.values()).allSatisfy(value -> assertThat(value).isZero());
+        assertThat(count("SELECT COUNT(*) FROM user_behavior_summary WHERE user_id=?", user)).isEqualTo(3);
+    }
+
+    @Test
+    void windowCacheBatchesHitsAndOnlyFillsCompleteMysqlMisses() {
+        long hit = 18_000_000 + IDS.addAndGet(10);
+        long partial = hit + 1;
+        long miss = hit + 2;
+        long notComputed = hit + 3;
+        LocalDateTime now = LocalDateTime.now();
+        BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
+        var ids = List.of(hit, partial, miss);
+        for (Long id : ids) jdbc.update("INSERT INTO user_profile(user_id) VALUES (?)", id);
+        fact(miss, "purchase", "ORDER_PAID", now, Map.of("price", "8.25"));
+        daily.execute();
+        windows.calculate(now);
+        jdbc.update("INSERT INTO user_profile(user_id) VALUES (?)", notComputed);
+        jdbc.update("INSERT INTO user_behavior_summary(user_id,metric_type,metric_value,calculated_at,window_start,window_end) "
+                + "VALUES (?,'active_days_7d',2,?,?,?)", notComputed, now, window.activityStart(), window.endExclusive());
+
+        var mapper = mock(com.pulseflow.mapper.UserBehaviorSummaryMapper.class, delegatesTo(behaviorSnapshots));
+        var reader = new ProfileService(redis, mapper, tags, 600, 900);
+        var hitHash = redis.<String, String>getMap("user:window:" + hit, StringCodec.INSTANCE);
+        var partialHash = redis.<String, String>getMap("user:window:" + partial, StringCodec.INSTANCE);
+        var missHash = redis.<String, String>getMap("user:window:" + miss, StringCodec.INSTANCE);
+        assertThat(hitHash.remainTimeToLive()).isBetween(1L, 600_000L);
+        assertThat(reader.readCurrentWindowMetrics(ids, now).get(hit).values())
+                .allSatisfy(value -> assertThat(value).isZero());
+        verifyNoInteractions(mapper);
+
+        partialHash.remove("calculated_at");
+        LocalDateTime olderCalculation = now.withNano(0).minusMinutes(10);
+        retimeWindows(miss, olderCalculation);
+        var loaded = reader.readCurrentWindowMetrics(List.of(hit, partial, miss, notComputed), now);
+        assertThat(loaded).containsOnlyKeys(hit, partial, miss);
+        assertThat(redis.getKeys().countExists("user:window:" + notComputed)).isZero();
+        assertThat(loaded.get(miss).get(BehaviorWindow.SPEND)).isEqualByComparingTo("8.25");
+        verify(mapper).selectFreshWindows(eq(List.of(partial, miss, notComputed)), any(), any());
+        assertThat(partialHash.readAllMap())
+                .containsOnlyKeys(BehaviorWindow.ACTIVE_DAYS, BehaviorWindow.ORDER_COUNT, BehaviorWindow.SPEND, "calculated_at");
+        long freshnessDeadline = olderCalculation.plusMinutes(15)
+                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        assertThat(missHash.getExpireTime()).isEqualTo(freshnessDeadline);
+
+        ids.forEach(id -> redis.getKeys().delete("user:window:" + id));
+        assertThat(reader.readCurrentWindowMetrics(ids, now)).containsOnlyKeys(hit, partial, miss);
+        assertThat(missHash.getExpireTime()).isEqualTo(freshnessDeadline);
+        verify(mapper).selectFreshWindows(eq(ids), any(), any());
+        verifyNoMoreInteractions(mapper);
+    }
+
+    @Test
+    void windowFreshnessRejectsFutureStaleAndInconsistentMetricsAcrossMidnight() {
+        long user = 18_500_000 + IDS.addAndGet(10);
+        long todayUser = user + 1;
+        LocalDateTime midnight = LocalDate.now().atStartOfDay();
+        LocalDateTime calculatedAt = midnight.minusMinutes(5);
+        LocalDateTime asOf = midnight.plusMinutes(1);
+        BehaviorWindow window = new BehaviorWindow(calculatedAt.toLocalDate());
+        jdbc.batchUpdate("""
+                INSERT INTO user_behavior_summary(user_id,metric_type,metric_value,calculated_at,window_start,window_end)
+                VALUES (?,?,?,?,?,?)
+                """, List.of(
+                new Object[]{user, BehaviorWindow.ACTIVE_DAYS, 2, calculatedAt, window.activityStart(), midnight},
+                new Object[]{user, BehaviorWindow.ORDER_COUNT, 0, calculatedAt, window.purchaseStart(), midnight},
+                new Object[]{user, BehaviorWindow.SPEND, new BigDecimal("12.34"), calculatedAt, window.purchaseStart(), midnight}));
+        var mapper = mock(com.pulseflow.mapper.UserBehaviorSummaryMapper.class, delegatesTo(behaviorSnapshots));
+        var reader = new ProfileService(redis, mapper, tags, 600, 900);
+        var hash = redis.<String, String>getMap("user:window:" + user, StringCodec.INSTANCE);
+        var fields = Map.of("calculated_at", calculatedAt.toString(),
+                BehaviorWindow.ACTIVE_DAYS, "2.00", BehaviorWindow.ORDER_COUNT, "0.00", BehaviorWindow.SPEND, "12.34");
+        hash.putAll(fields);
+        hash.expire(Duration.ofMinutes(10));
+        var todayHash = redis.<String, String>getMap("user:window:" + todayUser, StringCodec.INSTANCE);
+        todayHash.putAll(Map.of("calculated_at", midnight.toString(),
+                BehaviorWindow.ACTIVE_DAYS, "1", BehaviorWindow.ORDER_COUNT, "0", BehaviorWindow.SPEND, "0"));
+        todayHash.expire(Duration.ofMinutes(10));
+
+        var cached = reader.requireWindowMetrics(List.of(user, todayUser), asOf);
+        assertThat(cached).containsOnlyKeys(user, todayUser);
+        assertThat(cached.get(todayUser).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
+        assertThat(cached.get(user).get(BehaviorWindow.SPEND)).isEqualByComparingTo("12.34");
+        verifyNoInteractions(mapper);
+        hash.delete();
+        assertThat(reader.requireWindowMetrics(List.of(user), asOf).get(user)).isEqualTo(cached.get(user));
+        verify(mapper).selectFreshWindows(List.of(user), asOf.minusMinutes(15), asOf);
+
+        hash.putAll(fields);
+        hash.expire(Duration.ofMinutes(10));
+        LocalDateTime staleRequest = midnight.plusMinutes(11);
+        assertThatThrownBy(() -> reader.requireWindowMetrics(List.of(user), staleRequest))
+                .isInstanceOf(WindowMetricsUnavailableException.class);
+        verify(mapper).selectFreshWindows(List.of(user), staleRequest.minusMinutes(15), staleRequest);
+        assertThat(hash.isExists()).isTrue();
+        LocalDateTime earlyRequest = calculatedAt.minusSeconds(1);
+        assertThat(reader.readCurrentWindowMetrics(List.of(user), earlyRequest)).isEmpty();
+        verify(mapper).selectFreshWindows(List.of(user), earlyRequest.minusMinutes(15), earlyRequest);
+
+        hash.delete();
+        jdbc.update("UPDATE user_behavior_summary SET window_end=? WHERE user_id=? AND metric_type='spend_30d'",
+                window.endExclusive().plusDays(1), user);
+        assertThat(reader.readCurrentWindowMetrics(List.of(user), asOf)).isEmpty();
+        jdbc.update("UPDATE user_behavior_summary SET window_end=?, calculated_at=? "
+                + "WHERE user_id=? AND metric_type='spend_30d'", midnight, calculatedAt.minusMinutes(1), user);
+        assertThat(reader.readCurrentWindowMetrics(List.of(user), asOf)).isEmpty();
+        assertThat(hash.isExists()).isFalse();
+    }
+
+    @Test
+    void failedWindowWriteDoesNotPublishAndRedisFailureLeavesCommittedMetricsReadable() {
+        long user = 19_000_000 + IDS.incrementAndGet();
+        LocalDateTime now = LocalDateTime.now();
+        jdbc.update("INSERT INTO user_profile(user_id) VALUES (?)", user);
+        daily.execute();
+        windows.calculate(now);
+        var hash = redis.<String, String>getMap("user:window:" + user, StringCodec.INSTANCE);
+        assertThat(new BigDecimal(hash.get(BehaviorWindow.ACTIVE_DAYS))).isZero();
+
+        fact(user, "after-first-rollup", "CONTENT_VIEW", now, Map.of());
+        jdbc.execute("CREATE TRIGGER reject_window_write BEFORE INSERT ON user_behavior_summary FOR EACH ROW "
+                + "BEGIN IF NEW.user_id = " + user + " THEN "
+                + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='window write failed'; END IF; END");
+        try {
+            assertThatThrownBy(() -> windows.calculate(now)).hasStackTraceContaining("window write failed");
+            assertThat(new BigDecimal(hash.get(BehaviorWindow.ACTIVE_DAYS))).isZero();
+            assertThat(jdbc.queryForObject("SELECT metric_value FROM user_behavior_summary WHERE user_id=? "
+                    + "AND metric_type='active_days_7d'", BigDecimal.class, user)).isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_window_write");
+        }
+
+        RedissonClient unavailable = mock(RedissonClient.class);
+        when(unavailable.createBatch()).thenThrow(new RedisConnectionException("window cache unavailable"));
+        when(unavailable.createBatch(any(BatchOptions.class))).thenThrow(new RedisConnectionException("window cache unavailable"));
+        var fallback = new ProfileService(unavailable, behaviorSnapshots, tags, 600, 900);
+        new WindowMetricJob(behaviorSnapshots, dailyMetrics, users, fallback, transactions).calculate(now);
+        assertThat(fallback.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
+        assertThat(new BigDecimal(hash.get(BehaviorWindow.ACTIVE_DAYS))).isZero();
+
+        hash.expire(Duration.ofMillis(100));
+        await().atMost(Duration.ofSeconds(5)).until(() -> !hash.isExists());
+        assertThat(profiles.getWindowMetrics(user).get(BehaviorWindow.ACTIVE_DAYS)).isEqualByComparingTo("1");
+        hash.delete();
+        windows.calculate(now);
+        assertThat(new BigDecimal(hash.get(BehaviorWindow.ACTIVE_DAYS))).isEqualByComparingTo("1");
+
+        var unavailableMapper = mock(com.pulseflow.mapper.UserBehaviorSummaryMapper.class);
+        when(unavailableMapper.selectFreshWindows(any(), any(), any()))
+                .thenThrow(new IllegalStateException("database unavailable"));
+        assertThatThrownBy(() -> new ProfileService(unavailable, unavailableMapper, tags, 600, 900).getWindowMetrics(user))
+                .hasMessage("database unavailable");
     }
 
     @Test
@@ -1077,73 +1328,44 @@ class MarketingClickPipelineIT {
 
     @Test
     void kafkaRetriesWhenCompensationInsertFailsAndReplayReadsCanonicalFact() {
-        long user = 16_000_000 + IDS.incrementAndGet();
+        long campaign = IDS.addAndGet(100);
+        long user = 16_000_000 + campaign;
         LocalDateTime time = LocalDateTime.now();
         String eventId = "review-comp-write-" + user;
-        String dailyKey = "user:daily:" + user + ":" + time.toLocalDate().format(DateTimeFormatter.BASIC_ISO_DATE);
-        var views = redis.<String, String>getMap(dailyKey, StringCodec.INSTANCE);
-        var wrongType = redis.getBucket("user:rt:" + user, StringCodec.INSTANCE);
-        wrongType.set("wrong type");
-        jdbc.execute("CREATE TRIGGER review_reject_comp_insert BEFORE INSERT ON data_compensation_task "
-                + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='compensation temporarily unavailable'");
-        try {
-            post(body(eventId, user, "CONTENT_VIEW", time, Map.of()), null);
-            stored(eventId, "NONE");
-            assertThat(views.get("views")).isNull();
-            assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?", eventId)).isZero();
-        } finally {
-            jdbc.execute("DROP TRIGGER review_reject_comp_insert");
-        }
-        try {
-            // No second publish. The original offset must remain retryable after the failed outbox write.
-            await().atMost(Duration.ofSeconds(25)).until(() ->
-                    count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?", eventId) == 1);
-            assertThat(views.get("views")).isNull();
-            jdbc.update("UPDATE data_compensation_task SET payload=JSON_OBJECT('eventType','CLICK') WHERE event_id=?", eventId);
-        } finally {
-            wrongType.delete();
-        }
-        await().atMost(Duration.ofSeconds(25)).untilAsserted(() -> {
-            compensation.execute();
-            assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='DONE'", eventId))
-                    .isEqualTo(1);
-        });
-        assertThat(views.get("views")).isEqualTo("1");
-        assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'", user))
-                .isEqualTo(1);
-    }
-
-
-    @Test
-    void decisionFailureAfterRedisUpdateReplaysWithoutCountingAgain() {
-        long campaign = IDS.addAndGet(100);
-        long user = 17_000_000 + campaign;
-        String eventId = "review-decision-" + user;
-        LocalDateTime time = LocalDateTime.now();
-        String dailyKey = "user:daily:" + user + ":" + time.toLocalDate().format(DateTimeFormatter.BASIC_ISO_DATE);
-        var views = redis.<String, String>getMap(dailyKey, StringCodec.INSTANCE);
         jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
                 + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_DECISION_" + campaign);
+        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
+                + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"review\"}')", campaign);
         jdbc.execute("CREATE TRIGGER review_reject_delivery BEFORE INSERT ON delivery_task FOR EACH ROW "
                 + "BEGIN IF NEW.campaign_id = " + campaign + " THEN "
                 + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='decision temporarily unavailable'; END IF; END");
+        jdbc.execute("CREATE TRIGGER review_reject_comp_insert BEFORE INSERT ON data_compensation_task "
+                + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='compensation temporarily unavailable'");
         try {
-            post(body(eventId, user, "CONTENT_VIEW", time, Map.of()), null);
-            await().atMost(Duration.ofSeconds(20)).until(() ->
+            post(body(eventId, user, "CONTENT_VIEW", time, Map.of("category", "review")), null);
+            stored(eventId, "NONE");
+            await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).until(() ->
+                    count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?", eventId) == 0);
+            jdbc.execute("DROP TRIGGER review_reject_comp_insert");
+
+            // The same Kafka record retries after the compensation write fails.
+            await().atMost(Duration.ofSeconds(25)).until(() ->
                     count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='PENDING'", eventId) == 1);
-            assertThat(views.get("views")).isEqualTo("1");
             assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
-        } finally {
+            jdbc.update("UPDATE data_compensation_task SET payload=JSON_OBJECT('eventType','CLICK') WHERE event_id=?", eventId);
             jdbc.execute("DROP TRIGGER review_reject_delivery");
-        }
-        try {
             await().atMost(Duration.ofSeconds(25)).untilAsserted(() -> {
                 compensation.execute();
+                assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='DONE'", eventId))
+                        .isEqualTo(1);
                 assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND status='SENT'", campaign))
                         .isEqualTo(1);
             });
-            assertThat(views.get("views")).isEqualTo("1");
+            assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
+                    user)).isEqualTo(1);
         } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS review_reject_comp_insert");
+            jdbc.execute("DROP TRIGGER IF EXISTS review_reject_delivery");
             jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
         }
     }

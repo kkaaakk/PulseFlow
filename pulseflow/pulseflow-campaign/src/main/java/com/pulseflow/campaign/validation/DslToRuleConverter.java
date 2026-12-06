@@ -4,9 +4,9 @@ import com.pulseflow.campaign.dsl.AudienceCondition;
 import com.pulseflow.campaign.dsl.AudienceGroup;
 import com.pulseflow.campaign.dsl.CampaignDsl;
 import com.pulseflow.campaign.dsl.ValueType;
+import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.common.util.JsonUtil;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -29,7 +29,6 @@ import java.util.Map;
  * <p>Boolean tag fields → TAG rule. Numeric fields → METRIC rule.
  * String fields → unsupported in v1 (rejected at validation).</p>
  */
-@Slf4j
 @Component
 @RequiredArgsConstructor
 public class DslToRuleConverter {
@@ -46,9 +45,8 @@ public class DslToRuleConverter {
 
         for (AudienceCondition c : audience.getConditions()) {
             CampaignFieldRegistry.FieldDescriptor fd = fieldRegistry.get(c.getField());
-            if (fd == null) {
-                log.warn("DSL→Rule: skipping unknown field {}", c.getField());
-                continue;
+            if (fd == null || !fd.isEnabled()) {
+                throw new IllegalArgumentException("Unsupported audience field: " + c.getField());
             }
             Map<String, Object> ruleConfig = new LinkedHashMap<>();
             String ruleName;
@@ -59,21 +57,14 @@ public class DslToRuleConverter {
                 boolean b = toBoolean(c.getValue());
                 ruleConfig.put("value", b ? "1" : "0");
                 ruleName = "TAG:" + fd.getTagName();
-            } else if ("WINDOW_PROFILE".equals(fd.getSourceType()) || "REALTIME_PROFILE".equals(fd.getSourceType())) {
-                ruleConfig.put("metricType", fd.getMetricType() != null ? fd.getMetricType() : c.getField());
+            } else if ("WINDOW_METRIC".equals(fd.getSourceType()) && fd.getMetricType() != null
+                    && BehaviorWindow.METRIC_TYPES.contains(fd.getMetricType())) {
+                ruleConfig.put("metricType", fd.getMetricType());
                 ruleConfig.put("operator", c.getOperator());
                 ruleConfig.put("threshold", toThreshold(c.getValue(), fd.getValueType()));
                 ruleName = "METRIC:" + ruleConfig.get("metricType");
-            } else if ("USER_PROFILE".equals(fd.getSourceType())) {
-                // registrationDays etc. — v1 approximates as metric on user_behavior_summary
-                // if metricType exists, else skip (warned in validation).
-                ruleConfig.put("metricType", fd.getMetricType() != null ? fd.getMetricType() : c.getField());
-                ruleConfig.put("operator", c.getOperator());
-                ruleConfig.put("threshold", toThreshold(c.getValue(), fd.getValueType()));
-                ruleName = "PROFILE:" + c.getField();
             } else {
-                log.warn("DSL→Rule: unsupported sourceType {} for field {}", fd.getSourceType(), c.getField());
-                continue;
+                throw new IllegalArgumentException("Unsupported audience field: " + c.getField());
             }
             out.add(new ConvertedRule(ruleName, "PROFILE", JsonUtil.toJson(ruleConfig)));
         }

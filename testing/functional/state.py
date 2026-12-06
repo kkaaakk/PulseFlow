@@ -535,17 +535,15 @@ def scan_keys(args: argparse.Namespace, pattern: str) -> list[str]:
             return keys
 
 
-# 仅从已支持的用户画像和用户频控键格式提取数值 userId，未知格式返回 None。
+# 从窗口指标和用户频控键提取 userId。
 def parse_user_from_key(key: str) -> int | None:
-    match = re.match(r"^(?:user:(?:rt|cart|window):|user:daily:|freq:user:)(\d+)(?::|$)", key)
-    return int(match.group(1)) if match else None
+    match = re.fullmatch(r"user:window:(\d+)|freq:user:(\d+):\d{8}", key)
+    return int(match.group(1) or match.group(2)) if match else None
 
 
 # 按事件前缀、用户范围、Campaign 与任务白名单判断键归属，拒绝无法证明属于本次 Functional 数据的
 # 键。
 def key_is_owned(key: str, scope: OwnershipScope, task_ids: set[int]) -> bool:
-    if key.startswith("event:processed:"):
-        return scope.owns_event_id(key[len("event:processed:"):])
     user_id = parse_user_from_key(key)
     if user_id is not None:
         return scope.owns_user_id(user_id)

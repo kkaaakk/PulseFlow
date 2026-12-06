@@ -25,6 +25,7 @@ REQUIRED_TABLES = {
     "user_metric_hourly",
     "user_metric_daily",
     "user_behavior_summary",
+    "user_metric_job_day",
     "user_tag",
     "campaign",
     "campaign_rule",
@@ -76,12 +77,7 @@ CHECK_NAMES = {
     "profile-window-metrics": "用户窗口指标",
     "redis-not-applicable": "Redis 校验适用性",
     "redis-connection": "Redis 测试库连接",
-    "redis-processed-flags": "Redis 幂等处理标记",
-    "redis-processed-ttl": "Redis 幂等标记 TTL",
-    "redis-business-values": "Redis 业务画像值",
-    "redis-realtime-values": "Redis 实时画像值",
-    "redis-daily-values": "Redis 日实时指标",
-    "redis-cart-values": "Redis 购物车状态",
+    "redis-window-values": "Redis 窗口指标与 TTL",
     "redis-explicit-skip": "Redis 校验主动跳过",
     "campaign-fixture": "Campaign 测试预置数据",
     "campaign-execution": "营销活动执行记录",
@@ -459,16 +455,15 @@ def validate_compensation(args: argparse.Namespace, manifest: dict[str, Any],
 # 将测试用户日桶汇总与小时桶或规范事实预期对比，记录次数、时长和金额一致性。
 def validate_daily_metrics(args: argparse.Namespace, user_min: int, user_max: int,
                            checks: list[dict[str, Any]]) -> None:
-    now = datetime.now()
-    today = now.date()
-    since = sql_literal((today - timedelta(days=6)).isoformat())
-    current_hour = sql_literal(now.replace(minute=0, second=0, microsecond=0).isoformat(sep=" "))
+    today = datetime.now().date()
+    since = sql_literal((today - timedelta(days=29)).isoformat())
+    today_start = sql_literal(today.isoformat())
     expected_query = (
         "SELECT DATE(metric_hour), event_type, COALESCE(SUM(event_count),0), "
         "COALESCE(SUM(duration_sum),0), CAST(COALESCE(SUM(amount_sum),0) AS DECIMAL(20,2)) "
         "FROM user_metric_hourly "
         f"WHERE user_id BETWEEN {user_min} AND {user_max} "
-        f"AND metric_hour >= {since} AND metric_hour < {current_hour} "
+        f"AND metric_hour >= {since} AND metric_hour < {today_start} "
         "GROUP BY DATE(metric_hour), event_type ORDER BY DATE(metric_hour), event_type"
     )
     actual_query = (
@@ -476,7 +471,7 @@ def validate_daily_metrics(args: argparse.Namespace, user_min: int, user_max: in
         "COALESCE(SUM(duration_sum),0), CAST(COALESCE(SUM(amount_sum),0) AS DECIMAL(20,2)) "
         "FROM user_metric_daily "
         f"WHERE user_id BETWEEN {user_min} AND {user_max} "
-        f"AND metric_date BETWEEN {since} AND {sql_literal(today.isoformat())} "
+        f"AND metric_date BETWEEN {since} AND {today_start} "
         "GROUP BY metric_date, event_type ORDER BY metric_date, event_type"
     )
     expected_rows, expected_error = run_mysql(args, expected_query)
@@ -542,17 +537,15 @@ def validate_window_metrics(args: argparse.Namespace, user_min: int, user_max: i
     active, active_error = run_mysql(args, active_query)
     orders, orders_error = run_mysql(args, orders_query)
     spend, spend_error = run_mysql(args, spend_query)
+    accounts, account_error = run_mysql(args, f"SELECT user_id FROM user_profile WHERE {user_range}")
     actual_query = (
-        "SELECT user_id, metric_type, metric_value FROM ("
-        "SELECT user_id, metric_type, metric_value, "
-        "ROW_NUMBER() OVER (PARTITION BY user_id, metric_type ORDER BY calculated_at DESC) AS rn "
+        "SELECT user_id, metric_type, metric_value "
         f"FROM user_behavior_summary WHERE {user_range} AND window_end = {until} "
-        "AND metric_type IN ('active_days_7d','order_count_30d','spend_30d')"
-        ") latest WHERE rn = 1 ORDER BY user_id, metric_type"
+        "AND metric_type IN ('active_days_7d','order_count_30d','spend_30d') ORDER BY user_id, metric_type"
     )
     actual_rows, actual_error = run_mysql(args, actual_query)
     description = "Calendar activity and payment metrics match canonical facts"
-    error = active_error or orders_error or spend_error or actual_error
+    error = active_error or orders_error or spend_error or account_error or actual_error
     if error:
         add_check(checks, "profile-window-metrics", "Profile", description, "NOT_RUN",
                   expected="active_days_7d/order_count_30d/spend_30d", actual=None,
@@ -567,17 +560,14 @@ def validate_window_metrics(args: argparse.Namespace, user_min: int, user_max: i
         key = (user, "order", identity) if 0 < len(identity.encode("utf-8")) <= 256 else (user, "event", event_id)
         first_paid[key] = min(day, first_paid.get(key, day))
     order_counts = Counter(key[0] for key, day in first_paid.items() if day >= paid_since)
-    for user, _, day, _ in orders or []:
-        if day >= paid_since:
-            order_counts.setdefault(user, 0)
     expected = {
-        f"{user}|{metric}": decimal_text(value)
-        for metric, rows in (
-            ("active_days_7d", active or []),
-            ("order_count_30d", order_counts.items()),
-            ("spend_30d", spend or []),
+        f"{user}|{metric}": decimal_text(values.get(user, 0))
+        for metric, values in (
+            ("active_days_7d", dict(active or [])),
+            ("order_count_30d", order_counts),
+            ("spend_30d", dict(spend or [])),
         )
-        for user, value in rows
+        for (user,) in accounts or []
     }
     actual = {f"{user}|{metric}": decimal_text(value) for user, metric, value in actual_rows or []}
     if not actual and not args.jobs_triggered:
@@ -1114,132 +1104,65 @@ def validate_mysql(args: argparse.Namespace, manifest: dict[str, Any], checks: l
     return "FAIL" if any(check["status"] == "FAIL" for check in checks) else "PASS"
 
 
-# 核对事件幂等标记、实时画像、购物车与延迟或频控相关状态，不改写缓存。
+# 检查 Redis 可达性，按需核对调度产生的窗口 Hash。
 def validate_redis(args: argparse.Namespace, manifest: dict[str, Any], checks: list[dict[str, Any]]) -> str:
-    sample_ids = manifest.get("sampleEventIds") or []
+    pong, error = run_redis(args, ["PING"])
+    if error or pong != ["PONG"]:
+        add_check(checks, "redis-connection", "Redis", "Connect to test Redis", "NOT_RUN",
+                  expected="PONG", actual=pong, reason=error)
+        return "NOT_RUN"
+    add_check(checks, "redis-connection", "Redis", "Connect to test Redis", "PASS",
+              expected="PONG", actual="PONG")
     sample_users = manifest.get("sampleUserIds") or []
-    if not sample_ids:
-        add_check(checks, "redis-not-applicable", "Redis", "Dataset has no sample event ids", "NOT_RUN",
-                  expected=0, actual=None, reason="dataset has no eventId samples")
-        return "NOT_RUN"
-    processed: dict[str, Any] = {}
-    for event_id in sample_ids:
-        output, error = run_redis(args, ["EXISTS", "event:processed:" + str(event_id)])
-        if error:
-            add_check(checks, "redis-connection", "Redis", "Connect to test Redis", "NOT_RUN",
-                      expected="reachable", actual=None, reason=error)
-            return "NOT_RUN"
-        exists = int(output[0]) if output else 0
-        ttl_output, ttl_error = run_redis(args, ["TTL", "event:processed:" + str(event_id)])
-        ttl = int(ttl_output[0]) if ttl_output and ttl_output[0] else -2
-        processed[str(event_id)] = {"exists": exists, "ttlSeconds": ttl, "ttlError": ttl_error}
-    expected_count = int(manifest.get("expected", {}).get("redis", {}).get(
-        "sampleProcessedFlagCount", len(sample_ids)
-    ))
-    actual_count = sum(1 for item in processed.values() if item["exists"] == 1)
-    add_check(checks, "redis-processed-flags", "Redis", "Sample event processed flags exist",
-              "PASS" if actual_count == expected_count else "FAIL", expected=expected_count,
-              actual={"count": actual_count, "details": processed})
+    if not args.jobs_triggered or not sample_users:
+        return "PASS"
 
-    ttl_min = int(manifest.get("expected", {}).get("redis", {}).get("processedFlagTtlSecondsAtLeast", 1))
-    ttl_bad = {event_id: item["ttlSeconds"] for event_id, item in processed.items() if item["ttlSeconds"] < ttl_min}
-    add_check(checks, "redis-processed-ttl", "Redis", "Processed flag TTL remains positive",
-              "PASS" if not ttl_bad else "FAIL", expected=f">={ttl_min}", actual=ttl_bad or processed)
-
-    prefix = event_prefix(manifest)
     user_sql = ", ".join(str(int(user_id)) for user_id in sample_users)
-    event_query = (
-        "SELECT user_id, event_type, effective_event_time, properties FROM user_event "
-        f"WHERE event_id LIKE {sql_literal(prefix + '%')} AND user_id IN ({user_sql}) "
-        "ORDER BY effective_event_time, (event_type IN ('REMOVE_CART', 'ORDER_PAID')), id"
-    ) if prefix and user_sql else None
-    event_rows, event_error = run_mysql(args, event_query) if event_query else (None, "manifest has no sample users")
-    if event_error:
-        add_check(checks, "redis-business-values", "Redis", "Realtime, daily and cart values match canonical events", "NOT_RUN",
-                  expected="Redis business values", actual=None, query=event_query, reason=event_error)
-        return "NOT_RUN"
+    until = sql_literal((datetime.now().date() + timedelta(days=1)).isoformat())
+    metrics = {"active_days_7d", "order_count_30d", "spend_30d"}
+    expected_fields = metrics | {"calculated_at"}
+    query = (
+        "SELECT user_id, metric_type, metric_value, calculated_at FROM user_behavior_summary "
+        f"WHERE user_id IN ({user_sql}) AND window_end = {until} "
+        "AND metric_type IN ('active_days_7d','order_count_30d','spend_30d')"
+    )
+    rows, error = run_mysql(args, query)
+    description = "Cached window fields match current MySQL metrics and have a TTL"
+    if error or not rows:
+        add_check(checks, "redis-window-values", "Profile", description, "NOT_RUN",
+                  reason=error or "Sample accounts have no current window rows")
+        return "PASS"
 
-    expected_daily: dict[str, dict[str, str]] = defaultdict(dict)
-    expected_cart: dict[str, dict[str, Any]] = defaultdict(dict)
-    active_users: set[str] = set()
-    for row in event_rows or []:
-        if len(row) < 4:
-            continue
-        user_id, event_type, effective_time = str(row[0]), row[1], row[2]
-        props = parse_json_value(row[3]) or {}
-        date_text = str(effective_time).replace("T", " ")[:10].replace("-", "")
-        daily_key = f"{user_id}:{date_text}"
-        if event_type == "CONTENT_VIEW":
-            expected_daily[daily_key]["views"] = str(int(expected_daily[daily_key].get("views", "0")) + 1)
-        if event_type in {"CONTENT_VIEW", "ADD_CART"}:
-            active_users.add(user_id)
-        item = props.get("cartItemId") if isinstance(props, dict) else None
-        cart_item_id = str(item) if type(item) in (str, int) else ""
-        if cart_item_id.strip() and len(cart_item_id.encode("utf-8")) <= 256:
-            if event_type == "ADD_CART":
-                expected_cart[user_id][cart_item_id] = props
-            elif event_type in {"REMOVE_CART", "ORDER_PAID"}:
-                expected_cart[user_id].pop(cart_item_id, None)
-
-    actual_rt: dict[str, dict[str, str]] = {}
-    rt_errors: list[str] = []
-    for user_id in sample_users:
-        key = str(int(user_id))
-        value, error = redis_hash(args, f"user:rt:{key}")
-        if error:
-            rt_errors.append(error)
-        else:
-            actual_rt[key] = value or {}
-    if rt_errors:
-        add_check(checks, "redis-realtime-values", "Redis", "Realtime profile values contain required fields", "NOT_RUN",
-                  expected="last_active_at for views or adds", actual=None, reason=rt_errors[0])
-    else:
-        missing_fields = {}
-        for user_id, value in actual_rt.items():
-            required = {"last_active_at"} if user_id in active_users else set()
-            missing = sorted(field for field in required if field not in value)
-            if missing:
-                missing_fields[user_id] = missing
-        add_check(checks, "redis-realtime-values", "Redis", "Realtime profile values contain required fields",
-                  "PASS" if not missing_fields else "FAIL",
-                  expected="last_active_at for views or adds",
-                  actual={user_id: sorted(value) for user_id, value in actual_rt.items()}
-                  if not missing_fields else missing_fields)
-
-    actual_daily: dict[str, dict[str, str]] = {}
-    daily_errors: list[str] = []
-    for composite_key, expected in expected_daily.items():
-        user_id, date_text = composite_key.split(":", 1)
-        value, error = redis_hash(args, f"user:daily:{user_id}:{date_text}")
-        if error:
-            daily_errors.append(error)
-        else:
-            actual_daily[composite_key] = {k: v for k, v in (value or {}).items() if k == "views"}
-    if daily_errors:
-        add_check(checks, "redis-daily-values", "Redis", "Daily realtime counters match canonical events", "NOT_RUN",
-                  expected=dict(expected_daily), actual=None, reason=daily_errors[0])
-    else:
-        add_check(checks, "redis-daily-values", "Redis", "Daily realtime counters match canonical events",
-                  "PASS" if actual_daily == dict(expected_daily) else "FAIL",
-                  expected=dict(expected_daily), actual=actual_daily)
-
-    actual_cart: dict[str, dict[str, Any]] = {}
-    cart_errors: list[str] = []
-    for user_id, expected in expected_cart.items():
-        value, error = redis_hash(args, f"user:cart:{user_id}")
-        if error:
-            cart_errors.append(error)
-        else:
-            actual_cart[user_id] = {key: parse_json_value(item) for key, item in (value or {}).items()}
-    if cart_errors:
-        add_check(checks, "redis-cart-values", "Redis", "Cart contents match canonical events", "NOT_RUN",
-                  expected=dict(expected_cart), actual=None, reason=cart_errors[0])
-    else:
-        expected_cart_dict = {key: dict(value) for key, value in expected_cart.items()}
-        add_check(checks, "redis-cart-values", "Redis", "Cart contents match canonical events",
-                  "PASS" if actual_cart == expected_cart_dict else "FAIL",
-                  expected=expected_cart_dict, actual=actual_cart)
-    return "FAIL" if any(check["status"] == "FAIL" for check in checks) else "PASS"
+    expected: dict[str, dict[str, str]] = defaultdict(dict)
+    actual = {}
+    matches = True
+    for user_id, metric, value, calculated_at in rows:
+        snapshot = expected[user_id]
+        snapshot[metric] = value
+        if snapshot.setdefault("calculated_at", calculated_at) != calculated_at:
+            matches = False
+    for user_id, snapshot in expected.items():
+        key = f"user:window:{user_id}"
+        fields, hash_error = redis_hash(args, key)
+        expiry, ttl_error = run_redis(args, ["TTL", key])
+        if hash_error or ttl_error:
+            add_check(checks, "redis-window-values", "Redis", description, "NOT_RUN",
+                      reason=hash_error or ttl_error)
+            return "NOT_RUN"
+        ttl = int(expiry[0]) if expiry else -2
+        actual[user_id] = {"fields": fields, "ttlSeconds": ttl}
+        try:
+            matches = (
+                matches and ttl >= 0 and fields is not None
+                and fields.keys() == snapshot.keys() == expected_fields
+                and datetime.fromisoformat(fields["calculated_at"]) == datetime.fromisoformat(snapshot["calculated_at"])
+                and all(Decimal(fields[name]) == Decimal(snapshot[name]) for name in metrics)
+            )
+        except (InvalidOperation, ValueError):
+            matches = False
+    status = "PASS" if matches else "FAIL"
+    add_check(checks, "redis-window-values", "Redis", description, status, expected=dict(expected), actual=actual)
+    return status
 
 
 # 读取回放目录中的逐条失败证据；缺少可用报告时返回空列表。

@@ -62,7 +62,7 @@ class CampaignProposalDraftServiceTest {
         when(mapper.updateById(any(CampaignDraft.class))).thenReturn(1);
         when(validator.validate(any(CampaignDsl.class))).thenReturn(DslValidationResult.ok(List.of()));
         when(preview.preview(any(CampaignDsl.class))).thenReturn(
-                AudiencePreviewResult.builder().estimatedCount(42).dataVersion("v1").warnings(List.of()).build());
+                AudiencePreviewResult.builder().estimatedCount(42L).dataVersion("v1").warnings(List.of()).build());
         when(drafts.createDraft(eq(proposalId), eq(1024L), eq(""), any(CampaignDsl.class),
                 any(DslValidationResult.class), any(AudiencePreviewResult.class)))
                 .thenReturn(CampaignDraft.builder().id(77L).requestId(proposalId).operatorId(1024L).build());

@@ -53,7 +53,7 @@ public class EventPersistenceService {
      * Persist the canonical event and all MySQL downstream obligations atomically.
      *
      * @return result holding the canonical event (freshly inserted or loaded from DB on duplicate)
-     *         and the normalized context map to feed Redis/decision phases.
+     *         and the normalized context map for the marketing decision.
      * @throws RuntimeException on failure, so the transaction rolls back and Kafka cannot ACK
      */
     @Transactional(rollbackFor = Exception.class)
@@ -231,7 +231,7 @@ public class EventPersistenceService {
     }
 
     /**
-     * Result of Phase 1 persistence.
+     * Result of canonical event persistence.
      */
     public static class PersistResult {
         private final boolean ok;
@@ -239,7 +239,7 @@ public class EventPersistenceService {
         private final Map<String, Object> context;
 
         /**
-         * 组合持久化结果、事件实体及供后续画像和决策使用的上下文。
+         * 组合持久化结果、事件实体及营销决策上下文。
          */
         private PersistResult(boolean ok, UserEvent event, Map<String, Object> context) {
             this.ok = ok;

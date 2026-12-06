@@ -5,7 +5,6 @@ import com.pulseflow.campaign.attribution.ClickEventService;
 import com.pulseflow.campaign.attribution.ClickDeliveryNotVisibleException;
 import com.pulseflow.campaign.attribution.AttributionService;
 import com.pulseflow.common.enums.CompensationTaskType;
-import com.pulseflow.campaign.profile.RealtimeProfileUpdateService;
 import com.pulseflow.common.enums.CompensationStatus;
 import com.pulseflow.entity.DataCompensationTask;
 import com.pulseflow.event.service.EventPersistenceService;
@@ -21,24 +20,17 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 
 /**
- * Replays EVENT_REPLAY compensation tasks: re-run the Redis Lua update and
- * re-evaluate the decision engine for events whose Phase 2/3 failed.
+ * Replays marketing decisions from canonical MySQL events and retries trusted click visibility.
  *
  * <p>Flow (per execution):
  * <ol>
  *   <li>Recover stuck PROCESSING tasks (locked &gt; 5min, under retry limit) → PENDING.</li>
  *   <li>Claim ONE due PENDING task atomically via {@link CompensationClaimService}
  *       ({@code FOR UPDATE SKIP LOCKED}) — short transaction, no self-invocation.</li>
- *   <li>Process OUTSIDE any transaction: replay Redis + re-run decision.</li>
+ *   <li>Run the business operation outside the claim transaction.</li>
  *   <li>Update status (DONE / PENDING-with-backoff / FAILED) as single statements.</li>
  * </ol>
  *
- * <p>Processing happens outside the claim transaction so a slow Redis/decision
- * call does not hold a DB connection or row lock open.</p>
- *
- * <p><b>正确性约束</b>：Redis 重放或决策重试任一失败，必须走 handleFailure 退避重试，
- * 不能 markDone。否则补偿任务被标记成功，但实时画像 / 触达任务实际没恢复——
- * 直接破坏"Redis 故障补偿恢复"的核心承诺。</p>
  */
 @Slf4j
 @Component
@@ -47,7 +39,6 @@ public class CompensationJob {
 
     private final DataCompensationTaskMapper compensationTaskMapper;
     private final CompensationClaimService compensationClaimService;
-    private final RealtimeProfileUpdateService realtimeProfileUpdateService;
     private final DecisionEngine decisionEngine;
     private final JdbcTemplate jdbcTemplate;
     private final ClickEventService clickEventService;
@@ -84,7 +75,7 @@ public class CompensationJob {
             return;
         }
 
-        // Step 3: Process OUTSIDE transaction — Redis + decision are slow / external.
+        // Step 3: Process outside the claim transaction.
         try {
             if (CompensationTaskType.MARKETING_CLICK.name().equals(task.getTaskType())) {
                 if (clickEventService.retry(task.getEventId()) == ClickEventService.Result.PENDING) {
@@ -98,18 +89,7 @@ public class CompensationJob {
             }
             var canonical = events.loadCanonical(task.getEventId());
             var event = canonical.getEvent();
-            var eventMap = canonical.getContext();
-
-            // Redis 重放失败：直接走 handleFailure，不能 markDone。
-            // 委托 RealtimeProfileUpdateService，与 EventConsumer Phase 2 共用同一份 Lua。
-            boolean redisOk = realtimeProfileUpdateService.update(eventMap);
-            if (!redisOk) {
-                throw new IllegalStateException(
-                        "Redis replay failed for event: " + task.getEventId());
-            }
-
-            // 决策重试：基础设施异常会从 evaluate 向外抛（DecisionEngine 已修复为不吞异常）。
-            decisionEngine.evaluate(eventMap);
+            decisionEngine.evaluate(canonical.getContext());
 
             // Recover older EVENT_REPLAY target events too. New targets already
             // seed their durable task inside the event persistence transaction.

@@ -1,122 +1,236 @@
-# PulseFlow 主业务改造报告
+# PulseFlow 主业务架构与部署
 
-基线是 GitHub `main` 的 `3d89446`。PR #24 的 V9 已把发送结果并入 `delivery_task`，本次以该模型为基础。V10 扩展了 `user_event` 查询能力。最终评审新增 V11，用索引支持购物车变更排序，并为新归因任务约束稳定订单身份。
+统一行为指标基线为 GitHub `main` 的 `b82cc1746d98c7af8b3fc4412b94b971eb02032e`（PR #25）。V9 将发送结果并入 `delivery_task`，V10–V11 为支付和购物车事实提供索引。V12 为每个用户和指标保存一条窗口结果，并记录汇总任务最近完成的业务日期。
 
-## A. 范围与依赖审查
+此前，事件提交后要先更新 Redis 状态，再执行营销决策。定时圈选直读 MySQL 历史窗口结果，控制台独立维护缓存代际。现在，事件提交后直接进入决策，窗口指标由定时任务和查询回源统一更新。
 
-| 模块 | 保留及修改 | 停用或兼容处理 |
-|---|---|---|
-| 行为接入 | 核心生产者、模拟器、生成夹具和控制台筛选使用 `CONTENT_VIEW`、`ADD_CART`、`REMOVE_CART`、`ORDER_PAID`、`CLICK`。MySQL 继续按 `eventId` 持久化，首次插入和通用小时桶同事务。 | `LOGIN`、`SEARCH`、`LIKE`、`FAVORITE`、`SHARE`、`ORDER_CREATE` 仍可经原 API 接入和归档。历史查询、通用桶和已有显式配置的 EVENT 匹配继续可用。旧事件退出新统计、核心演示和新草稿。固定 v1 回放夹具保留用于兼容回归。 |
-| 画像 | 浏览与加购计入活跃日期，支付事实提供订单数。保留今日浏览、购物车和最近活跃时间。消费金额保留用于展示和聚合。 | 停止更新独立登录、搜索和收藏指标。保留历史 `active_7d`、旧摘要和 `user_tag` 行。现有标签规则读取最新历史值，标签策略停止写入。 |
-| Campaign 与 Agent | 事件属性规则沿用现有引擎。定时预览、聚合和执行使用同一召回谓词及规则比较。Java 校验新草稿，Agent 提案遵循同样的字段。 | 新草稿仅启用 `activeDays7d` 与 `orderCount30d` 的 AND 条件。已有 OR 草稿或使用退役字段的草稿需编辑后重新校验。已落库的规则仍可读，旧规则的 `active_7d` 名称映射到新活跃天数，旧计数行不会被读取为天数。既有非核心规则可作为定时召回的额外约束。 |
-| 发送与归因 | 保留 V9 的统一发送、重试、渠道回执、可信点击、宽限期、Last-Touch 及绩效事实。演示使用 IN_APP 与 PUSH。 | EMAIL 继续遵守原有模拟发送及未知结果处理。Agent、提案和鉴权数据保留。 |
+```mermaid
+flowchart LR
+    Kafka --> Consumer[EventConsumer]
+    Consumer -->|本地事务| Facts[(user_event)]
+    Consumer -->|同一事务| Hourly[(user_metric_hourly)]
+    Consumer -->|提交后| Event[EVENT 与 DELAYED 决策]
+    Hourly --> Daily[DailyMetricJob]
+    Daily --> Days[(user_metric_daily)]
+    Days --> Window[WindowMetricJob]
+    Hourly --> Window
+    Facts -->|去重订单| Window
+    Window -->|分页事务| Summary[(user_behavior_summary)]
+    Summary -->|提交后的批次结果| Cache[(Redis 窗口 Hash)]
+    Campaign[定时圈选与预览] -->|批量读| Cache
+    Campaign -->|缺失用户批量回源| Summary
+```
 
-## 指标与时效
+## 用户行为指标
 
-- 时间以 Java 进程的业务本地日期和规范事件时间 `effective_event_time` 为准。各 Java 节点需使用相同的业务时区和同步的时钟。最近 7 天与最近 30 天分别为 `[今天−6 日 00:00, 明天 00:00)` 与 `[今天−29 日 00:00, 明天 00:00)`。
-- `DailyMetricJob` 幂等重算最近 7 日已结束的小时。`WindowMetricJob` 合并这 7 日的日桶和小时桶，包含今天尚未汇总的小时与迟到写入。按用户对出现正计数的浏览或加购日期去重，得到 0–7 的 `active_days_7d`。多次浏览或同日两种行为均只贡献一天。
-- `order_count_30d` 从已持久化的 `ORDER_PAID` 计算。API 接收的 `ORDER_PAID` 代表上游报告支付成功。每个用户内，非空且不超过 256 UTF-8 字节的字符串或整数 `properties.orderId` 是业务标识，同一标识取保留历史里最早的有效支付时间。稳定标识缺失的旧客户端仍可接入，此时按唯一 `eventId` 计数，无法辨别同一真实订单的不同事件 ID。零金额支付也计入。较早的支付事实迟到且把订单移出 30 日窗口时，重新汇总会写入零值。支付身份来自上游契约，服务未对接支付结算系统。
-- `spend_30d` 按 30 日小时桶的支付事件金额求和，保持金额统计含义。不同事件 ID 报告同一订单时，订单数去重，金额统计仍可能重复累计。
-- 窗口批量读取限定当前自然日的摘要。跨日后旧摘要自然失效。存在活跃事实但当日快照尚未生成时，圈选等待首轮窗口汇总，保留应触发的计划槽。新活动行为在下一次窗口刷新进入候选，预览是当时的估算，应用偏好和发送频控会继续缩小实际发送人数。
-- SCHEDULED 每批最多 500 个启用账号。摘要中先匹配 `activeDays7d >= 2` 且 `orderCount30d == 0`，再判断附加规则和用户偏好。建任务的 READ COMMITTED 短事务锁定本次执行租约，并按批复核账号状态和支付事实。Redis 偏好读取和 Kafka 发布在这段事务之外。已提交的支付在该查询时可见，Kafka 在途或在该读之后提交的支付存在竞争窗口。在圈选与支付复核之间跨日的批次重新执行，发送阶段沿用现有流程。
+核心链路使用 `CONTENT_VIEW`、`ADD_CART`、`REMOVE_CART`、`ORDER_PAID`、`CLICK`。HTTP 接入和历史回放继续兼容基线已接受的事件。原始事件、首次小时指标累加、可信点击或支付归因义务在一个 MySQL 事务中写入。重复事件从 `user_event` 加载规范上下文。
 
-## B. 资源清单
+时间以 Java 的业务时区及 `effective_event_time` 为准。最近 7 天为 `[今天−6 日 00:00, 明天 00:00)`，最近 30 天为 `[今天−29 日 00:00, 明天 00:00)`。
 
-### XXL-JOB 与 Spring
-
-仓库注册九个 XXL-JOB Bean Handler。Admin 单独部署，应用默认连接 `localhost:8081/xxl-job-admin`，执行器为 `pulseflow-executor`，默认端口 9999。Cron、状态和失败策略保存在外部 Admin 数据库。当前工作区与验收环境没有已运行的业务 Admin 实例，表中周期是部署参考。部署时以 Admin 查询出的实际周期为准。
-
-| Handler | 入口与职责 | 建议周期 |
-|---|---|---|
-| `dailyMetricJob` | `DailyMetricJob.execute`，重算日桶 | 每 5 分钟 |
-| `windowMetricJob` | `WindowMetricJob.execute`，提交活跃、订单、金额快照并推进缓存代际 | 每 5 分钟，当天先于首次圈选 |
-| `campaignSelectionJob` | `CampaignSelectionJob.execute`，恢复租约、创建实例、分批召回，每轮最多 10 个待执行实例 | 每分钟，跨日首轮在窗口刷新后 |
-| `dispatchRetryJob` | `DispatchRetryJob.execute`，每轮重发最多 100 个待发布任务 | 每分钟 |
-| `retryCompensationJob` | `RetryCompensationJob.execute`，恢复渠道已写回执、到期重试和处理超时任务，每轮最多 100 条 | 每分钟 |
-| `compensationJob` | `CompensationJob.execute`，恢复领取超时并领取事件重放或营销点击校验任务 | 按吞吐设置，例如每 10 秒，积压时监控 |
-| `delayTaskRecoveryJob` | `DelayTaskRecoveryJob.execute`，每轮迁回最多 500 条超过 5 分钟的延迟任务 | 每分钟 |
-| `campaignPerformanceSummaryJob` | `CampaignPerformanceSummaryJob.execute`，聚合发送、点击和转化 | 每 5 分钟 |
-| `dataCleanupJob` | `DataCleanupJob.execute`，清理到期终态补偿和旧点击/归因任务数据 | 每日低峰 |
-
-Spring 仍负责进程内高频轮询。`DelayedTaskExecutor.executeDue` 每秒领取最多 50 条。`AttributionTaskConsumer.processAttributionTasks` 与 `reconcileOrphanedTasks` 分别每 30 秒领取、执行、恢复和对账。它们使用自己的 Redis 领取协议，与 Admin 调度分开。
-
-### MySQL
-
-| 核心表 | 职责与主要读写方 |
+| 指标 | 计算口径 |
 |---|---|
-| `user_profile` | 账号状态及基本资料。圈选、预览、Web 查询按账号读取。 |
-| `user_event` | 规范行为、支付、购物车变更和点击校验状态。事件持久化写，补偿、指标、Web 与最新事实校验读。V10 生成支付与购物车查询列和索引，V11 增加按有效时间和取消优先级检索的索引。 |
-| `user_metric_hourly` | 事件事务累加小时桶。日汇总、窗口汇总读。 |
-| `user_metric_daily` | 日汇总幂等写。窗口汇总读。 |
-| `user_behavior_summary` | 窗口快照。决策、预览、聚合与用户 API 读。 |
-| `campaign` | 触发配置、时间窗、状态、渠道及频控参数。决策、发送、定时 Job 和 Web 读，草稿确认及定时计划推进写。 |
-| `campaign_rule` | 已落库规则。草稿确认写，决策与 Web 读。 |
-| `campaign_execution` | 计划槽和重试状态。定时 Job 创建、领取、恢复和完成。 |
-| `delivery_task` | 唯一触达意图、发布与最终发送事实。DeliveryService、发布器、消费者、恢复 Job 写，归因和绩效读。 |
-| `in_app_message` | IN_APP 渠道回执，按业务键唯一。发送消费者写、恢复读。 |
-| `push_record` | PUSH 渠道回执，按业务键唯一。发送消费者写、恢复读。 |
-| `click_event` | 通过验证的营销点击。点击处理和补偿写，归因、绩效和查询读。 |
-| `attribution_task` | 购买归因任务、宽限与状态。事件事务建任务，归因消费者及对账读写。V11 对新任务的用户和稳定订单标识加唯一键。 |
-| `attribution_record` | 唯一归因结果。归因事务写，触达预过滤、统计和 Agent 读。 |
-| `campaign_performance_summary` | 活动效果摘要。绩效 Job 与计算器写，统计查询使用摘要或相同事实口径。 |
-| `data_compensation_task` | 事件重放和待确认点击的可重试义务。事件、点击、补偿与清理 Job 读写。 |
+| `active_days_7d` | 前 6 日的日指标和今日小时指标中，浏览或加购正计数的自然日去重数。 |
+| `order_count_30d` | 从 `ORDER_PAID` 取已提交支付事实。每用户内的有效稳定 `orderId` 归入保留历史中最早一笔支付所在的窗口，缺少稳定标识时按 `event_id`。稳定标识为截去首尾空格后 1–256 UTF-8 字节的字符串或整数。零金额支付也计入。 |
+| `spend_30d` | 前 29 日的支付日桶金额与今日支付小时桶金额求和。不同事件 ID 报告同一订单时，金额仍按事件求和，可能重复累计。 |
 
-在测试库，Flyway V11 后有 16 张核心业务表及 6 张其他表。后者为 `user_tag`、`agent_investigation_owner`、`ai_generation_record`、`campaign_ai_draft`、`campaign_ai_review`、`flyway_schema_history`。Python Agent 的独立库另行管理。
+`DailyMetricJob` 每日按小时桶覆盖重算最近 29 个已结束的自然日，并清除计算日及之后的日桶。迟到事件在下一次日汇总的补算区间内才进入日指标，随后进入窗口刷新。若有效日即将移出区间或需要提前生效，在 Admin 对 `dailyMetricJob` 执行一次，参数为已结束的业务日期 `yyyy-MM-dd`，随后执行窗口任务。首次日汇总就绪以空参数的完整执行为准。今日行为和原始支付订单计数在下一轮窗口计算生效。
+
+`WindowMetricJob` 固定 `user_profile.id` 高水位，每批最多 500 个账号，集合聚合后批量 UPSERT。窗口过期的值可减少至零，无行为账号也写出三个零值。每个账号的三个值与窗口时间在同一批事务中提交。
+
+日汇总和全量窗口计算以 `user_metric_job_day` 记录各自完成的业务日期。窗口任务在日汇总未记录为当天完成时跳过本轮。窗口完成日期用于运行记录。圈选和预览按账号使用最新的完整结果，允许同时使用不同批次的有效结果。首次部署、缺失或超龄的页面暂停匹配，预览返回提示和空预估数。
+
+### 窗口缓存一致性
+
+MySQL 是权威来源。窗口 Job 在每批提交后用 Redisson `RBatch` 同步三个指标及原始 `calculated_at`。读取按页比较时间戳，最大陈旧时间默认 900 秒，由 `PULSEFLOW_WINDOW_MAX_AGE_SECONDS` 配置。全部命中时跳过摘要表，部分命中时按缺失用户批量查询并回填。MySQL 检查时间戳处于允许范围、窗口边界对应其实际计算日，且三个指标完整并来自同一计算时间。未来时间和字段缺失均视为不可用。查询异常向调用方传播。
+
+Redis 读取异常时可整批回源。同步失败记录起始用户、数量和异常，MySQL 已提交结果可继续读取。缓存过期时刻取写入时间加 TTL 与计算时间加最大陈旧时间的较早值。回填沿用数据库中的计算时间。回填和主动同步并发时可能暂时覆盖较新的缓存，由下次同步或过期修正。
+
+| 正常跨日示例 | 指标与圈选行为 |
+|---|---|
+| 23:55 | 窗口任务计算并提交当日结果。 |
+| 00:00 | 日任务开始。如果日汇总还未完成，窗口任务跳过。圈选继续使用仍在时效范围内的上一轮结果。 |
+| 00:05–00:06 | 日汇总已完成时，窗口任务逐批写入新结果，圈选可以读取仍有效的旧批次和已经提交的新批次。 |
+
+调度间隔为 5 分钟，故障恢复时间取决于依赖可用性及任务完成情况。按默认有效期，23:55 计算的结果最迟使用到 00:10，即使缓存被回填。
+
+## 资源清单
+
+### MySQL 行为指标表
+
+| 表 | 主要列和约束 | 职责 |
+|---|---|---|
+| `user_event` | 主键 `id`，唯一 `event_id`，`user_id`、`event_type`、`target_id`、`event_time`、`received_at`、`effective_event_time`、`clock_skew`、`properties`、创建时间、营销点击字段。V10–V11 生成并索引 `paid_order_id`、`cart_item_id`、`cart_cancelled`。 | 原始行为、支付、购物车变更和可信点击事实。 |
+| `user_metric_hourly` | 主键 `id`，唯一 `(user_id, metric_hour, event_type)`，`event_count`、`duration_sum`、`amount_sum DECIMAL(12,2)`、创建与更新时间。 | 事件事务原子累加。 |
+| `user_metric_daily` | 主键 `id`，唯一 `(user_id, metric_date, event_type)`，`event_count`、`duration_sum`、`amount_sum DECIMAL(20,2)`、创建与更新时间。 | 已结束自然日的覆盖式汇总。日金额精度覆盖多个合法小时桶的合计。 |
+| `user_behavior_summary` | 主键 `id`，唯一 `(user_id, metric_type)`，`metric_value DECIMAL(20,2)`、`calculated_at`、`window_start`、`window_end`。 | 最新窗口结果，供圈选、预览、聚合与控制台读取。 |
+
+`user_metric_job_day` 以 `job_name` 为主键，保存 `business_date`。两条记录分别表示日汇总和窗口任务完成的日期。用户账号与基础数据由 `user_profile` 管理，已保存的标签规则查询 `user_tag` 的最新值。
+
+营销计划由 `campaign`、`campaign_rule`、`campaign_execution` 管理。`delivery_task` 保存触达意图、发布状态与最终发送事实，IN_APP 和 PUSH 以 `in_app_message`、`push_record` 保存渠道回执。可信点击和转化分别由 `click_event`、`attribution_task`、`attribution_record` 保存，活动绩效可汇总到 `campaign_performance_summary`。`data_compensation_task` 保存可重试的事件决策和点击验证义务。
 
 ### Redis
 
 | Key | 类型与职责 | 有效期及恢复 |
 |---|---|---|
-| `event:processed:{eventId}` | String，画像 Lua 的处理标记 | 7 天。MySQL 事件唯一约束和任务去重仍生效，Redis 标记随待处理事件重放恢复。 |
-| `user:rt:{userId}` | Hash，最近浏览或加购的有效时间 | 无 TTL，Redis 恢复依赖已有持久化或后续事件，控制台故障降级可读 MySQL。 |
-| `user:daily:{userId}:{yyyyMMdd}` | Hash，今日浏览次数供 User 360 查询 | 新写入 48 小时。旧字段隔离，历史未过期键可按实际运维需要定向清理。 |
-| `user:cart:{userId}` | Hash，商品项 ID 到属性 JSON | 无 TTL，从 MySQL 最新购物车事实更新，移除及支付按相同 `cartItemId` 删除。 |
-| `user:cart-version:{userId}:{cartItemId}` | String，购物车事实的排序版本 | 7 天。Lua 防止较旧的回放覆盖更新状态。每次处理购物车事件时，从索引读取当时最新的事实。 |
-| `user:window:{userId}`、`user:window:generation` | Hash 缓存和 String 代际，控制台读 | 画像缓存 5 分钟，按日期和代际失效。成功写入摘要后推进代际，Redis 异常回源。圈选与预览直接查 MySQL。 |
-| `delay:pending:DELAYED_CAMPAIGN`、`delay:processing:DELAYED_CAMPAIGN` | ZSET，分数为到期或领取毫秒 | 无 TTL，Lua 防止同一成员重复排队与并发领取。处理超过 5 分钟退回 pending，目标写入成功后移除源任务。 |
-| `delay:attribution`、`delay:attribution:processing` | ZSET，归因宽限、领取与重试 | 无 TTL，Lua 领取、超时回收、失败重排。MySQL PENDING 对账可重建。 |
-| `freq:user:{userId}:{date}` | String 用户日计数 | 24 小时，日期隔离。 |
+| `user:window:{userId}` | Hash，`active_days_7d`、`order_count_30d`、`spend_30d` 为十进制字符串，`calculated_at` 为业务时区的 ISO 本地时间 | TTL 默认 600 秒，由 `PULSEFLOW_WINDOW_CACHE_TTL_SECONDS` 配置，并受指标最大陈旧时间限制。主动同步和回源均可重建。 |
+| `delay:pending:DELAYED_CAMPAIGN`、`delay:processing:DELAYED_CAMPAIGN` | ZSET，分数为到期或领取毫秒 | 无 TTL。Lua 领取及校验领取所有权，超过 5 分钟迁回 pending。 |
+| `delay:attribution`、`delay:attribution:processing` | ZSET，归因宽限、领取与重试 | 无 TTL，MySQL PENDING 对账可重建。 |
+| `freq:user:{userId}:{date}` | String 用户日计数 | 24 小时，按日期隔离。 |
 | `freq:campaign:{campaignId}:{userId}` | String 活动与用户计数 | 7 天，随新预占刷新。 |
-| `freq:reserved:{taskId}` | String 任务重试预占 | 24 小时，重试优先使用已有预占。 |
-| `dnd:user:{userId}`、`unsub:{channel}` | String 开关和 Set 渠道退订成员 | 无 TTL。恢复依赖 Redis 持久化或配置重建。 |
+| `freq:reserved:{taskId}` | String 任务重试预占 | 24 小时，重试复用已有预占。 |
+| `dnd:user:{userId}`、`unsub:{channel}` | String 免打扰开关和 Set 渠道退订成员 | 无 TTL，依赖 Redis 持久化或配置重建。 |
+
+下线的键为 `user:rt:*`、`user:daily:*`、`user:cart:*`、`user:cart-version:*`、`event:processed:*`、`user:window:generation`。缺少 `calculated_at` 的旧 Hash 和旧编码的 `calendar_snapshot` 视为未命中，由回源和任务同步替换。写入以原子批次替换 Hash 并设置绝对过期时刻。停稳旧消费者和执行器后，可在核准的 Redis 实例和逻辑库用 `SCAN` 与有界 `UNLINK` 清理退役命名空间。
 
 ### Kafka
 
-| Topic | 生产者与消费者 | Key、分区及提交语义 |
+| Topic | 生产与消费 | 分区与并发 |
 |---|---|---|
-| `pulseflow.raw.events` | `EventService` 等待 broker 确认。`EventConsumer` 写入行为及归因义务，处理 Redis 和事件决策。组 `pulseflow-event-group`。 | `userId` 字符串，4 分区，应用配置单副本，消费者并发 4。 |
-| `pulseflow.delivery` | `DeliveryTaskPublisher` 在任务提交后发布，恢复 Job 重投。`DeliveryConsumer` 领取 MySQL 任务。组 `pulseflow-delivery-group`。 | `userId` 字符串，2 分区，应用配置单副本，消费者并发 2。 |
+| `pulseflow.raw.events` | `EventService` 等待 broker 确认，`EventConsumer` 提交事实后决策。组 `pulseflow-event-group`。 | 按用户分区，4 分区，消费者并发 4。 |
+| `pulseflow.delivery` | 任务提交后由发布器通知 `DeliveryConsumer`。组 `pulseflow-delivery-group`。 | 按用户分区，2 分区，消费者并发 2。 |
 
-两个监听器使用同一实际容器工厂。`enable-auto-commit=false`、`AckMode.RECORD`、同步提交。监听器正常返回才按记录提交 offset。失败可由错误处理器重新投递，业务基础设施异常使用固定 1 秒、无限次重试配置。事件后续失败仅在补偿记录成功后返回。任务 Kafka 消息用于唤醒，任务状态和内容从 MySQL 读取。
+两个监听器使用 `AckMode.RECORD` 和同步提交。监听器正常返回后提交 offset，基础设施异常按 Kafka 错误处理器的固定 1 秒重试配置重新投递。事件决策失败时，补偿记录成功写入才返回。
 
-## C. 链路与恢复
+### XXL-JOB 与进程内任务
 
-### EVENT 商品浏览实时促销
+仓库注册九个 Bean Handler。Admin 默认独立部署于 `localhost:8081/xxl-job-admin`，执行器默认 `pulseflow-executor`，端口 9999。任务频率与阻塞策略通过 Admin 持久化。
 
-`POST /api/events` → `pulseflow.raw.events` → `EventConsumer.consume` → `EventPersistenceService.persist` 提交原始事实及小时桶 → `RealtimeProfileUpdateService.update` → `DecisionEngine.evaluate` 匹配活动与启用规则 → 偏好检查 → `DeliveryService.createDeliveryTask`。重复事件以 MySQL 原始规范记录重放。画像或决策失败由 `data_compensation_task` 的 EVENT_REPLAY 继续，重放从 `user_event` 读取规范事实。重复投递保留现有补偿租约、退避和终态。发送去重键包含活动、用户和事件。
+| Handler | 职责 | 周期 |
+|---|---|---|
+| `dailyMetricJob` | 空参数重算最近 29 个已结束自然日 | 每天 00:00，`0 0 0 * * ?` |
+| `windowMetricJob` | 分批提交窗口指标，再同步 Redis | 每 5 分钟，`0 0/5 * * * ?` |
+| `campaignSelectionJob` | 恢复租约、建实例并圈选，每轮最多 10 个待执行实例 | 每分钟，`0 * * * * ?` |
+| `dispatchRetryJob` | 每轮重发最多 100 个待发布任务 | 每分钟 |
+| `retryCompensationJob` | 历史渠道回执、到期重试和超时恢复，每轮最多 100 条 | 每分钟 |
+| `compensationJob` | 恢复领取超时并处理事件重放或营销点击 | 按吞吐设置，例如每 10 秒 |
+| `delayTaskRecoveryJob` | 每轮恢复最多 500 条超过 5 分钟的延迟任务 | 每分钟 |
+| `campaignPerformanceSummaryJob` | 聚合发送、点击及转化 | 每 5 分钟 |
+| `dataCleanupJob` | 清理到期终态补偿和旧点击及归因任务 | 每日低峰 |
 
-### DELAYED 加购未购买提醒
+`DelayedTaskExecutor.executeDue` 每秒领取最多 50 条。`AttributionTaskConsumer` 的处理和对账各每 30 秒运行。
 
-`DecisionEngine.evaluate` 使用事件有效时间加 `delay_seconds` 确定 ZSET 到期，重放保留同一任务 ID 与原到期。`DelayedTaskExecutor` 原子领取，检查活动窗口、Redis 购物车及偏好。数据库用条件插入复核原加购是否仍是该商品的最新变更。有效时间相同则移除或支付优先，其余平局按数据库 ID。触达去重键与任务 ID 一致。异常保留 processing，由超时 Job 恢复。旧格式的有效队列成员可继续领取，带冒号或过长的商品 ID 使用基于原事件 ID 的新格式。
+## 三种营销链路
 
-Redis 整库丢失时，DELAYED 尚未生成 `delivery_task` 的队列没有 MySQL 对账来源。已有补偿义务或 Kafka 重放可以重新调度对应事件，不能保证恢复所有已提交 offset 的延迟任务。Redis 与 MySQL 短暂不同步时，条件插入拒绝已见到取消事实的旧加购。Redis 条目缺失时选择取消。相同购物车项的事件需使用同一个 `cartItemId`，队列持久化采用部署环境已有的 Redis 保障。支付或移除尚在途，或在最终插入的读视图之后提交时，仍有时间差。
+### EVENT
 
-### SCHEDULED 近期活跃未购买召回
+`POST /api/events` → Kafka → `EventPersistenceService.persist` 提交原始事实、小时桶及关联义务 → `DecisionEngine.evaluate` 匹配活动、当前事件属性及适用的标签规则 → 触达资格 → `DeliveryService.createDeliveryTask`。发送去重键包含活动、用户和事件。
 
-`CampaignSelectionJob.execute` 以版本条件推进下一触发时间，同事务写入 `campaign_execution`。活动没有 cron 时只执行一次。有 cron 时按表达式推进。唯一活动和计划槽避免重复建实例。PENDING → RUNNING 以条件更新领取。圈选在固定账号 ID 上界内分页。`DecisionEngine.evaluateBatch` 用窗口快照和偏好产生候选，写事务锁定并核对当前尝试及租期，再复核账号和支付，写入当页任务并续租。任务以执行 ID 与用户 ID 去重。成功 → DONE，异常或 10 分钟租约过期 → PENDING 重扫，耗尽三次重试后 → FAILED。租约过期或已被接管的尝试无法写入新任务和覆盖执行状态。
+决策异常记录为 `EVENT_REPLAY`。写补偿失败由 Kafka 重投。`CompensationJob` 从 MySQL 加载规范事件并重试决策。历史支付事件可在重放中补建归因任务，待验证的可信点击继续由 `MARKETING_CLICK` 处理。补偿领取、租约、超时回收、退避和终态使用现有协议。
 
-### 统一发送、点击、归因
+### SCHEDULED
 
-三路创建 `PENDING/PENDING` 的发送任务。提交后按用户分区发布，发布失败留待 `dispatchRetryJob`。迟到的确认以重试代次和发布时状态为条件，避免覆盖新一轮待发布。`DeliveryConsumer` CAS 领取 PROCESSING，优先核对既有渠道回执，再执行 Redis Lua 频控并记录新预占。任务进入 SENT、WAIT_RETRY、CANCELLED 或 FAILED。IN_APP/PUSH 在短事务内检查领取令牌并用唯一渠道业务键写回执。渠道成功而状态未更新时可从回执恢复发送时间。EMAIL 仍为模拟发送，已尝试但结果未知时进入失败终态。
+到期活动的首个账号页可用后，`CampaignSelectionJob` 用版本条件推进计划槽，并同事务生成唯一的 `campaign_execution`。领取 PENDING 后按固定账号 ID 上界分页。`DecisionEngine.evaluateBatch` 用窗口指标匹配近 7 天活跃至少两日且近 30 天无支付的账号，再应用活动规则和触达资格。写事务校验并续约执行租约，复核账号，并以执行当天的窗口复核支付。去重键为执行 ID 与用户 ID。
 
-可信 CLICK 必须来自带机器凭据的入口，与用户及已发送任务匹配且点击时间不早于发送。暂未看到发送状态时创建点击补偿。`ORDER_PAID` 的归因任务与原始事件同事务提交。新任务按用户和稳定订单 ID 去重并保留这条幂等记录。已存在的历史结果原样保留。缺少订单 ID 的事件沿用目标事件 ID。`AttributionTaskConsumer` 在 5 分钟宽限后从过去 24 小时内选最近有效点击，归因写入和任务状态更新同事务。DB 对账可补回遗失的 Redis 归因队列，结果由绩效 Job 汇总。
+首个账号页不可用时保留待触发的计划槽。执行中发现任一页的账号缺少完整有效指标时，原执行退回 PENDING，保留重试次数并记录原因。下次从第一页恢复，已提交的页由执行与用户去重键保护。全轮完成后进入 DONE。基础设施异常或 10 分钟租约过期继续使用既有失败重试，耗尽三次重试后进入 FAILED。
 
-## D. 迁移、发布与验证
+预览共享窗口读取、时效判断、召回谓词、规则比较及支付事实检查。预览遇到不可用页时返回空预估数和提示。站点基线需要候选指标齐备。实际触达还取决于活动状态、用户偏好与发送频控。支付在最终查询之后提交时仍有竞争窗口，已提交且可见的支付由复核排除。
 
-1. 在 XXL-JOB Admin 停止 `tagRecalcJob` 并停稳该任务，核对是否有其他作业把它配置为子任务。停掉 Admin 调度节点后也可对其独立数据库运行 [下线 SQL](operations/retire-tag-recalc-xxl.sql)。脚本保留定义和历史，仅将目标执行器的 Bean 任务置为停止。停用字段依据 [XXL-JOB 2.4.1 Admin 实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/service/impl/XxlJobServiceImpl.java)。检查实际周期，确保跨日后先刷新窗口。
-2. 停稳旧消费实例和执行器并备份，再执行 Flyway 到 V11。V10 保留旧摘要并扩展金额精度，V11 调整购物车检索索引并增加归因订单键。索引构建的 IO、耗时和元数据锁需要按实际 `user_event` 规模评估。保留 Kafka offset、Redis 队列和频控。MySQL DDL 按语句提交。迁移中断后先核对实际 schema 和 Flyway 历史，再按备份恢复流程处置。
-3. 首次刷新窗口后启用定时圈选。核对九个 Handler、校验已支付排除，并用归档和渠道结果追踪一条三模式样例。切换旧草稿前重新预览。外部 Admin 的部署变更需按目标环境执行。
+### DELAYED
 
-额外修复包括 Redis 读写与 Lua 编码错配、队列领取所有权、旧加购误触达、计划槽推进与实例写入不原子、ONCE 活动误重复，以及规则读取的基础设施异常被当作不匹配。
+`DecisionEngine` 将加购事件有效时间加 `delay_seconds` 作为到期时间，以活动、用户及原始加购事实标识任务。Redis Lua 将到期任务从 pending 原子迁至 processing。`DelayedTaskExecutor` 检查活动与触达资格，`DeliveryTaskMapper.insertIfLatestCartAddition` 在建任务时要求该原始加购仍为最新商品项变更。相同有效时间下移除或支付优先，其余平局按数据库 ID。再次加购会使旧加购的任务失效。任务与触达共用去重键，处理失败保留 processing 并由超时任务恢复。
 
-最终评审的问题清单、验证命令及部署边界见 [PR #25 合并评审](validation/pr25-final-review.md)。
+相同商品项的加购、移除和支付需使用一致的 `cartItemId`。Redis 整库丢失时，尚未生成触达任务的队列依赖原有持久化、补偿义务或 Kafka 重放恢复。支付或移除在最终插入的读视图之后才提交时仍有时间差。
+
+### 统一发送与归因
+
+三种触发创建发送任务，提交后发布到 Kafka，失败由 `dispatchRetryJob` 重发。消费者 CAS 领取任务，核对既有渠道回执、执行 Lua 频控并记录预占，再调用渠道发送。IN_APP 和 PUSH 以唯一渠道业务键写回执，任务状态可从已提交的回执恢复。EMAIL 沿用模拟发送和未知结果处理。
+
+可信点击需来自受信入口并匹配已发送任务，暂时不可验证时入补偿。原始支付与归因任务同事务提交。V11 对新任务按稳定订单身份去重。归因消费者在 5 分钟宽限后从 24 小时内选最近有效点击，持久化归因与任务完成状态。Redis 归因队列可从 MySQL 对账。
+
+## 发布操作
+
+### 已保存规则核查
+
+仓库演示和回放夹具的 EVENT 活动使用事件属性规则，SCHEDULED 活动使用窗口规则。V12 上线前应在目标数据库核查已启用规则，特别是手工配置的活动。
+
+```sql
+WITH enabled_rules AS (
+    SELECT c.id AS campaign_id, c.name, c.status, c.trigger_type,
+           r.id AS rule_id, r.rule_type, r.rule_config,
+           JSON_UNQUOTE(JSON_EXTRACT(r.rule_config, '$.metricType')) AS metric_type,
+           JSON_CONTAINS_PATH(r.rule_config, 'one', '$.metricType') AS has_metric,
+           JSON_CONTAINS_PATH(r.rule_config, 'one', '$.tagName') AS has_tag
+    FROM campaign c JOIN campaign_rule r ON r.campaign_id = c.id
+    WHERE c.status IN ('ACTIVE', 'PAUSED', 'DRAFT') AND r.enabled = 1
+)
+SELECT * FROM enabled_rules
+WHERE trigger_type IN ('EVENT', 'SCHEDULED') AND (
+    rule_type NOT IN ('EVENT', 'PROFILE', 'FREQUENCY')
+    OR (trigger_type = 'EVENT' AND rule_type IN ('PROFILE', 'FREQUENCY')
+        AND (has_metric = 1 OR has_tag = 0 OR rule_type = 'FREQUENCY'))
+    OR (trigger_type = 'SCHEDULED' AND (
+        rule_type = 'EVENT' OR
+        (rule_type IN ('PROFILE', 'FREQUENCY') AND (has_metric = 1 OR has_tag = 0 OR rule_type = 'FREQUENCY')
+         AND (has_tag = 1 OR COALESCE(metric_type, '') NOT IN (
+             'activeDays7d', 'active_7d', 'active_days_7d', 'orderCount30d', 'order_count_30d', 'spend30d', 'spend_30d'
+         )))
+    ))
+)
+ORDER BY campaign_id, rule_id;
+```
+
+EVENT 的指标规则在运行时返回不匹配。运营确认后，可将规则改为等价的当前事件属性条件，或单独建立使用现有窗口指标的 SCHEDULED 活动。无法等价迁移的活动可整体暂停，以保留原 AND 条件及审计记录，避免移除单条规则放宽匹配范围。SCHEDULED 仅从当前窗口读取上述三个指标及其别名。退役事实指标应按同样方式重审。DSL 草稿继续支持 `activeDays7d` 和 `orderCount30d` 的 AND 条件。
+
+### V12 备份与核验
+
+1. 停稳旧应用、旧指标任务和定时圈选。核查外部消费者是否使用窗口结果的多版本历史。仓库中的决策、控制台、Agent 人群聚合和回放校验均使用最新值。对历史业务先保留可用归档并完成切换。
+2. 从实际业务库备份 `user_behavior_summary`、`user_metric_daily` 和本次将调整的活动配置。示例使用 MySQL 8 客户端，按环境填写主机、库名和备份路径。
+
+   ```sh
+   mysqldump --single-transaction --set-gtid-purged=OFF -h DB_HOST -u DB_USER -p PULSEFLOW_DB user_behavior_summary user_metric_daily campaign campaign_rule --result-file=pulseflow-before-v12.sql
+   ```
+
+3. 记录迁移前的不同用户指标对数量。执行 Flyway 到 V12，核查行数等于迁移前不同指标对数量，抽样比较保留值和窗口边界。有效自然日记录优先，随后按 `calculated_at` 和 ID 降序取一条。缺乏有效窗口的指标保留最新记录用于备查。MySQL DDL 会隐式提交，失败后先核对实际表结构及 Flyway 历史，再依据备份恢复。
+
+   ```sql
+   SELECT COUNT(*) AS rows_total, COUNT(DISTINCT user_id, metric_type) AS metric_pairs
+   FROM user_behavior_summary;
+   SHOW INDEX FROM user_behavior_summary WHERE Key_name = 'uk_user_metric';
+   SELECT version, success FROM flyway_schema_history WHERE version = '12';
+   ```
+
+4. 按下节配置任务后，手动执行空参数 `dailyMetricJob`，成功后执行 `windowMetricJob`。核查当天两条完成记录、真实零值及 Redis TTL，再启动定时圈选。切换 User 360 时同步发布前端，用户详情新增 `lastActiveAt` 和 `todayViews`，移除原画像字段。仍有窗口未计算时，列表和详情显示缺失。
+
+   ```sql
+   SELECT job_name, business_date FROM user_metric_job_day ORDER BY job_name;
+   SELECT user_id, metric_type, metric_value, calculated_at, window_start, window_end
+   FROM user_behavior_summary WHERE user_id = 1024 ORDER BY metric_type;
+   ```
+
+   ```sh
+   redis-cli HGETALL user:window:1024
+   redis-cli TTL user:window:1024
+   ```
+
+### XXL-JOB Admin 配置
+
+1. 在 **执行器管理** 将上述三个任务绑定到只含一个固定实例地址的执行器组。单实例环境可使用 `pulseflow-executor`。多副本环境可为指标和圈选单独配置一个手动注册的执行器组，这三个 Handler 指向同一固定执行器地址，其他调度按原组管理。Admin 和 Java 执行器采用同一业务时区并同步时钟。
+2. 在 **任务管理** 查找三个 Bean Handler，各保留一条启用配置。先停止旧调度并等任务退出。调度类型选 **CRON** 并填写上表表达式，路由选 **FIRST**，阻塞处理选 **单机串行**（`SERIAL_EXECUTION`）。定时参数留空。建议使用以下失败重试和错过调度配置，首轮手工校验后再启动。
+
+   | Handler | 失败重试次数 | 错过调度 |
+   |---|---|---|
+   | `dailyMetricJob` | 2 | 立即执行一次（`FIRE_ONCE_NOW`） |
+   | `windowMetricJob` | 1 | 忽略（`DO_NOTHING`），等待下一轮 |
+   | `campaignSelectionJob` | 1 | 忽略（`DO_NOTHING`），下一轮处理到期计划槽 |
+
+3. 单机串行作用于接收实例中同一 Job ID 的任务队列，FIRST 路由取地址列表的首项。固定路由和单地址是这三项任务避免重叠的部署前提。切换地址前停止触发并等旧实例退出。多实例自动注册、多个活动 Job ID 或向不同节点手动触发会绕过此前提。 [XXL-JOB 阻塞策略](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-core/src/main/java/com/xxl/job/core/enums/ExecutorBlockStrategyEnum.java) [FIRST 路由实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/core/route/strategy/ExecutorRouteFirst.java)
+4. 在 Admin 配置 SMTP（`spring.mail.*`），为三个任务填写值班告警邮箱，并在测试环境验证失败日志和邮件。Admin 可在重试期间发送失败告警。日指标未就绪导致的窗口跳过和指标超龄导致的圈选暂停属于业务等待，可通过执行日志、`user_metric_job_day` 和抽样的 `calculated_at` 核验。 [失败监控实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/core/thread/JobFailMonitorHelper.java) [邮件告警实现](https://github.com/xuxueli/xxl-job/blob/2.4.1/xxl-job-admin/src/main/java/com/xxl/job/admin/core/alarm/impl/EmailJobAlarm.java)
+5. 重试耗尽时，先在 **任务日志** 查看调度和执行错误并修复依赖。日汇总失败时，以空参数执行一次 `dailyMetricJob`，确认业务日期更新后执行 `windowMetricJob`。窗口任务单独失败时，日汇总就绪后补跑窗口任务即可。确认样本窗口有完整且未超龄的三个指标后，等待下一分钟或手动执行一次 `campaignSelectionJob`。逐活动的 PENDING 实例由原执行机制恢复。人工补跑沿用同一 Job ID 和固定地址。
+6. 在 Admin 的独立数据库核查每个 Handler 只有一条启用记录且地址列表只有一个目标。若仍有历史 `tagRecalcJob`，继续使用原下线说明。 [历史任务下线 SQL](operations/retire-tag-recalc-xxl.sql)
+
+   ```sql
+   SELECT j.id, g.app_name, g.address_type, g.address_list, j.executor_handler,
+          j.schedule_type, j.schedule_conf, j.executor_param, j.executor_route_strategy,
+          j.executor_block_strategy, j.misfire_strategy, j.executor_fail_retry_count,
+          j.alarm_email, j.trigger_status
+   FROM xxl_job_info j JOIN xxl_job_group g ON g.id = j.job_group
+   WHERE j.glue_type = 'BEAN'
+     AND j.executor_handler IN ('dailyMetricJob', 'windowMetricJob', 'campaignSelectionJob')
+   ORDER BY j.executor_handler, j.id;
+   ```
+
+## 验证范围
+
+时效调整通过 Java 多模块构建、31 项定向单测、11 项 MySQL、Redis、Kafka 集成用例和 9 项 Functional 离线用例。覆盖日汇总就绪检查、跨日读取、Redis 与 MySQL 时效一致性、回填期限、后续分页暂停恢复以及支付复核、补偿和延迟触达。V12 及原链路的验证见 [PR #26 记录](https://github.com/kkaaakk/PulseFlow/pull/26)。
+
+目标 Admin 配置、SMTP 告警和规模化窗口刷新仍需在目标环境核验。本地验证采用定向用例，完整 Functional Replay 和容量压测未执行。上一轮营销主链路的历史验收见 [PR #25 合并评审](validation/pr25-final-review.md)。

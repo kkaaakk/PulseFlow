@@ -8,6 +8,7 @@ import com.pulseflow.campaign.validation.DslToRuleConverter;
 import com.pulseflow.entity.CampaignRule;
 import com.pulseflow.entity.UserProfile;
 import com.pulseflow.mapper.UserProfileMapper;
+import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -36,24 +37,27 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
         LocalDateTime now = LocalDateTime.now();
         AudiencePreviewResult.AudiencePreviewResultBuilder result = AudiencePreviewResult.builder()
                 .calculatedAt(now)
-                .dataVersion("profile-" + now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")))
                 .calculationMode("SNAPSHOT");
 
         try {
             List<Long> candidates = enabledCandidateIds();
-            List<Long> matched = match(dsl, candidates, now);
+            List<Long> matched = match(dsl, candidates);
             List<String> warnings = candidates.size() == CANDIDATE_LIMIT
                     ? List.of("preview limited to 50000 enabled accounts") : List.of();
-            return result.estimatedCount(matched.size()).warnings(warnings).build();
+            return result.estimatedCount((long) matched.size())
+                    .dataVersion("window-" + now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")))
+                    .warnings(warnings).build();
+        } catch (WindowMetricsUnavailableException e) {
+            return result.warnings(List.of("preview failed: " + e.getMessage())).build();
         } catch (RuntimeException e) {
             log.warn("Audience preview failed", e);
-            return result.estimatedCount(0).warnings(List.of("preview failed: " + e.getMessage())).build();
+            return result.warnings(List.of("preview failed: " + e.getMessage())).build();
         }
     }
 
     @Override
     public List<Long> previewUserIds(CampaignDsl dsl, int limit) {
-        List<Long> matched = match(dsl, enabledCandidateIds(), LocalDateTime.now());
+        List<Long> matched = match(dsl, enabledCandidateIds());
         return matched.size() <= limit ? matched : List.of();
     }
 
@@ -66,7 +70,7 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
                 .stream().map(UserProfile::getUserId).toList();
     }
 
-    public List<Long> match(CampaignDsl dsl, List<Long> candidates, LocalDateTime now) {
+    public List<Long> match(CampaignDsl dsl, List<Long> candidates) {
         if (dsl == null || dsl.getAudience() == null || dsl.getAudience().getConditions() == null
                 || dsl.getAudience().getConditions().isEmpty()) {
             return List.of();
@@ -81,7 +85,7 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
         List<Long> matched = new ArrayList<>();
         for (int offset = 0; offset < candidates.size(); offset += PAGE_SIZE) {
             List<Long> page = candidates.subList(offset, Math.min(offset + PAGE_SIZE, candidates.size()));
-            matched.addAll(decisionEngine.matchScheduledAudience(page, rules, now));
+            matched.addAll(decisionEngine.matchScheduledAudience(page, rules, LocalDateTime.now()));
         }
         return matched;
     }

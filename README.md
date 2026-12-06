@@ -1,17 +1,19 @@
 # PulseFlow
 
-PulseFlow 是事件驱动的用户画像与 Campaign 平台。Java 服务负责权威数据、规则决策、频控、触达、归因，以及确定性 Campaign 规划能力。
+PulseFlow 是事件驱动的用户行为指标与 Campaign 平台。Java 服务负责权威数据、规则决策、频控、触达、归因，以及确定性 Campaign 规划能力。
 
 ## 业务链路
 
 ```text
-Event API → Kafka → MySQL 事件事实 → Profile (Redis / MySQL)
-          → Campaign Selection → Frequency Control → Delivery
-          → Click / Conversion → Last-Touch Attribution
-          → Campaign Performance Summary
+Event API → Kafka → MySQL 原始行为及小时指标 → EVENT 决策与 DELAYED 调度
+历史日指标 + 今日小时指标 + 支付事实 → MySQL 窗口指标 → Redis 批量缓存
+窗口指标 → SCHEDULED 圈选 → 支付事实复核
+三种触发 → 触达任务 → 频控与发送 → 点击、归因及活动绩效
 ```
 
 `pulseflow-campaign` 还提供 Campaign DSL 校验、字段白名单、规则转换、人群预估、草稿保存/编辑/确认、内容事实校验和绩效计算。草稿确认后创建状态为 `DRAFT` 的 Campaign，后续执行仍由原有规则与触达链路负责。
+
+指标口径、V12 迁移和 XXL-JOB Admin 配置见 [主业务架构与部署](docs/marketing-core-convergence.md)。
 
 ## Agent 接入边界
 
@@ -39,7 +41,7 @@ Java 登录用户 → 生成 Draft → 人工确认草稿 → Campaign / Campaig
 |---|---|
 | `pulseflow-common` | 公共实体、Mapper、DTO 与工具 |
 | `pulseflow-event` | 行为接入、Kafka 消费、幂等持久化 |
-| `pulseflow-profile` | 实时、窗口和长期用户画像 |
+| `pulseflow-profile` | 窗口指标缓存与回源、用户标签和触达偏好 |
 | `pulseflow-campaign` | Campaign 规划、校验、决策、频控、触达、归因、分析 |
 | `pulseflow-job` | 日桶与窗口指标、Campaign 圈选、绩效汇总和恢复任务 |
 | `pulseflow-simulator` | 演示数据模拟 |

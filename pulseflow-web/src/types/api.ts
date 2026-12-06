@@ -130,9 +130,9 @@ export interface UserListItem {
   avatar?: string
   status: number
   lastActiveAt?: string
-  activeDays7d: number
-  orderCount30d: number
-  spend30d: number
+  activeDays7d: number | null
+  orderCount30d: number | null
+  spend30d: number | null
   tags: string[]
 }
 
@@ -160,10 +160,9 @@ export interface EventView {
 
 export interface UserDetail {
   profile: UserProfileView
-  realtimeMetrics: Record<string, string>
-  realtimeSource: string
-  realtimeAvailable: boolean
-  windowMetrics: Record<string, any>
+  lastActiveAt?: string | null
+  todayViews: number
+  windowMetrics: Partial<Pick<UserListItem, 'activeDays7d' | 'orderCount30d' | 'spend30d'>>
   tags: string[]
   recentEvents: PageResponse<EventView>
 }
