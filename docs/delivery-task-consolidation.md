@@ -55,9 +55,9 @@ EMAIL 仍是日志模拟，不存在 SMTP 或供应商收件证明。发送前�
 
 ## CLICK、归因和指标
 
-PR #23 的可信服务端来源令牌、用户/任务校验、VALID/REJECTED/PENDING、MARKETING_CLICK 补偿、source_event_id 唯一键及事务回滚全部保留。成功条件为 task.status=SENT 且 sent_at 非空且 sent_at<=effective_event_time。尚未可见的成功继续补偿，恢复使用原时间，所以恢复前已经发生的真实点击不会被恢复时刻错误拒绝。CANCELLED/FAILED 点击按现有规则终止；EMAIL 未知结果不能生成有效点击。
+PR #23 的可信服务端来源令牌、用户/任务校验、VALID/REJECTED、source_event_id 唯一键及事务回滚保留。后续可靠性收敛（V13）取消了点击对发送状态与 `sent_at` 的依赖：发送回执和点击可能以任意顺序可见，`PENDING` 点击、`MARKETING_CLICK` 补偿及可见性耗尽状态已删除。`CANCELLED`/`FAILED` 终态不可投递任务仍拒绝；EMAIL 未知结果不影响点击事实本身的有效性判断。
 
-ClickEventMapper 的共享有效性 SQL 只关联 task 和可信 user_event，不再 JOIN 旧结果表。Last-Touch 保留先过滤有效性再排序、24h 窗口、5min 宽限、行锁领取/任务幂等、Redis 恢复及 PENDING 点击阻止提前结束。旧无来源点击与归因明细保留，迁移不授信。
+ClickEventMapper 的共享有效性 SQL 只关联任务归属和可信 user_event，不再 JOIN 旧结果表，也不再要求 SENT/sent_at。Last-Touch 保留先过滤有效性再排序、24h 窗口、5min 宽限、MySQL 行锁领取/任务幂等与失败退避；归因调度不再依赖 Redis。旧无来源点击与归因明细保留，迁移不授信。
 
 | 指标 | 合并后定义 |
 |---|---|

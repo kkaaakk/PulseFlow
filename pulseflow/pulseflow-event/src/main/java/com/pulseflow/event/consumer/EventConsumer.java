@@ -4,9 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.pulseflow.campaign.decision.DecisionEngine;
-import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.event.service.EventPersistenceService;
-import com.pulseflow.mapper.DataCompensationTaskMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -15,14 +13,23 @@ import org.springframework.stereotype.Component;
 
 import java.util.Map;
 
-/** Persist the canonical fact and hourly bucket, then evaluate the committed event. */
+/**
+ * Persist the canonical fact and hourly bucket, then evaluate the committed event.
+ *
+ * <p>Persistence and the marketing decision now share one failure contract: any failure
+ * escapes the listener, the offset is not committed, and the container's error handler
+ * redelivers the record. Redelivery is safe because persistence reloads the canonical
+ * event from MySQL, marketing clicks have a unique source-event key, delivery tasks are
+ * deduplicated by their stable business key, and delayed tasks are added idempotently.
+ * The previous {@code EVENT_REPLAY} compensation table existed only to turn a decision
+ * failure into an acknowledged message, so it is no longer needed.</p>
+ */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class EventConsumer {
 
     private final EventPersistenceService eventPersistenceService;
-    private final DataCompensationTaskMapper compensationTaskMapper;
     private final DecisionEngine decisionEngine;
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper()
@@ -38,18 +45,12 @@ public class EventConsumer {
         log.info("Consuming event: eventId={}, offset={}", eventId, record.offset());
 
         EventPersistenceService.PersistResult persisted = eventPersistenceService.persist(rawEventMap);
-        if (!persisted.isOk()) {
-            throw new IllegalStateException("Persistence failed for event: " + eventId);
-        }
-
-        Map<String, Object> ctx = persisted.getContext();
+        Map<String, Object> ctx = persisted.context();
         try {
             decisionEngine.evaluate(ctx);
         } catch (Exception e) {
-            String canonicalId = (String) ctx.get("eventId");
-            log.error("Marketing decision failed for event {}", canonicalId, e);
-            // Preserve existing leases and backoff. A write failure propagates to Kafka.
-            compensationTaskMapper.ensureEventReplayPending(canonicalId, JsonUtil.toJson(ctx));
+            log.error("Marketing decision failed for event {}; Kafka will redeliver", ctx.get("eventId"), e);
+            throw e;
         }
     }
 

@@ -54,9 +54,9 @@ Kafka 原始事件
 
 `user_event.event_id` 防止重复写事实。首次成功插入时原子累加对应小时桶。事务失败时事实、小时桶及事务内业务一起回滚。重复消费从 MySQL 读取规范事件后重试决策，触达任务由业务键去重。
 
-### 3.1.4 补偿机制
+### 3.1.4 失败重投
 
-决策异常时，消费者通过 `data_compensation_task` 持久化 `EVENT_REPLAY`。补偿写入失败继续抛给 Kafka。补偿 Job 按原租约和退避策略领取任务，从 `user_event` 读取规范事件并重试决策。历史支付任务仍可在重放中恢复归因义务，待确认的可信点击继续使用 `MARKETING_CLICK`。
+持久化和营销决策共享同一个失败契约：任何异常都从监听器抛出，offset 不提交，由容器错误处理器重投。重投安全的前提是持久化从 MySQL 读取规范事件、点击事实有 `source_event_id` 唯一键、触达任务由稳定业务键去重、延迟任务幂等加入。原先的 `EVENT_REPLAY` 补偿表只是把“决策失败”转成已确认消息，现已删除；持续失败会占用该分区（4 分区按 userId 隔离），根因修复后自动恢复，消息不丢失。
 
 ### 3.1.5 转化事件
 
@@ -183,7 +183,7 @@ execution DONE
   → 向上抛
 ```
 
-事件触发场景由 `EventConsumer` 将基础设施失败转成 `EVENT_REPLAY` 补偿。定时场景由 `CampaignSelectionJob` 将 execution 置为待重试状态。若发现窗口页缺失或超龄，则保留原执行为 PENDING 并等待窗口恢复，重试次数保留原值。
+事件触发场景由 `EventConsumer` 将基础设施异常直接抛给 Kafka 重投。定时场景由 `CampaignSelectionJob` 将 execution 置为待重试状态。若发现窗口页缺失或超龄，则保留原执行为 PENDING 并等待窗口恢复，重试次数保留原值。
 
 ---
 
@@ -336,26 +336,21 @@ CLICK_LAST_TOUCH
 ### 3.5.2 完整流程
 
 ```text
-消息发送
-  ↓
-delivery_task.status=SENT + sent_at
+消息发送（发送状态与回执可见性不参与点击有效性）
   ↓
 用户点击
   ↓
-click_event
+click_event（可信来源 + 任务归属 + 唯一 source_event_id）
   ↓
 ORDER_PAID 等目标事件进入 EventConsumer
   ↓
-attribution_task
+attribution_task（PENDING，next_retry_at=宽限到期）
   ↓
-Redis delay:attribution 等待宽限窗口
+AttributionTaskConsumer 扫描 MySQL 到期任务
   ↓
-AttributionTaskConsumer
+短事务行锁 + 24h 内有效 click_event
   ↓
-查询 24h 内有效 click_event
-  ↓
-过滤 click_time >= delivery_task.sent_at
-     click_time < target_event_time
+过滤 click_time < target_event_time
   ↓
 选择最近一条 click
   ↓

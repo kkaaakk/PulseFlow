@@ -725,7 +725,6 @@ def manifest_for(
                     }
                     for row in canonical[:5]
                 ],
-                "compensationByStatus": {},
             },
             "scheduledOutputs": {
                 "dailyMetrics": "requires-dailyMetricJob",

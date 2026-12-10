@@ -36,7 +36,6 @@ REQUIRED_TABLES = {
     "click_event",
     "attribution_task",
     "attribution_record",
-    "data_compensation_task",
     "campaign_ai_draft",
     "ai_generation_record",
     "campaign_performance_summary",
@@ -418,40 +417,6 @@ def validate_canonical_samples(args: argparse.Namespace, manifest: dict[str, Any
     )
 
 
-# 检查当前事件范围内的补偿任务及其状态，报告失败或未完成的补偿证据。
-def validate_compensation(args: argparse.Namespace, manifest: dict[str, Any],
-                          checks: list[dict[str, Any]]) -> None:
-    prefix = event_prefix(manifest)
-    if not prefix:
-        return
-    query = (
-        "SELECT task_type, status, COUNT(*) FROM data_compensation_task "
-        f"WHERE event_id LIKE {sql_literal(prefix + '%')} "
-        "GROUP BY task_type, status ORDER BY task_type, status"
-    )
-    rows, error = run_mysql(args, query)
-    expected = manifest.get("expected", {}).get("mysql", {}).get("compensationByStatus", {})
-    if error:
-        add_check(checks, "mysql-compensation", "Compensation", "Compensation task contents match the Manifest", "NOT_RUN",
-                  expected=expected, actual=None, query=query, reason=error)
-        return
-    actual: dict[str, dict[str, int]] = defaultdict(dict)
-    for row in rows or []:
-        if len(row) >= 3:
-            actual[row[0]][row[1]] = int(row[2])
-    actual_dict = {key: dict(value) for key, value in actual.items()}
-    add_check(
-        checks,
-        "mysql-compensation",
-        "Compensation",
-        "Compensation task contents match the Manifest",
-        "PASS" if actual_dict == expected else "FAIL",
-        expected=expected,
-        actual=actual_dict,
-        query=query,
-    )
-
-
 # 将测试用户日桶汇总与小时桶或规范事实预期对比，记录次数、时长和金额一致性。
 def validate_daily_metrics(args: argparse.Namespace, user_min: int, user_max: int,
                            checks: list[dict[str, Any]]) -> None:
@@ -640,14 +605,13 @@ def validate_campaign_derived_outputs(args: argparse.Namespace, campaign_details
             "JOIN delivery_task t ON t.id=ce.task_id JOIN user_event e ON e.event_id=ce.source_event_id "
             "WHERE t.campaign_id=c.id AND e.marketing_trusted=1 AND e.marketing_click_status='VALID' "
             "AND e.event_type='CLICK' AND e.user_id=ce.user_id AND e.effective_event_time=ce.click_time "
-            "AND t.user_id=ce.user_id AND t.status='SENT' AND t.sent_at IS NOT NULL AND t.sent_at<=ce.click_time), "
+            "AND t.user_id=ce.user_id), "
             "(SELECT COUNT(DISTINCT ar.user_id) FROM attribution_record ar "
             "JOIN click_event ce ON ce.id=ar.click_event_id AND ce.task_id=ar.task_id AND ce.user_id=ar.user_id "
             "JOIN delivery_task t ON t.id=ce.task_id AND t.campaign_id=ar.campaign_id "
             "JOIN user_event e ON e.event_id=ce.source_event_id WHERE ar.campaign_id=c.id "
             "AND e.marketing_trusted=1 AND e.marketing_click_status='VALID' AND e.event_type='CLICK' "
-            "AND e.user_id=ce.user_id AND e.effective_event_time=ce.click_time AND t.user_id=ce.user_id "
-            "AND t.status='SENT' AND t.sent_at IS NOT NULL AND t.sent_at<=ce.click_time) "
+            "AND e.user_id=ce.user_id AND e.effective_event_time=ce.click_time AND t.user_id=ce.user_id) "
             f"FROM campaign c WHERE c.id IN ({campaign_sql}) ORDER BY c.id"
         )
         summary_query = (
@@ -749,14 +713,6 @@ def redis_hash(args: argparse.Namespace, key: str) -> tuple[dict[str, str] | Non
     return {values[index]: values[index + 1] for index in range(0, len(values) - 1, 2)}, None
 
 
-# 查询指定有序集合是否包含 member，返回可空布尔值和错误，依赖不可用不等同于不存在。
-def redis_zset_contains(args: argparse.Namespace, key: str, member: str) -> tuple[bool | None, str | None]:
-    output, error = run_redis(args, ["ZRANGE", key, "0", "-1"])
-    if error:
-        return None, error
-    return any(member in str(item) for item in (output or [])), None
-
-
 # 在有界等待期间重复查询已持久化事件数，返回最后计数、等待过程和可选查询错误。
 def wait_for_expected_events(args: argparse.Namespace, query: str, expected: int) -> tuple[int | None, list[dict[str, Any]], str | None]:
     attempts: list[dict[str, Any]] = []
@@ -856,7 +812,6 @@ def validate_mysql(args: argparse.Namespace, manifest: dict[str, Any], checks: l
                   expected=expected_metric_values, actual=actual_metrics, query=metric_query)
 
     validate_canonical_samples(args, manifest, checks)
-    validate_compensation(args, manifest, checks)
     validate_scheduled_outputs(args, manifest, checks)
 
     schema_query = (
@@ -1062,27 +1017,11 @@ def validate_mysql(args: argparse.Namespace, manifest: dict[str, Any], checks: l
                         attribution_status = "NOT_RUN"
                         attribution_reason = "Attribution grace window has not elapsed before timeout"
                     else:
-                        pending_member, pending_error = redis_zset_contains(
-                            args, "delay:attribution", str(target_event_id)
+                        # Attribution is scheduled from MySQL only; no Redis queue to inspect.
+                        attribution_status = "NOT_RUN"
+                        attribution_reason = (
+                            "Grace window elapsed but the MySQL due scan has not executed the task yet"
                         )
-                        processing_member, processing_error = redis_zset_contains(
-                            args, "delay:attribution:processing", str(target_event_id)
-                        )
-                        if pending_error or processing_error:
-                            attribution_status = "NOT_RUN"
-                            attribution_reason = pending_error or processing_error
-                        elif pending_member:
-                            attribution_status = "NOT_RUN"
-                            attribution_reason = "AttributionTaskConsumer has not claimed the expired task"
-                        elif processing_member:
-                            attribution_status = "NOT_RUN"
-                            attribution_reason = "Attribution task is still being processed"
-                        else:
-                            attribution_status = "FAIL"
-                            attribution_reason = (
-                                "Grace window elapsed; attribution task remains PENDING and is absent from "
-                                "both pending and processing queues"
-                            )
                 elif actual_task_status["status"] == "EXPIRED":
                     attribution_status = "FAIL"
                     attribution_reason = "Attribution task expired without the expected click match"

@@ -472,7 +472,6 @@ DELETE FROM campaign_rule
  WHERE campaign_id IN (SELECT id FROM pf_functional_campaign_ids);
 DELETE FROM campaign WHERE id IN (SELECT id FROM pf_functional_campaign_ids);
 
-DELETE FROM data_compensation_task WHERE {event_condition};
 DELETE FROM user_metric_hourly WHERE {user_condition};
 DELETE FROM user_metric_daily WHERE {user_condition};
 DELETE FROM user_behavior_summary WHERE {user_condition};
@@ -568,12 +567,9 @@ def delete_redis_keys(args: argparse.Namespace, keys: Iterable[str]) -> int:
 # 只删除延迟集合中属于测试事件前缀的成员，保留共享 ZSET 及其他成员。
 def remove_owned_zset_members(args: argparse.Namespace, scope: OwnershipScope, key: str) -> int:
     members = run_redis(args, ["ZRANGE", key, "0", "-1"], timeout=120)
-    if key in {"delay:attribution", "delay:attribution:processing"}:
-        owned = [member for member in members if scope.owns_event_id(member)]
-    else:
-        # Delayed task IDs encode the originating add-cart event as their last
-        # component. Restrict the match to the Functional event namespace.
-        owned = [member for member in members if any(prefix in member for prefix in scope.event_prefixes)]
+    # Delayed task IDs encode the originating add-cart event as their last
+    # component. Restrict the match to the Functional event namespace.
+    owned = [member for member in members if any(prefix in member for prefix in scope.event_prefixes)]
     removed = 0
     for batch in chunks(owned):
         output = run_redis(args, ["ZREM", key, *batch]) if batch else []
@@ -588,16 +584,12 @@ def verify_redis(args: argparse.Namespace, scope: OwnershipScope, task_ids: set[
         key for key in scan_keys(args, "*") if key_is_owned(key, scope, task_ids)
     }
     zsets = [
-        "delay:attribution", "delay:attribution:processing",
         "delay:pending:DELAYED_CAMPAIGN", "delay:processing:DELAYED_CAMPAIGN",
     ]
     remaining_members: dict[str, int] = {}
     for key in zsets:
         members = run_redis(args, ["ZRANGE", key, "0", "-1"], timeout=120)
-        if key in {"delay:attribution", "delay:attribution:processing"}:
-            owned = [member for member in members if scope.owns_event_id(member)]
-        else:
-            owned = [member for member in members if any(prefix in member for prefix in scope.event_prefixes)]
+        owned = [member for member in members if any(prefix in member for prefix in scope.event_prefixes)]
         if owned:
             remaining_members[key] = len(owned)
     return {
@@ -621,7 +613,6 @@ def verify_mysql(args: argparse.Namespace, scope: OwnershipScope) -> dict[str, A
     user_condition = sql_user_condition(scope)
     query = f"""
 SELECT 'user_event', COUNT(*) FROM user_event WHERE {event_condition}
-UNION ALL SELECT 'data_compensation_task', COUNT(*) FROM data_compensation_task WHERE {event_condition}
 UNION ALL SELECT 'attribution_task', COUNT(*) FROM attribution_task WHERE {target_event_condition}
 UNION ALL SELECT 'attribution_record', COUNT(*) FROM attribution_record WHERE {target_event_condition}
 UNION ALL SELECT 'delivery_task', COUNT(*) FROM delivery_task
@@ -673,7 +664,6 @@ def reset_once(args: argparse.Namespace, scope: OwnershipScope) -> dict[str, Any
     redis_deleted = delete_redis_keys(args, redis_keys)
     redis_zset_deleted = 0
     for key in (
-        "delay:attribution", "delay:attribution:processing",
         "delay:pending:DELAYED_CAMPAIGN", "delay:processing:DELAYED_CAMPAIGN",
     ):
         redis_zset_deleted += remove_owned_zset_members(args, scope, key)

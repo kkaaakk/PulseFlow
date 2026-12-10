@@ -10,47 +10,40 @@ import com.pulseflow.mapper.AttributionRecordMapper;
 import com.pulseflow.mapper.AttributionTaskMapper;
 import com.pulseflow.mapper.ClickEventMapper;
 import com.pulseflow.mapper.DeliveryTaskMapper;
+import com.pulseflow.mapper.UserEventMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.redisson.api.RScript;
-import org.redisson.api.RScoredSortedSet;
-import org.redisson.api.RedissonClient;
-import org.redisson.client.codec.Codec;
-import org.redisson.client.codec.StringCodec;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.AbstractPlatformTransactionManager;
-import org.springframework.transaction.support.DefaultTransactionStatus;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.mockito.ArgumentCaptor;
 
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 /**
- * Unit tests for {@link AttributionService} — the last-touch click attribution
- * logic. All mappers and RedissonClient are mocked; no Docker required.
+ * Unit tests for {@link AttributionService} — MySQL-only last-touch attribution.
  *
- * <p>Covers successful and expired matching, idempotent duplicate inserts,
- * atomic claim/requeue scripts, and recovery of orphaned PENDING tasks.</p>
+ * <p>Covers successful and expired matching, idempotent duplicate inserts, terminal and
+ * not-due short circuits, the MySQL due scan and retry-budget accounting. No Redis and
+ * no Docker are involved.</p>
  */
 class AttributionServiceTest {
 
     /**
      * MyBatis-Plus {@code LambdaUpdateWrapper.set()} resolves the entity's column
-     * cache eagerly (unlike {@code LambdaQueryWrapper.eq()} which is lazy). Without
-     * a Spring context the lambda cache is never populated, so we must initialize
-     * the {@link TableInfoHelper} for {@link AttributionTask} manually.
+     * cache eagerly. Without a Spring context the lambda cache is never populated, so we
+     * initialize the {@link TableInfoHelper} for {@link AttributionTask} manually.
      */
     @BeforeAll
     static void initMybatisPlusTableInfo() {
@@ -63,11 +56,11 @@ class AttributionServiceTest {
     private AttributionRecordMapper attributionRecordMapper;
     private ClickEventMapper clickEventMapper;
     private DeliveryTaskMapper deliveryTaskMapper;
-    private RedissonClient redissonClient;
+    private UserEventMapper userEventMapper;
     private AttributionService attributionService;
 
     /**
-     * 装配归因 Mapper、Redis 脚本与服务替身，重置每个用例的数据和交互记录。
+     * 装配归因 Mapper 与服务替身，重置每个用例的数据和交互记录。
      */
     @BeforeEach
     void setUp() {
@@ -75,21 +68,14 @@ class AttributionServiceTest {
         attributionRecordMapper = mock(AttributionRecordMapper.class);
         clickEventMapper = mock(ClickEventMapper.class);
         deliveryTaskMapper = mock(DeliveryTaskMapper.class);
-        redissonClient = mock(RedissonClient.class);
-        attributionService = new AttributionService(
-                attributionTaskMapper, attributionRecordMapper,
-                clickEventMapper, deliveryTaskMapper, redissonClient, mock(com.pulseflow.mapper.UserEventMapper.class));
+        userEventMapper = mock(UserEventMapper.class);
+        attributionService = new AttributionService(attributionTaskMapper, attributionRecordMapper,
+                clickEventMapper, deliveryTaskMapper, userEventMapper);
 
-        // MyBatis returns the affected-row count from status transitions. A
-        // successful unit-test fixture represents one updated PENDING row.
+        // A successful status transition affects exactly one PENDING row.
         when(attributionTaskMapper.update(any(), any())).thenReturn(1);
     }
 
-    // ---------- helpers ----------
-
-    /**
-     * 构造等待指定目标事件归因的 PENDING 任务。
-     */
     private AttributionTask pendingTask() {
         return AttributionTask.builder()
                 .id(1L)
@@ -99,12 +85,11 @@ class AttributionServiceTest {
                 .targetEventTime(LocalDateTime.of(2026, 8, 6, 12, 0, 0))
                 .status("PENDING")
                 .graceUntil(LocalDateTime.of(2026, 8, 6, 12, 5, 0))
+                .nextRetryAt(LocalDateTime.of(2026, 8, 6, 12, 5, 0))
+                .retryCount(0)
                 .build();
     }
 
-    /**
-     * 构造指定时间的点击记录，用于比较末次点击与归因窗口。
-     */
     private ClickEvent clickAt(LocalDateTime time, Long taskId) {
         return ClickEvent.builder()
                 .id(10L)
@@ -115,10 +100,7 @@ class AttributionServiceTest {
                 .build();
     }
 
-    /**
-     * 构造已发送触达记录，供点击时间与发送时间约束测试使用。
-     */
-    private DeliveryTask deliverySentAt(LocalDateTime sentAt, Long taskId) {
+    private DeliveryTask delivery(LocalDateTime sentAt, Long taskId) {
         return DeliveryTask.builder()
                 .id(taskId)
                 .userId(1001L)
@@ -129,364 +111,210 @@ class AttributionServiceTest {
                 .build();
     }
 
-    // ---------- tests ----------
-
     /**
-     * 验证归因选择触达后窗口内的末次有效点击。
+     * 归因只要求最后一次有效点击与任务归属，不再要求发送状态或 sent_at 已可见。
      */
     @Test
-    @DisplayName("click after delivery within 24h window → MATCHED")
-    void lastTouchAttributionMatchesClickAfterDelivery() {
+    @DisplayName("click in the 24h window → MATCHED without send-state preconditions")
+    void lastTouchAttributionMatchesClick() {
         AttributionTask task = pendingTask();
         when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(task);
-
-        // Click at 10:00 — within 24h before target (12:00) and after delivery sentAt (09:00)
-        ClickEvent click = clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L);
-        when(clickEventMapper.selectLastValid(any(), any(), any())).thenReturn(click);
-
-        DeliveryTask delivery = deliverySentAt(LocalDateTime.of(2026, 8, 6, 9, 0, 0), 500L);
-        when(deliveryTaskMapper.selectById(any())).thenReturn(delivery);
+        when(clickEventMapper.selectLastValid(any(), any(), any()))
+                .thenReturn(clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L));
+        when(deliveryTaskMapper.selectById(any())).thenReturn(delivery(null, 500L));
         when(attributionRecordMapper.insert(any())).thenReturn(1);
 
-        attributionService.executeAttribution("target-evt-1");
+        assertThat(attributionService.executeAttribution("target-evt-1"))
+                .isEqualTo(AttributionService.ExecutionResult.MATCHED);
 
-        // Attribution record inserted
-        verify(attributionRecordMapper).insert(any(AttributionRecord.class));
-        // Task updated to MATCHED with the click's taskId
+        var record = ArgumentCaptor.forClass(AttributionRecord.class);
+        verify(attributionRecordMapper).insert(record.capture());
+        assertThat(record.getValue().getUserId()).isEqualTo(1001L);
+        assertThat(record.getValue().getCampaignId()).isEqualTo(300L);
+        assertThat(record.getValue().getTaskId()).isEqualTo(500L);
         verify(attributionTaskMapper).update(eq(null), any());
     }
 
-    /**
-     * 验证窗口内无有效点击时任务转为 EXPIRED。
-     */
     @Test
-    @DisplayName("no clicks in 24h window → EXPIRED")
+    @DisplayName("no clicks in the 24h window → EXPIRED")
     void noClickInWindowExpiresTask() {
-        AttributionTask task = pendingTask();
-        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(task);
+        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(pendingTask());
         when(clickEventMapper.selectLastValid(any(), any(), any())).thenReturn(null);
 
-        attributionService.executeAttribution("target-evt-1");
+        assertThat(attributionService.executeAttribution("target-evt-1"))
+                .isEqualTo(AttributionService.ExecutionResult.EXPIRED);
 
-        // No attribution record created
         verify(attributionRecordMapper, never()).insert(any());
-        // Task updated to EXPIRED
         verify(attributionTaskMapper).update(eq(null), any());
     }
 
     /**
-     * 验证同一目标事件重复归因不会产生重复业务结果。
+     * 点击指向的任务无法解析到同一用户时，不能把别人的活动写进本次归因。
      */
     @Test
-    @DisplayName("duplicate attribution insert is idempotent — no re-throw and task becomes MATCHED")
+    @DisplayName("a click task that no longer belongs to the user expires the task")
+    void foreignOrDeletedTaskExpiresTask() {
+        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(pendingTask());
+        when(clickEventMapper.selectLastValid(any(), any(), any()))
+                .thenReturn(clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L));
+        DeliveryTask foreign = delivery(null, 500L);
+        foreign.setUserId(9999L);
+        when(deliveryTaskMapper.selectById(any())).thenReturn(foreign);
+
+        assertThat(attributionService.executeAttribution("target-evt-1"))
+                .isEqualTo(AttributionService.ExecutionResult.EXPIRED);
+        verify(attributionRecordMapper, never()).insert(any());
+    }
+
+    @Test
+    @DisplayName("duplicate attribution insert is idempotent and closes the task")
     void duplicateAttributionIsIdempotent() {
-        AttributionTask task = pendingTask();
-        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(task);
-
-        ClickEvent click = clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L);
-        when(clickEventMapper.selectLastValid(any(), any(), any())).thenReturn(click);
-
-        DeliveryTask delivery = deliverySentAt(LocalDateTime.of(2026, 8, 6, 9, 0, 0), 500L);
-        when(deliveryTaskMapper.selectById(any())).thenReturn(delivery);
-
-        // Insert fails — attribution already recorded by a previous run
+        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(pendingTask());
+        when(clickEventMapper.selectLastValid(any(), any(), any()))
+                .thenReturn(clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L));
+        when(deliveryTaskMapper.selectById(any())).thenReturn(delivery(null, 500L));
         doThrow(new DuplicateKeyException("Duplicate target_event_id"))
                 .when(attributionRecordMapper).insert(any());
 
-        // Must not propagate — duplicate is a business-level idempotent skip
         assertThatCode(() -> attributionService.executeAttribution("target-evt-1"))
                 .doesNotThrowAnyException();
 
-        // Insert was attempted
         verify(attributionRecordMapper).insert(any(AttributionRecord.class));
-        // The existing unique record is a successful business result; the
-        // waiting task must be closed before the Redis claim is completed.
         verify(attributionTaskMapper).update(eq(null), any());
     }
 
-    /**
-     * 验证处理失败后通过原子脚本把 claim 重新放回待处理队列。
-     */
     @Test
-    @DisplayName("failed claim is atomically requeued with a short future retry score")
-    void failedClaimIsRequeuedAtomically() {
-        RScript script = mock(RScript.class);
-        when(redissonClient.getScript(eq(StringCodec.INSTANCE))).thenReturn(script);
-        when(script.eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution:processing", "delay:attribution")),
-                eq("target-evt-1"), anyLong())).thenReturn(1L);
-
-        long before = System.currentTimeMillis();
-        attributionService.requeueClaimedTask("target-evt-1");
-        long after = System.currentTimeMillis();
-
-        var retryAt = org.mockito.ArgumentCaptor.forClass(Long.class);
-        var scriptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(script).eval(eq(RScript.Mode.READ_WRITE), scriptCaptor.capture(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution:processing", "delay:attribution")),
-                eq("target-evt-1"), retryAt.capture());
-
-        assertThat(retryAt.getValue()).isBetween(
-                before + AttributionService.ATTRIBUTION_RETRY_DELAY_SECONDS * 1000L,
-                after + AttributionService.ATTRIBUTION_RETRY_DELAY_SECONDS * 1000L);
-        assertThat(scriptCaptor.getValue()).contains("ZSCORE", "ZREM", "ZADD");
-        verify(redissonClient, never()).getScoredSortedSet(anyString());
-    }
-
-    /**
-     * 验证成功处理后清除 processing 集合中的 claim。
-     */
-    @Test
-    @DisplayName("successful claim completion removes the processing member")
-    void completedClaimIsRemovedFromProcessingQueue() {
-        RScoredSortedSet<String> processing = mock(RScoredSortedSet.class);
-        when(redissonClient.<String>getScoredSortedSet("delay:attribution:processing", StringCodec.INSTANCE))
-                .thenReturn(processing);
-
-        attributionService.completeClaimedTask("target-evt-1");
-
-        verify(processing).remove("target-evt-1");
-    }
-
-    /**
-     * 验证重复目标事件能够恢复数据库已有但 Redis 丢失的 PENDING 任务。
-     */
-    @Test
-    @DisplayName("duplicate target event restores an orphan PENDING task only when both queues are empty")
-    void duplicateTargetEventRecoversOrphanedPendingTask() {
-        AttributionTask task = pendingTask();
-        task.setGraceUntil(LocalDateTime.now().minusMinutes(1));
-        doThrow(new DuplicateKeyException("Duplicate target_event_id"))
-                .when(attributionTaskMapper).insert(any());
-        when(attributionTaskMapper.selectTargetForUpdate(task.getTargetEventId())).thenReturn(task);
-
-        RScript script = mock(RScript.class);
-        when(redissonClient.getScript(eq(StringCodec.INSTANCE))).thenReturn(script);
-        when(script.eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                eq("target-evt-1"), anyLong())).thenReturn(1L);
-
-        attributionService.onTargetEvent(
-                "target-evt-1", 1001L, "ORDER_PAID", task.getTargetEventTime());
-
-        var scriptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-        var executeAtCaptor = org.mockito.ArgumentCaptor.forClass(Long.class);
-        verify(script).eval(eq(RScript.Mode.READ_WRITE), scriptCaptor.capture(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                eq("target-evt-1"), executeAtCaptor.capture());
-        assertThat(executeAtCaptor.getValue()).isGreaterThanOrEqualTo(System.currentTimeMillis() - 1000);
-        assertThat(scriptCaptor.getValue()).contains("ZSCORE", "ZADD");
-    }
-
-    /**
-     * 验证重复事件不会重新调度已结束归因任务。
-     */
-    @Test
-    @DisplayName("duplicate target event does not requeue MATCHED or EXPIRED task")
-    void duplicateTargetEventDoesNotRequeueTerminalTask() {
-        doThrow(new DuplicateKeyException("Duplicate target_event_id"))
-                .when(attributionTaskMapper).insert(any());
-
-        for (String terminalStatus : List.of("MATCHED", "EXPIRED")) {
-            AttributionTask task = pendingTask();
-            task.setStatus(terminalStatus);
-            when(attributionTaskMapper.selectTargetForUpdate(task.getTargetEventId())).thenReturn(task);
-
-            attributionService.onTargetEvent(
-                    "target-evt-1", 1001L, "ORDER_PAID", task.getTargetEventTime());
-        }
-
-        verify(redissonClient, never()).getScript(any(Codec.class));
-        verify(redissonClient, never()).getScoredSortedSet(anyString());
-    }
-
-    /**
-     * 验证抢占使用原子的 pending 到 processing Lua 脚本。
-     */
-    @Test
-    @DisplayName("atomic claim keeps pending-to-processing Lua contract")
-    void claimUsesAtomicPendingToProcessingScript() {
-        RScript script = mock(RScript.class);
-        when(redissonClient.getScript(eq(StringCodec.INSTANCE))).thenReturn(script);
-        when(script.eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.MULTI), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                anyLong(), eq(100))).thenReturn(List.of("target-evt-1"));
-
-        Set<String> claimed = attributionService.claimExpiredTasks();
-
-        assertThat(claimed).containsExactly("target-evt-1");
-        var scriptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(script).eval(eq(RScript.Mode.READ_WRITE), scriptCaptor.capture(),
-                eq(RScript.ReturnType.MULTI), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                anyLong(), eq(100));
-        assertThat(scriptCaptor.getValue()).contains("ZRANGEBYSCORE", "ZREM", "ZADD");
-    }
-
-    /**
-     * 验证临时归因失败后可以重试并成功。
-     */
-    @Test
-    @DisplayName("transient attribution failure can be retried and then completes")
-    void transientAttributionFailureCanBeRetried() {
-        AttributionTask task = pendingTask();
-        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(task);
-        ClickEvent click = clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L);
+    @DisplayName("transient storage failure can be retried and then completes")
+    void transientFailureCanBeRetried() {
+        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(pendingTask());
         when(clickEventMapper.selectLastValid(any(), any(), any()))
                 .thenThrow(new RuntimeException("temporary click store failure"))
-                .thenReturn(click);
-        when(deliveryTaskMapper.selectById(any()))
-                .thenReturn(deliverySentAt(LocalDateTime.of(2026, 8, 6, 9, 0, 0), 500L));
+                .thenReturn(clickAt(LocalDateTime.of(2026, 8, 6, 10, 0, 0), 500L));
+        when(deliveryTaskMapper.selectById(any())).thenReturn(delivery(null, 500L));
         when(attributionRecordMapper.insert(any())).thenReturn(1);
 
-        assertThatCode(() -> attributionService.executeAttribution("target-evt-1"))
+        assertThatThrownBy(() -> attributionService.executeAttribution("target-evt-1"))
                 .isInstanceOf(RuntimeException.class);
-        attributionService.executeAttribution("target-evt-1");
+        assertThat(attributionService.executeAttribution("target-evt-1"))
+                .isEqualTo(AttributionService.ExecutionResult.MATCHED);
 
         verify(attributionRecordMapper).insert(any(AttributionRecord.class));
-        verify(attributionTaskMapper).update(eq(null), any());
     }
 
-    /**
-     * 验证首次 Redis 调度仅在数据库提交后发生。
-     */
-    @Test
-    @DisplayName("initial attribution scheduling is invisible before DB commit")
-    void initialSchedulingRunsOnlyAfterCommit() {
-        RScript script = mock(RScript.class);
-        when(redissonClient.getScript(eq(StringCodec.INSTANCE))).thenReturn(script);
-        when(script.eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                eq("target-evt-1"), anyLong())).thenReturn(1L);
-
-        TransactionTemplate transactionTemplate = new TransactionTemplate(new TestTransactionManager());
-        transactionTemplate.execute(status -> {
-            attributionService.onTargetEvent(
-                    "target-evt-1", 1001L, "ORDER_PAID",
-                    LocalDateTime.of(2026, 8, 6, 12, 0, 0));
-
-            // The INSERT has happened, but the transaction has not committed;
-            // Redis must still be untouched at this exact synchronization point.
-            verifyNoInteractions(redissonClient);
-            return null;
-        });
-
-        verify(script).eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                eq("target-evt-1"), anyLong());
-    }
-
-    /**
-     * 验证数据库事务回滚时不发布归因任务。
-     */
-    @Test
-    @DisplayName("rolled back attribution insert never publishes to Redis")
-    void rolledBackSchedulingIsNotPublished() {
-        TransactionTemplate transactionTemplate = new TransactionTemplate(new TestTransactionManager());
-        transactionTemplate.execute(status -> {
-            attributionService.onTargetEvent(
-                    "target-evt-1", 1001L, "ORDER_PAID",
-                    LocalDateTime.of(2026, 8, 6, 12, 0, 0));
-            status.setRollbackOnly();
-            return null;
-        });
-
-        verifyNoInteractions(redissonClient);
-    }
-
-    /**
-     * 验证暂缺数据库任务被识别为可重试情况。
-     */
-    @Test
-    @DisplayName("a claimed task missing from MySQL is retryable, not silent success")
-    void missingTaskIsRetryable() {
-        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(null);
-
-        assertThatThrownBy(() -> attributionService.executeAttribution("target-evt-1"))
-                .isInstanceOf(AttributionTaskNotFoundException.class)
-                .hasMessageContaining("target-evt-1");
-        verifyNoInteractions(clickEventMapper, attributionRecordMapper, deliveryTaskMapper);
-    }
-
-    /**
-     * 验证 Redis 故障后的对账可以恢复数据库 PENDING 任务。
-     */
-    @Test
-    @DisplayName("reconciliation restores a PENDING task after a post-commit Redis failure")
-    void reconciliationRestoresPendingTaskAfterRedisFailure() {
-        AttributionTask task = pendingTask();
-        when(attributionTaskMapper.selectList(any())).thenReturn(List.of(task));
-
-        RScript script = mock(RScript.class);
-        when(redissonClient.getScript(eq(StringCodec.INSTANCE))).thenReturn(script);
-        when(script.eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                eq("target-evt-1"), anyLong()))
-                .thenThrow(new RuntimeException("temporary Redis outage"))
-                .thenReturn(1L);
-
-        assertThat(attributionService.reconcilePendingTasks()).isZero();
-        assertThat(attributionService.reconcilePendingTasks()).isEqualTo(1);
-        verify(script, times(2)).eval(eq(RScript.Mode.READ_WRITE), anyString(),
-                eq(RScript.ReturnType.INTEGER), eq(List.of(
-                        "delay:attribution", "delay:attribution:processing")),
-                eq("target-evt-1"), anyLong());
-    }
-
-    /**
-     * 验证终态任务重复处理为幂等成功。
-     */
     @Test
     @DisplayName("terminal task is an idempotent execution success")
     void terminalTaskIsIdempotentSuccess() {
-        AttributionTask task = pendingTask();
-        task.setStatus("MATCHED");
-        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(task);
+        for (String terminal : List.of("MATCHED", "EXPIRED", "FAILED")) {
+            AttributionTask task = pendingTask();
+            task.setStatus(terminal);
+            when(attributionTaskMapper.selectTargetForUpdate("target-evt-1")).thenReturn(task);
+
+            assertThat(attributionService.executeAttribution("target-evt-1"))
+                    .isEqualTo(AttributionService.ExecutionResult.ALREADY_TERMINAL);
+        }
+        verifyNoInteractions(clickEventMapper, attributionRecordMapper, deliveryTaskMapper);
+    }
+
+    @Test
+    @DisplayName("a task deleted after the scan is skipped without side effects")
+    void missingTaskIsSkipped() {
+        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(null);
 
         assertThat(attributionService.executeAttribution("target-evt-1"))
                 .isEqualTo(AttributionService.ExecutionResult.ALREADY_TERMINAL);
         verifyNoInteractions(clickEventMapper, attributionRecordMapper, deliveryTaskMapper);
     }
 
-    private static final class TestTransactionManager extends AbstractPlatformTransactionManager {
+    @Test
+    @DisplayName("a row whose backoff has not elapsed is deferred without writing")
+    void notDueTaskIsDeferred() {
+        AttributionTask task = pendingTask();
+        task.setNextRetryAt(LocalDateTime.now().plusMinutes(5));
+        when(attributionTaskMapper.selectTargetForUpdate(any())).thenReturn(task);
 
-        /**
-         * 提供测试事务对象，用于驱动真实 Spring 事务同步回调。
-         */
-        @Override
-        protected Object doGetTransaction() {
-            return new Object();
-        }
+        assertThat(attributionService.executeAttribution("target-evt-1"))
+                .isEqualTo(AttributionService.ExecutionResult.NOT_DUE);
+        verify(attributionTaskMapper, never()).update(any(), any());
+        verifyNoInteractions(clickEventMapper, attributionRecordMapper);
+    }
 
-        /**
-         * 实现无实际数据库操作的测试事务开启钩子。
-         */
-        @Override
-        protected void doBegin(Object transaction, TransactionDefinition definition) {
-            // No resource is needed; this manager exists only to exercise
-            // Spring's real synchronization/afterCommit lifecycle.
-        }
+    @Test
+    @DisplayName("due scan delegates to the indexed MySQL query with an application clock")
+    void dueScanUsesMysqlQuery() {
+        when(attributionTaskMapper.selectDueTargetEventIds(any(), eq(100))).thenReturn(List.of("a", "b"));
+        assertThat(attributionService.findDueTargetEventIds(100)).containsExactly("a", "b");
+        verify(attributionTaskMapper).selectDueTargetEventIds(any(), eq(100));
+    }
 
-        /**
-         * 实现测试提交钩子，使事务同步器触发 afterCommit。
-         */
-        @Override
-        protected void doCommit(DefaultTransactionStatus status) {
-        }
+    /**
+     * 支付事件在同一事务写入 PENDING 任务，宽限期直接作为首次执行时间。
+     */
+    @Test
+    @DisplayName("target event persists a PENDING task due at the grace deadline")
+    void targetEventCreatesDueTask() {
+        LocalDateTime targetTime = LocalDateTime.of(2026, 8, 6, 12, 0, 0);
+        attributionService.onTargetEvent("target-evt-1", 1001L, "ORDER_PAID", targetTime);
 
-        /**
-         * 实现测试回滚钩子，用于断言回滚后不发布任务。
-         */
-        @Override
-        protected void doRollback(DefaultTransactionStatus status) {
-        }
+        var task = ArgumentCaptor.forClass(AttributionTask.class);
+        verify(attributionTaskMapper).insert(task.capture());
+        assertThat(task.getValue().getStatus()).isEqualTo("PENDING");
+        assertThat(task.getValue().getGraceUntil()).isEqualTo(targetTime.plusMinutes(5));
+        assertThat(task.getValue().getNextRetryAt()).isEqualTo(targetTime.plusMinutes(5));
+    }
+
+    @Test
+    @DisplayName("a replayed target event never rewrites the existing schedule")
+    void duplicateTargetEventIsIgnored() {
+        doThrow(new DuplicateKeyException("Duplicate target_event_id"))
+                .when(attributionTaskMapper).insert(any());
+
+        attributionService.onTargetEvent("target-evt-1", 1001L, "ORDER_PAID",
+                LocalDateTime.of(2026, 8, 6, 12, 0, 0));
+
+        verify(attributionTaskMapper, never()).update(any(), any());
+        verify(attributionTaskMapper, never()).selectTargetForUpdate(any());
+    }
+
+    /**
+     * 第一次失败按 30 秒退避；达到第 5 次失败后写入 FAILED 终态，避免毒任务阻塞扫描。
+     */
+    @Test
+    @DisplayName("failure backoff grows and the retry budget ends terminal")
+    void failureBackoffAndTerminalBudget() {
+        AttributionTask task = pendingTask();
+        task.setRetryCount(0);
+        when(attributionTaskMapper.selectByTargetEventId("first")).thenReturn(task);
+        when(attributionTaskMapper.selectByTargetEventId("last")).thenReturn(pendingTaskRetry(4));
+        when(attributionTaskMapper.recordFailure(anyString(), anyString(), anyInt(), any(), anyString()))
+                .thenReturn(1);
+
+        LocalDateTime before = LocalDateTime.now();
+        attributionService.recordFailure("first", new IllegalStateException("boom"));
+
+        var captured = ArgumentCaptor.forClass(LocalDateTime.class);
+        verify(attributionTaskMapper).recordFailure(eq("first"), eq("PENDING"), eq(1),
+                captured.capture(), eq("IllegalStateException"));
+        assertThat(captured.getValue()).isBetween(before.plusSeconds(29), before.plusSeconds(32));
+
+        attributionService.recordFailure("last", new IllegalStateException("boom"));
+        verify(attributionTaskMapper).recordFailure(eq("last"), eq("FAILED"), eq(5), any(), anyString());
+    }
+
+    @Test
+    @DisplayName("a terminal task is never given another retry")
+    void terminalTaskIsNeverRetried() {
+        AttributionTask task = pendingTask();
+        task.setStatus("MATCHED");
+        when(attributionTaskMapper.selectByTargetEventId("done")).thenReturn(task);
+
+        attributionService.recordFailure("done", new IllegalStateException("late failure"));
+
+        verify(attributionTaskMapper, never()).recordFailure(anyString(), anyString(), anyInt(), any(), anyString());
+    }
+
+    private AttributionTask pendingTaskRetry(int retryCount) {
+        AttributionTask task = pendingTask();
+        task.setRetryCount(retryCount);
+        return task;
     }
 }

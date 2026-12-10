@@ -45,9 +45,6 @@ public interface UserEventMapper extends BaseMapper<UserEvent> {
             """)
     String selectAddedCartItem(@Param("eventId") String eventId, @Param("userId") Long userId);
 
-    @Select("SELECT * FROM user_event WHERE event_id = #{eventId}")
-    UserEvent selectCanonicalEvent(@Param("eventId") String eventId);
-
     @Select("""
             SELECT CONVERT(paid_order_id USING utf8mb4) FROM user_event
             WHERE event_id = #{eventId} AND user_id = #{userId}
@@ -61,11 +58,4 @@ public interface UserEventMapper extends BaseMapper<UserEvent> {
             + "WHERE event_id = #{eventId}")
     int updateMarketingClick(@Param("eventId") String eventId, @Param("status") String status,
                              @Param("reason") String reason);
-
-    @Select("SELECT COUNT(*) FROM user_event WHERE user_id = #{userId} AND event_type = 'CLICK' "
-            + "AND marketing_click_status = 'PENDING' "
-            + "AND effective_event_time >= #{from} AND effective_event_time < #{to}")
-    long countPendingMarketingClicks(@Param("userId") Long userId,
-                                    @Param("from") java.time.LocalDateTime from,
-                                    @Param("to") java.time.LocalDateTime to);
 }

@@ -39,6 +39,16 @@ public class AttributionTask {
 
     private Long matchedTaskId;
 
+    @Builder.Default
+    private Integer retryCount = 0;
+
+    /**
+     * Earliest execution time: the grace deadline, or a retry backoff after a failure.
+     */
+    private LocalDateTime nextRetryAt;
+
+    private String lastError;
+
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
 }

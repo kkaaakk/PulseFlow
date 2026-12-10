@@ -133,6 +133,8 @@ class BusinessRuntimeBootstrapIT {
                         "campaign_performance_summary", "ai_generation_record",
                         "agent_investigation_owner");
                 assertThat(tables).doesNotContain("agent_campaign_draft_grant");
+                // V13 retires the event-replay compensation table.
+                assertThat(tables).doesNotContain("data_compensation_task");
                 try (java.sql.ResultSet column = stmt.executeQuery(
                         "SELECT investigation_id FROM campaign_ai_draft LIMIT 0")) {
                     assertThat(column.getMetaData().getColumnCount()).isEqualTo(1);
