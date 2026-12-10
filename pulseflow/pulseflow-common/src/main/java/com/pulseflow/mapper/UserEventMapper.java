@@ -54,6 +54,10 @@ public interface UserEventMapper extends BaseMapper<UserEvent> {
     @Select("SELECT * FROM user_event WHERE event_id = #{eventId} FOR UPDATE")
     UserEvent selectByEventIdForUpdate(@Param("eventId") String eventId);
 
+    /** Canonical event used by compensation replay; never the Kafka payload. */
+    @Select("SELECT * FROM user_event WHERE event_id = #{eventId}")
+    UserEvent selectCanonicalEvent(@Param("eventId") String eventId);
+
     @Update("UPDATE user_event SET marketing_click_status = #{status}, marketing_click_reason = #{reason} "
             + "WHERE event_id = #{eventId}")
     int updateMarketingClick(@Param("eventId") String eventId, @Param("status") String status,

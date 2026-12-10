@@ -17,9 +17,6 @@ public interface AttributionTaskMapper extends BaseMapper<AttributionTask> {
     @Select("SELECT * FROM attribution_task WHERE target_event_id = #{eventId} FOR UPDATE")
     AttributionTask selectTargetForUpdate(@Param("eventId") String eventId);
 
-    @Select("SELECT * FROM attribution_task WHERE target_event_id = #{eventId}")
-    AttributionTask selectByTargetEventId(@Param("eventId") String eventId);
-
     /** A legacy event may already have a task or a retained result, even before the order key existed. */
     @Select("""
             SELECT e.event_id

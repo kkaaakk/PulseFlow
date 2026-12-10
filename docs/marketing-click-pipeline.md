@@ -13,7 +13,8 @@ POST /api/events
         可信且任务归属一致 → click_event（唯一 source_event_id）+ VALID
         确定无效 → REJECTED + 安全原因码
       ORDER_PAID → attribution_task（同事务，next_retry_at = 宽限到期）
-    DecisionEngine（异常直接抛给 Kafka，offset 不提交）
+    DecisionEngine（异常写入 data_compensation_task，监听器正常返回）
+  compensationJob（XXL-JOB，读取 user_event 规范事件并只重放营销决策）
   AttributionTaskConsumer（每 30s 扫描到期 PENDING → 短事务匹配）
   PerformanceSummaryCalculator / Web / Agent
 ```
@@ -38,15 +39,20 @@ POST /api/events
 
 ## 失败重投与恢复
 
-持久化和营销决策共享同一个失败契约：`EventConsumer` 不吞异常，offset 不提交，Kafka 容器按 1 秒固定间隔无限重投。重投安全由以下幂等事实保证：
+事件入库和营销决策使用两个失败契约，故障隔离在 MySQL 补偿表上：
 
-- `EventPersistenceService` 在 DuplicateKey 后锁定并读取 MySQL 规范事件，不再累加指标；
-- 点击事实由 `source_event_id` 唯一键去重；
-- EVENT 触达任务由 `campaign + user + eventId` 稳定 dedup key 去重；
-- DELAYED 延迟任务由 Lua 检查 processing/pending 后 `ZADD NX` 幂等加入；
-- 归因任务由 `target_event_id` 与 `(user_id, paid_order_id)` 唯一键去重。
+- **事件入库失败**：`EventConsumer` 不吞异常，offset 不提交，Kafka 容器按 1 秒固定间隔无限重投。重投安全由以下幂等事实保证：
+  - `EventPersistenceService` 在 DuplicateKey 后锁定并读取 MySQL 规范事件，不再累加指标；
+  - 点击事实由 `source_event_id` 唯一键去重；
+  - EVENT 触达任务由 `campaign + user + eventId` 稳定 dedup key 去重；
+  - DELAYED 延迟任务由 Lua 检查 processing/pending 后 `ZADD NX` 幂等加入；
+  - 归因任务由 `target_event_id` 与 `(user_id, paid_order_id)` 唯一键去重。
+- **营销决策失败**：写入 `data_compensation_task(event_id, status, retry_count, next_retry_at, locked_at, last_error)` 后监听器正常返回，Kafka 提交 offset。表只保存事件标识，不保存 payload；重放时按 `event_id` 从 `user_event` 读取规范事实，只执行 `DecisionEngine.evaluate`，不重新累加小时指标、不重建点击事实或归因任务。
+- **补偿写入失败**：异常继续抛给 Kafka，事件重投；不会出现事件已提交但决策没有任何恢复依据的情况。
 
-持续失败会阻塞该消息所在分区（4 分区按 userId 隔离），但不会丢失消息，也不会跳过记录；根因修复后同一条消息自动完成。这是本轮接受的边界：相比 `EVENT_REPLAY` 补偿表，链路少了一张表、一个 Job、一套租约和退避，不再存在“MySQL 已提交 + 补偿写入失败”的跨组件一致性问题。运维上应监控消费延迟与 `pulseflow-event-group` 的分区堆积。
+`compensationJob` 每次执行先恢复超过 5 分钟仍处于 `PROCESSING` 的任务、关闭重试耗尽的记录，再用 `FOR UPDATE SKIP LOCKED` 在短事务内领取一条到期任务，业务重放在领取事务之外执行。结束更新带 `id + status + retry_count + locked_at` 围栏，失去所有权的旧执行者无法覆盖新结果。重复决策失败不会重置已有退避；退避依次为 30、60、120、240 秒，第 5 次失败进入 `FAILED`。`DONE`/`FAILED` 记录由 `DataCleanupJob` 在 30 天后清理，`PENDING`/`PROCESSING` 永不清理。
+
+这样持续失败的营销决策只阻塞自身补偿任务，不会阻塞对应 Kafka 分区，后续用户行为事件仍能正常入库。
 
 点击入库的数据库异常同样直接回滚并交给 Kafka，不会被误判为业务拒绝。非法业务点击是正常终态，不会进入重试路径。HTTP 还对事件 ID/类型长度、用户 ID 和 JSON 结构做约束，避免明显永久错误进入 Kafka。可选时长/金额属性非法时保留原文并以零参与对应数值聚合，不让错误扩展属性阻断原始事件和营销点击。
 
@@ -56,7 +62,7 @@ POST /api/events
 
 `AttributionTaskConsumer` 每 30 秒按 `(status, next_retry_at)` 索引扫描最多 100 条到期任务；到期比较绑定应用侧时间参数而非 SQL `NOW()`，避免数据库服务器时区与业务时区不一致时任务永久不到期。每条任务在独立短事务中 `SELECT ... FOR UPDATE`，再校验仍为 `PENDING` 且已到期，执行归因匹配、写 `attribution_record`、把任务置为 `MATCHED`/`EXPIRED`。多实例同时扫到同一任务时，行锁与 `status='PENDING'` 条件更新使后来者读到终态并直接返回，不会产生重复结果。
 
-执行失败时业务事务回滚，`recordFailure` 在独立事务内写入第 n 次失败与退避时间（30、60、120、240、480 秒）；第 5 次失败置为 `FAILED` 终态，避免毒任务永久阻塞扫描。终态任务不会被重试或复活。
+执行失败时业务事务回滚，`recordFailure` 在独立事务内先用 `SELECT ... FOR UPDATE` 锁定任务行，重新校验仍为 `PENDING`、退避已到期且执行轮次未被推进，再写入第 n 次失败与退避时间（30、60、120、240 秒）；第 5 次失败置为 `FAILED` 终态，避免毒任务永久阻塞扫描。多实例同时记录同一轮失败只会推进一次；迟到的旧轮次失败不会污染新轮次；终态任务不会被重试或复活。
 
 运维检查与人工恢复（仅用于审计后确认的基础设施问题）：
 
@@ -87,22 +93,24 @@ V13 是本轮可靠性收敛的迁移：
 
 1. 历史 `PENDING` 点击一次性收敛。可信、taskId 合法且任务存在/归属一致/未终态不可投递的行升级为 `VALID` 并补写 `click_event`；其余置为 `REJECTED / LEGACY_PENDING_UNRESOLVED`。不会遗留永久无法处理的 PENDING 状态。
 2. `attribution_task` 增加 `retry_count`、`next_retry_at`、`last_error`，状态枚举增加 `FAILED`；PENDING 行回填 `next_retry_at=grace_until`，新增 `(status, next_retry_at)` 索引，删除只服务旧对账的 `(status, id)` 索引。
-3. 删除 `data_compensation_task`。迁移前会把未完成的 `EVENT_REPLAY` 数量与最多 20 个 eventId 打印到 Flyway 日志；这些事件无法由 SQL 重放，如需重建决策，按日志中的 eventId 重新 `POST /api/events` 即可（持久化幂等，决策会重新执行）。`MARKETING_CLICK` 未完成行由第 1 步的点击收敛自然终结。
+3. 保留并精简 `data_compensation_task`。删除 `MARKETING_CLICK` 历史行（点击不再需要可见性补偿）；保留全部 `EVENT_REPLAY` 的 `PENDING`/`PROCESSING`/`DONE`/`FAILED` 记录及其重试次数；`PROCESSING` 在升级时重新入队为 `PENDING`，重试预算已耗尽的记录置为 `FAILED`。删除 `task_type`、`payload`、`max_retry` 列，唯一键改为 `event_id`，新增 `created_at`。补偿重放不再依赖 payload，而是按 `event_id` 读取 `user_event`。
 4. 删除 `user_event.idx_pending_marketing_click`，状态注释改为 `NONE/VALID/REJECTED`。
 
 迁移 `PENDING` 点击时，`click_source` 取任务渠道；因为历史行已经失去原始 `clickSource` 的可信解释，不据客户端字段再推断。旧 `click_event` 缺少来源、原始 `user_event` 缺少可信证据时，仍按历史未验证数据保留，不计入新有效点击/转化指标。
 
-部署顺序：先停旧消费者，执行 V13，再启动新版本；否则旧实例会继续写 `data_compensation_task` 或 `PENDING`。升级后手工清理 Redis 中遗留的归因键（新版本不再读写）：
+部署顺序：先停旧消费者，执行 V13，再启动新版本；否则旧实例会继续写入旧 `task_type` 或 `PENDING` 点击。升级后手工清理 Redis 中遗留的归因键（新版本不再读写）：
 
 ```bash
 redis-cli DEL delay:attribution delay:attribution:processing
 ```
 
+历史 `DONE`/`FAILED` 补偿记录在升级后保留，由 `DataCleanupJob` 在 30 天后清理；`PENDING`/`PROCESSING` 记录不会清理。V13 直接修改了尚未进入正式部署基线的本轮迁移，未新增后续补偿迁移，也未修改 V1–V12 的历史文件。
+
 V13 为 Java 迁移，MySQL DDL 不能整体回滚：中途失败须停止应用，检查实际字段/索引与备份，补齐缺失 DDL 后再审计并 `flyway repair`。V13 的列/索引操作用 `information_schema` 守卫，可在修复后重跑。
 
 ## 已知边界与性能
 
-持续消费失败会阻塞单个分区，依赖根因修复而非自动丢弃；令牌未配置时营销提升按设计关闭；来源令牌和 Kafka ACL/网关属于生产部署前置条件。
+持续入库失败会阻塞单个分区，依赖根因修复而非自动丢弃；营销决策失败已隔离到补偿表，不再阻塞分区。补偿任务连续失败 5 次后进入 `FAILED`，需要按 `last_error` 审计后人工重投事件或重置任务。令牌未配置时营销提升按设计关闭；来源令牌和 Kafka ACL/网关属于生产部署前置条件。
 
 现有 `DataCleanupJob` 在 90 天后删除点击明细与终态归因任务；实时事实计算反映**当前保留的数据**，不能从已删除明细重建全历史去重人数。超出明细保留期的长期报表应使用单独归档的已审核快照。
 
@@ -116,6 +124,6 @@ $env:PULSEFLOW_TEST_DOCKER='true'
 mvn clean verify
 ```
 
-需要 Docker。MarketingClickPipelineIT 启动真实 MySQL 8.0、Kafka 3.7.0、Redis 7.2，使用随机端口和独立数据库；只禁用外部 XXL 调度器注册，业务服务、Kafka 消费、Redis、MySQL 与 Agent Tool HTTP 均为真实实现。临时 SQL trigger 注入数据库故障；不预置有效 click_event。迁移测试 `MarketingClickMigrationIT` 覆盖 V7→V8 与 V12→V13（PENDING 点击收敛、补偿表删除、归因调度字段）。
+需要 Docker。MarketingClickPipelineIT 启动真实 MySQL 8.0、Kafka 3.7.0、Redis 7.2，使用随机端口和独立数据库；只禁用外部 XXL 调度器注册，业务服务、Kafka 消费、Redis、MySQL 与 Agent Tool HTTP 均为真实实现。临时 SQL trigger 注入数据库故障；不预置有效 click_event。迁移测试 `MarketingClickMigrationIT` 覆盖 V7→V8 与 V12→V13（PENDING 点击收敛、历史补偿任务保留与精简、归因调度字段）；`MarketingClickPipelineIT` 额外覆盖决策失败补偿、Kafka 分区不被阻塞、补偿重放、多实例领取、超时恢复、迟到执行者围栏与重试耗尽终态。
 
 V9 后发送结果只读 delivery_task；[合并设计和指标兼容](delivery-task-consolidation.md)规定原始发送时间恢复、历史迁移及停机切换。

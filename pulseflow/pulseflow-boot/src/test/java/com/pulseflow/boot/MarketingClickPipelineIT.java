@@ -16,8 +16,12 @@ import com.pulseflow.campaign.preview.SqlAudiencePreviewService;
 import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.common.util.DedupKeyUtil;
 import com.pulseflow.job.handler.CampaignSelectionJob;
+import com.pulseflow.job.handler.CompensationJob;
 import com.pulseflow.job.handler.DailyMetricJob;
 import com.pulseflow.job.handler.WindowMetricJob;
+import com.pulseflow.job.service.CompensationClaimService;
+import com.pulseflow.entity.DataCompensationTask;
+import com.pulseflow.mapper.DataCompensationTaskMapper;
 import com.pulseflow.mapper.UserMetricDailyMapper;
 import com.pulseflow.mapper.UserProfileMapper;
 import com.pulseflow.mapper.UserTagMapper;
@@ -106,6 +110,9 @@ class MarketingClickPipelineIT {
     @Autowired UserTagMapper tags;
     @Autowired PlatformTransactionManager transactions;
     @Autowired CampaignSelectionJob selection;
+    @Autowired CompensationJob compensationJob;
+    @Autowired CompensationClaimService compensationClaimService;
+    @Autowired DataCompensationTaskMapper compensationTasks;
     @Autowired ProfileService profiles;
     @Autowired SqlAudiencePreviewService audiencePreview;
     @Autowired DelayedTaskManager delayedTasks;
@@ -1329,15 +1336,47 @@ class MarketingClickPipelineIT {
     }
 
     /**
-     * 决策写失败不再落补偿表：offset 不提交，Kafka 持续重投；重投期间事件与指标保持幂等，
-     * 根因解除后同一条消息完成决策。
+     * 多实例同时记录同一轮失败时，行锁与到期校验只允许推进一次重试预算。
      */
     @Test
-    void kafkaRedeliveryRetriesDecisionUntilTheWriteFailureIsRemoved() {
+    void concurrentAttributionFailuresAdvanceTheRetryBudgetOnce() throws Exception {
+        Fixture f = fixture(true);
+        String order = id(f, "failure-race");
+        attribution.onTargetEvent(order, f.user, "ORDER_PAID", f.now.minusMinutes(6));
+        jdbc.update("UPDATE attribution_task SET next_retry_at=NOW()-INTERVAL 1 SECOND "
+                + "WHERE target_event_id=?", order);
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<?>> calls = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                calls.add(pool.submit(() -> attribution.recordFailure(order, 0,
+                        new IllegalStateException("temporary"))));
+            }
+            for (Future<?> call : calls) call.get(20, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM attribution_task WHERE target_event_id=?",
+                Integer.class, order)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id=?",
+                String.class, order)).isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject("SELECT next_retry_at FROM attribution_task WHERE target_event_id=?",
+                LocalDateTime.class, order)).isAfter(LocalDateTime.now().plusSeconds(20));
+    }
+
+    /**
+     * 决策失败只写 MySQL 补偿，Kafka 继续提交 offset 并消费后续事件；补偿 Job 从规范事件
+     * 重放决策。重放不累加小时指标，重复执行也不会产生第二条触达任务。
+     */
+    @Test
+    void decisionFailureIsIsolatedIntoCompensationAndReplayedWithoutBlockingThePartition() {
         long campaign = IDS.addAndGet(100);
         long user = 16_000_000 + campaign;
-        LocalDateTime time = LocalDateTime.now();
+        LocalDateTime time = LocalDateTime.now().withNano(0);
         String eventId = "review-comp-write-" + user;
+        String nextEventId = eventId + "-next";
         jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
                 + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_DECISION_" + campaign);
         jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
@@ -1348,21 +1387,127 @@ class MarketingClickPipelineIT {
         try {
             post(body(eventId, user, "CONTENT_VIEW", time, Map.of("category", "review")), null);
             stored(eventId, "NONE");
-            // The record is redelivered, not skipped: nothing is delivered while the write fails.
-            await().during(Duration.ofSeconds(4)).atMost(Duration.ofSeconds(30)).until(() ->
-                    count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign) == 0);
+            await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(count(
+                    "SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='PENDING'", eventId))
+                    .isEqualTo(1));
+            // Same user maps to the same partition. If the failed decision blocked the
+            // listener this next event could never reach MySQL.
+            post(body(nextEventId, user, "CONTENT_VIEW", time.plusSeconds(1), Map.of("category", "other")), null);
+            stored(nextEventId, "NONE");
             assertThat(count("SELECT COUNT(*) FROM user_event WHERE event_id=?", eventId)).isEqualTo(1);
             assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
-                    user)).isEqualTo(1);
+                    user)).isEqualTo(2);
+            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
         } finally {
             jdbc.execute("DROP TRIGGER IF EXISTS review_reject_delivery");
         }
+
+        compensationJob.execute();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("DONE");
         await().atMost(Duration.ofSeconds(40)).untilAsserted(() ->
-                assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND status='SENT'", campaign))
-                        .isEqualTo(1));
-        assertThat(count("SELECT COUNT(*) FROM user_event WHERE event_id=?", eventId)).isEqualTo(1);
+                assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND trigger_event_id=? "
+                        + "AND status='SENT'", campaign, eventId)).isEqualTo(1));
         assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
-                user)).isEqualTo(1);
+                user)).isEqualTo(2);
+
+        // A terminal compensation row is never replayed again, so delivery stays unique.
+        compensationJob.execute();
+        assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
+        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+    }
+
+    /**
+     * 多实例并发领取同一条到期补偿任务时，只有一个执行者获得所有权。
+     */
+    @Test
+    void compensationClaimIsSafeAcrossConcurrentInstances() throws Exception {
+        long user = 17_000_000 + IDS.incrementAndGet();
+        String eventId = user + "-claim";
+        fact(user, "claim", "REMOVE_CART", LocalDateTime.now(), Map.of());
+        jdbc.update("DELETE FROM data_compensation_task WHERE status IN ('PENDING','PROCESSING')");
+        jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,next_retry_at) "
+                + "VALUES (?,'PENDING',0,NOW())", eventId);
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        List<DataCompensationTask> claimed = new CopyOnWriteArrayList<>();
+        try {
+            List<Future<?>> calls = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                calls.add(pool.submit(() -> {
+                    DataCompensationTask task = compensationClaimService.claimOne();
+                    if (task != null) claimed.add(task);
+                }));
+            }
+            for (Future<?> call : calls) call.get(20, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(claimed).extracting(DataCompensationTask::getEventId).containsExactly(eventId);
+        compensationTasks.finishAttempt(claimed.get(0), "DONE", 0, null, null);
+    }
+
+    /**
+     * 执行器崩溃后超时任务恢复；旧执行者的结束写入不能覆盖新所有者的结果。
+     */
+    @Test
+    void staleCompensationLeaseIsRecoveredAndLateExecutorCannotOverwrite() {
+        long user = 18_000_000 + IDS.incrementAndGet();
+        String eventId = user + "-stale";
+        fact(user, "stale", "REMOVE_CART", LocalDateTime.now(), Map.of());
+        jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,locked_at,next_retry_at,last_error) "
+                + "VALUES (?,'PROCESSING',0,NOW()-INTERVAL 6 MINUTE,NOW()-INTERVAL 6 MINUTE,'CRASH')", eventId);
+        Long id = jdbc.queryForObject("SELECT id FROM data_compensation_task WHERE event_id=?", Long.class, eventId);
+        DataCompensationTask staleClaim = compensationTasks.selectById(id);
+
+        compensationJob.execute();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("DONE");
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM data_compensation_task WHERE event_id=?", Integer.class, eventId))
+                .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT locked_at FROM data_compensation_task WHERE event_id=?", LocalDateTime.class, eventId))
+                .isNull();
+
+        assertThat(compensationTasks.finishAttempt(staleClaim, "PENDING", 1, "LATE", LocalDateTime.now()))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("DONE");
+    }
+
+    /**
+     * 第 5 次执行失败进入 FAILED 终态，不再安排退避，也不会反复被扫描。
+     */
+    @Test
+    void compensationRetryExhaustionEndsTerminal() {
+        long campaign = IDS.addAndGet(100);
+        long user = 19_000_000 + campaign;
+        LocalDateTime time = LocalDateTime.now().withNano(0);
+        String eventId = user + "-exhaust";
+        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
+                + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_EXHAUST_" + campaign);
+        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
+                + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"review\"}')", campaign);
+        fact(user, "exhaust", "CONTENT_VIEW", time, Map.of("category", "review"));
+        jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,next_retry_at) "
+                + "VALUES (?,'PENDING',4,NOW()-INTERVAL 1 SECOND)", eventId);
+        jdbc.execute("CREATE TRIGGER review_exhaust_delivery BEFORE INSERT ON delivery_task FOR EACH ROW "
+                + "BEGIN IF NEW.campaign_id = " + campaign + " THEN "
+                + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='decision permanently unavailable'; END IF; END");
+        try {
+            compensationJob.execute();
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS review_exhaust_delivery");
+        }
+
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM data_compensation_task WHERE event_id=?", Integer.class, eventId))
+                .isEqualTo(5);
+        assertThat(jdbc.queryForObject("SELECT next_retry_at FROM data_compensation_task WHERE event_id=?", LocalDateTime.class, eventId))
+                .isNull();
+        assertThat(jdbc.queryForObject("SELECT last_error FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isNotBlank();
         jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
     }
 

@@ -36,6 +36,7 @@ REQUIRED_TABLES = {
     "click_event",
     "attribution_task",
     "attribution_record",
+    "data_compensation_task",
     "campaign_ai_draft",
     "ai_generation_record",
     "campaign_performance_summary",
@@ -414,6 +415,37 @@ def validate_canonical_samples(args: argparse.Namespace, manifest: dict[str, Any
         actual=None if conflict_error else actual_conflicts,
         query=conflict_query,
         reason=conflict_error,
+    )
+
+
+# 检查当前事件范围内的营销决策补偿任务状态，报告失败或未完成的补偿证据。
+def validate_compensation(args: argparse.Namespace, manifest: dict[str, Any],
+                          checks: list[dict[str, Any]]) -> None:
+    prefix = event_prefix(manifest)
+    if not prefix:
+        return
+    query = (
+        "SELECT status, COUNT(*) FROM data_compensation_task "
+        f"WHERE event_id LIKE {sql_literal(prefix + '%')} "
+        "GROUP BY status ORDER BY status"
+    )
+    rows, error = run_mysql(args, query)
+    expected = manifest.get("expected", {}).get("mysql", {}).get("compensationByStatus", {})
+    if error:
+        add_check(checks, "mysql-compensation", "Compensation",
+                  "Compensation task contents match the Manifest", "NOT_RUN",
+                  expected=expected, actual=None, query=query, reason=error)
+        return
+    actual = {row[0]: int(row[1]) for row in rows or [] if len(row) >= 2}
+    add_check(
+        checks,
+        "mysql-compensation",
+        "Compensation",
+        "Compensation task contents match the Manifest",
+        "PASS" if actual == expected else "FAIL",
+        expected=expected,
+        actual=actual,
+        query=query,
     )
 
 
@@ -812,6 +844,7 @@ def validate_mysql(args: argparse.Namespace, manifest: dict[str, Any], checks: l
                   expected=expected_metric_values, actual=actual_metrics, query=metric_query)
 
     validate_canonical_samples(args, manifest, checks)
+    validate_compensation(args, manifest, checks)
     validate_scheduled_outputs(args, manifest, checks)
 
     schema_query = (

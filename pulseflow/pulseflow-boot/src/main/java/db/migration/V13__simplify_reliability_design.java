@@ -10,30 +10,30 @@ import java.sql.Statement;
 
 /**
  * Reliability convergence cutover. MySQL DDL is non-transactional, so every destructive
- * step runs after the data it depends on has been resolved and audited.
+ * step runs after the data it depends on has been resolved.
  *
  * <p>1. Resolve legacy PENDING marketing clicks. A pending click used to wait for a
  * separately visible send receipt; the click fact no longer depends on delivery state.
  * Trusted clicks that still point at a deliverable task are promoted to VALID and their
  * canonical click fact is materialized. Everything else becomes a terminal REJECTED fact.
  *
- * <p>2. Audit unfinished event-replay compensation rows. The Kafka consumer now
- * propagates decision failures, so this table is retired. Unfinished rows cannot be
- * replayed by SQL because the decision needs the application; their eventIds are printed
- * for operational resubmission through {@code POST /api/events} (persistence is idempotent
- * and the canonical event is reloaded from MySQL before the decision runs again).
+ * <p>2. Retain and simplify the marketing-decision compensation outbox. EVENT_REPLAY rows
+ * keep their status, retry count and backoff; PROCESSING rows are requeued because their
+ * previous executor no longer exists; exhausted rows become FAILED. MARKETING_CLICK rows
+ * are removed with the click-visibility mechanism. The full payload is dropped because a
+ * replay reloads the canonical event from {@code user_event} by eventId.
  *
  * <p>3. Move attribution scheduling from Redis to MySQL: a due-time column, a bounded
  * scan index and a retry budget. PENDING rows keep their existing grace deadline.
  */
 public class V13__simplify_reliability_design extends BaseJavaMigration {
     @Override public boolean canExecuteInTransaction() { return false; }
-    @Override public Integer getChecksum() { return 13001; }
+    @Override public Integer getChecksum() { return 13002; }
 
     @Override public void migrate(Context context) throws Exception {
         Connection c = context.getConnection();
 
-        auditRetiredCompensation(c);
+        simplifyCompensation(c);
         resolvePendingClicks(c);
 
         addColumn(c, "attribution_task", "retry_count",
@@ -53,30 +53,48 @@ public class V13__simplify_reliability_design extends BaseJavaMigration {
 
         execute(c, "ALTER TABLE user_event MODIFY COLUMN marketing_click_status VARCHAR(16) NOT NULL "
                 + "DEFAULT 'NONE' COMMENT 'NONE/VALID/REJECTED'");
-
-        execute(c, "DROP TABLE data_compensation_task");
     }
 
-    /** The compensation table is the only evidence of unfinished decisions. Print it before the drop. */
-    private void auditRetiredCompensation(Connection c) throws SQLException {
-        long replayPending = scalar(c, "SELECT COUNT(*) FROM data_compensation_task "
-                + "WHERE task_type = 'EVENT_REPLAY' AND status IN ('PENDING','PROCESSING')");
-        long clickPending = scalar(c, "SELECT COUNT(*) FROM data_compensation_task "
-                + "WHERE task_type = 'MARKETING_CLICK' AND status IN ('PENDING','PROCESSING')");
-        StringBuilder sample = new StringBuilder();
-        try (Statement s = c.createStatement();
-             ResultSet rs = s.executeQuery("SELECT event_id FROM data_compensation_task "
-                     + "WHERE task_type = 'EVENT_REPLAY' AND status IN ('PENDING','PROCESSING') "
-                     + "ORDER BY id LIMIT 20")) {
-            while (rs.next()) {
-                if (!sample.isEmpty()) sample.append(',');
-                sample.append(rs.getString(1));
-            }
+    /**
+     * Keep only the marketing-decision replay business. Historical unfinished rows remain
+     * the recovery basis after the upgrade; only rows whose mechanism no longer exists are
+     * deleted.
+     */
+    private void simplifyCompensation(Connection c) throws SQLException {
+        // The data-normalisation statements reference columns that are dropped below.
+        // Skip them on a rerun after a partial DDL failure where those columns are gone.
+        if (columnExists(c, "data_compensation_task", "task_type")) {
+            execute(c, "DELETE FROM data_compensation_task WHERE task_type = 'MARKETING_CLICK'");
+
+            // Use the historical per-row budget before the column is dropped.
+            execute(c, "UPDATE data_compensation_task SET status = 'FAILED', locked_at = NULL, "
+                    + "next_retry_at = NULL, last_error = 'RETRY_EXHAUSTED' "
+                    + "WHERE task_type = 'EVENT_REPLAY' AND status = 'PROCESSING' "
+                    + "AND retry_count >= max_retry");
+            execute(c, "UPDATE data_compensation_task SET status = 'PENDING', locked_at = NULL, "
+                    + "next_retry_at = NOW() "
+                    + "WHERE task_type = 'EVENT_REPLAY' AND status = 'PROCESSING'");
+            execute(c, "UPDATE data_compensation_task SET status = 'FAILED', next_retry_at = NULL, "
+                    + "last_error = 'RETRY_EXHAUSTED' "
+                    + "WHERE task_type = 'EVENT_REPLAY' AND status = 'PENDING' "
+                    + "AND retry_count >= max_retry");
+            execute(c, "UPDATE data_compensation_task SET next_retry_at = NOW() "
+                    + "WHERE task_type = 'EVENT_REPLAY' AND status = 'PENDING' AND next_retry_at IS NULL");
         }
-        System.out.printf("V13 compensation cutover: unfinished EVENT_REPLAY=%d (sample eventIds=%s), "
-                        + "unfinished MARKETING_CLICK=%d. Resubmit sampled eventIds through POST /api/events "
-                        + "if their decision must be rebuilt; persistence is idempotent.%n",
-                replayPending, sample, clickPending);
+
+        dropIndex(c, "data_compensation_task", "uk_event_task");
+        addUniqueIndex(c, "data_compensation_task", "uk_event", "(event_id)");
+
+        dropColumn(c, "data_compensation_task", "task_type");
+        dropColumn(c, "data_compensation_task", "payload");
+        dropColumn(c, "data_compensation_task", "max_retry");
+
+        if (!columnExists(c, "data_compensation_task", "created_at")) {
+            execute(c, "ALTER TABLE data_compensation_task ADD COLUMN created_at DATETIME NULL");
+        }
+        execute(c, "UPDATE data_compensation_task SET created_at = updated_at WHERE created_at IS NULL");
+        execute(c, "ALTER TABLE data_compensation_task MODIFY COLUMN created_at "
+                + "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP");
     }
 
     /**
@@ -107,6 +125,11 @@ public class V13__simplify_reliability_design extends BaseJavaMigration {
                 + "WHERE marketing_click_status = 'PENDING'");
     }
 
+    private boolean columnExists(Connection c, String table, String name) throws SQLException {
+        return scalar(c, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() "
+                + "AND table_name = '" + table + "' AND column_name = '" + name + "'") > 0;
+    }
+
     private long scalar(Connection c, String query) throws SQLException {
         try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(query)) {
             rs.next();
@@ -122,22 +145,36 @@ public class V13__simplify_reliability_design extends BaseJavaMigration {
 
     /** IF guards allow an operator to rerun after a MySQL DDL failure and Flyway repair. */
     private void addColumn(Connection c, String table, String name, String definition) throws SQLException {
-        if (scalar(c, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() "
-                + "AND table_name = '" + table + "' AND column_name = '" + name + "'") == 0) {
+        if (!columnExists(c, table, name)) {
             execute(c, "ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition);
         }
     }
 
+    private void dropColumn(Connection c, String table, String name) throws SQLException {
+        if (columnExists(c, table, name)) {
+            execute(c, "ALTER TABLE " + table + " DROP COLUMN " + name);
+        }
+    }
+
     private void addIndex(Connection c, String table, String name, String definition) throws SQLException {
-        if (scalar(c, "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() "
-                + "AND table_name = '" + table + "' AND index_name = '" + name + "'") == 0) {
+        if (!indexExists(c, table, name)) {
             execute(c, "ALTER TABLE " + table + " ADD INDEX " + name + " " + definition);
         }
     }
 
+    private void addUniqueIndex(Connection c, String table, String name, String definition) throws SQLException {
+        if (!indexExists(c, table, name)) {
+            execute(c, "ALTER TABLE " + table + " ADD UNIQUE INDEX " + name + " " + definition);
+        }
+    }
+
+    private boolean indexExists(Connection c, String table, String name) throws SQLException {
+        return scalar(c, "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() "
+                + "AND table_name = '" + table + "' AND index_name = '" + name + "'") > 0;
+    }
+
     private void dropIndex(Connection c, String table, String name) throws SQLException {
-        if (scalar(c, "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() "
-                + "AND table_name = '" + table + "' AND index_name = '" + name + "'") > 0) {
+        if (indexExists(c, table, name)) {
             execute(c, "ALTER TABLE " + table + " DROP INDEX " + name);
         }
     }

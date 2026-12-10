@@ -472,6 +472,7 @@ DELETE FROM campaign_rule
  WHERE campaign_id IN (SELECT id FROM pf_functional_campaign_ids);
 DELETE FROM campaign WHERE id IN (SELECT id FROM pf_functional_campaign_ids);
 
+DELETE FROM data_compensation_task WHERE {event_condition};
 DELETE FROM user_metric_hourly WHERE {user_condition};
 DELETE FROM user_metric_daily WHERE {user_condition};
 DELETE FROM user_behavior_summary WHERE {user_condition};

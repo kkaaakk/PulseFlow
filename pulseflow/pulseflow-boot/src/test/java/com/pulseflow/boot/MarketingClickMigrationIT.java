@@ -53,10 +53,10 @@ class MarketingClickMigrationIT {
     }
 
     /**
-     * V13 resolves legacy PENDING clicks deterministically and retires the compensation
-     * table in favour of the MySQL attribution schedule.
+     * V13 resolves legacy PENDING clicks deterministically, keeps every unfinished
+     * marketing-decision replay and removes only the retired click-compensation rows.
      */
-    @Test void v13ResolvesPendingClicksAndRetiresCompensation() {
+    @Test void v13ResolvesPendingClicksAndSimplifiesCompensation() {
         flyway("12").migrate();
         JdbcTemplate jdbc=new JdbcTemplate(new DriverManagerDataSource(MYSQL.getJdbcUrl(),MYSQL.getUsername(),MYSQL.getPassword()));
 
@@ -69,8 +69,22 @@ class MarketingClickMigrationIT {
                 + "('pending-untrusted',10,'CLICK','2026-10-01 10:00:00','2026-10-01 10:00:00','2026-10-01 10:00:00','{\"taskId\":5}',0,'PENDING')");
         jdbc.execute("INSERT INTO attribution_task(target_event_id,user_id,target_event_type,target_event_time,grace_until,status) "
                 + "VALUES ('v13-order',10,'ORDER_PAID','2026-10-01 10:00:00','2026-10-01 10:05:00','PENDING')");
-        jdbc.execute("INSERT INTO data_compensation_task(event_id,task_type,payload,status) VALUES "
-                + "('pending-ok','MARKETING_CLICK','{}','PENDING'),('replay-1','EVENT_REPLAY','{}','PENDING')");
+
+        // More than the 20 eventIds the retired audit printed: every unfinished replay
+        // must survive the upgrade so the simplified job can still process it.
+        java.util.List<Object[]> replays = new java.util.ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            replays.add(new Object[]{"replay-" + i, "EVENT_REPLAY", "{}", "PENDING", 0, 5});
+        }
+        replays.add(new Object[]{"replay-processing", "EVENT_REPLAY", "{}", "PROCESSING", 2, 5});
+        replays.add(new Object[]{"replay-exhausted", "EVENT_REPLAY", "{}", "PENDING", 5, 5});
+        replays.add(new Object[]{"replay-done", "EVENT_REPLAY", "{}", "DONE", 0, 5});
+        replays.add(new Object[]{"replay-failed", "EVENT_REPLAY", "{}", "FAILED", 5, 5});
+        replays.add(new Object[]{"pending-ok", "MARKETING_CLICK", "{}", "PENDING", 0, 5});
+        replays.add(new Object[]{"pending-missing", "MARKETING_CLICK", "{}", "PENDING", 0, 5});
+        jdbc.batchUpdate("INSERT INTO data_compensation_task"
+                + "(event_id,task_type,payload,status,retry_count,max_retry,next_retry_at) "
+                + "VALUES (?,?,?,?,?,?,NOW())", replays);
 
         assertThat(flyway("13").migrate().migrationsExecuted).isEqualTo(1);
 
@@ -84,6 +98,38 @@ class MarketingClickMigrationIT {
                 .isEqualTo("LEGACY_PENDING_UNRESOLVED");
         assertThat(jdbc.queryForObject("SELECT marketing_click_status FROM user_event WHERE event_id='pending-untrusted'",String.class))
                 .isEqualTo("REJECTED");
+
+        // Unfinished replays keep their identity, retry count and are all claimable.
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM data_compensation_task",Long.class)).isEqualTo(29);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM data_compensation_task WHERE status='PENDING'",Long.class))
+                .isEqualTo(26);
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM data_compensation_task WHERE event_id='replay-processing'",Integer.class))
+                .isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id='replay-processing'",String.class))
+                .isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject("SELECT locked_at FROM data_compensation_task WHERE event_id='replay-processing'",LocalDateTime.class))
+                .isNull();
+        assertThat(jdbc.queryForObject("SELECT next_retry_at FROM data_compensation_task WHERE event_id='replay-processing'",LocalDateTime.class))
+                .isNotNull();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id='replay-exhausted'",String.class))
+                .isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id='replay-done'",String.class))
+                .isEqualTo("DONE");
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id='replay-failed'",String.class))
+                .isEqualTo("FAILED");
+        // MARKETING_CLICK rows had no remaining business mechanism.
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM data_compensation_task WHERE event_id IN "
+                + "('pending-ok','pending-missing')",Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() "
+                + "AND table_name='data_compensation_task' AND column_name IN ('task_type','payload','max_retry')",Long.class))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() "
+                + "AND table_name='data_compensation_task' AND index_name='uk_event'",Long.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() "
+                + "AND table_name='data_compensation_task' AND index_name='uk_event_task'",Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM data_compensation_task WHERE created_at IS NULL",Long.class))
+                .isZero();
+
         assertThat(jdbc.queryForObject("SELECT next_retry_at FROM attribution_task WHERE target_event_id='v13-order'",LocalDateTime.class))
                 .isEqualTo(LocalDateTime.of(2026,10,1,10,5));
         assertThat(jdbc.queryForObject("SELECT retry_count FROM attribution_task WHERE target_event_id='v13-order'",Integer.class))
@@ -92,8 +138,6 @@ class MarketingClickMigrationIT {
         assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id='v13-order'",String.class))
                 .isEqualTo("FAILED");
 
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() "
-                + "AND table_name='data_compensation_task'",Long.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics "
                 + "WHERE table_schema=DATABASE() AND table_name='attribution_task' "
                 + "AND index_name='idx_attribution_due'",Long.class)).isEqualTo(1);

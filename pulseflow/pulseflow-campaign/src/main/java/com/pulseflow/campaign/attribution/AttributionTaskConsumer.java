@@ -43,9 +43,11 @@ public class AttributionTaskConsumer {
                 attributionService.executeAttribution(targetEventId);
             } catch (Exception e) {
                 log.error("Attribution matching failed for {}: {}", targetEventId, e.getMessage(), e);
+                Integer observedRound = e instanceof AttributionService.AttributionExecutionFailure failure
+                        ? failure.getObservedRetryCount() : null;
                 try {
                     // Separate transaction: the failed business transaction already rolled back.
-                    attributionService.recordFailure(targetEventId, e);
+                    attributionService.recordFailure(targetEventId, observedRound, e);
                 } catch (Exception recordException) {
                     // The row stays PENDING and due; the next scan retries it.
                     log.error("Failed to record attribution failure for {}: {}", targetEventId,

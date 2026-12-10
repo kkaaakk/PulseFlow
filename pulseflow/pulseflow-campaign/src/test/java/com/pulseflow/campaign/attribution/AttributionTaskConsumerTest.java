@@ -6,6 +6,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
 
 class AttributionTaskConsumerTest {
@@ -34,7 +38,7 @@ class AttributionTaskConsumerTest {
 
         verify(attributionService).findDueTargetEventIds(100);
         verify(attributionService).executeAttribution("target-evt-1");
-        verify(attributionService, never()).recordFailure(anyString(), any());
+        verify(attributionService, never()).recordFailure(anyString(), any(), any());
     }
 
     /**
@@ -50,8 +54,25 @@ class AttributionTaskConsumerTest {
         consumer.processDueTasks();
 
         verify(attributionService).executeAttribution("bad");
-        verify(attributionService).recordFailure(eq("bad"), any(IllegalStateException.class));
+        verify(attributionService).recordFailure(eq("bad"), isNull(), any(IllegalStateException.class));
         verify(attributionService).executeAttribution("good");
+    }
+
+    /**
+     * 执行失败携带的轮次必须原样传给失败记录，用于拒绝迟到的旧轮次失败。
+     */
+    @Test
+    @DisplayName("observed retry round is forwarded to failure recording")
+    void observedRoundIsForwarded() {
+        when(attributionService.findDueTargetEventIds(100)).thenReturn(List.of("bad"));
+        doThrow(new AttributionService.AttributionExecutionFailure("bad", 3,
+                new IllegalStateException("temporary")))
+                .when(attributionService).executeAttribution("bad");
+
+        consumer.processDueTasks();
+
+        verify(attributionService).recordFailure(eq("bad"), eq(3),
+                any(AttributionService.AttributionExecutionFailure.class));
     }
 
     /**

@@ -131,10 +131,9 @@ class BusinessRuntimeBootstrapIT {
                         "campaign", "campaign_rule", "user_event", "user_metric_hourly",
                         "campaign_ai_draft", "campaign_ai_review",
                         "campaign_performance_summary", "ai_generation_record",
-                        "agent_investigation_owner");
+                        "agent_investigation_owner", "data_compensation_task");
                 assertThat(tables).doesNotContain("agent_campaign_draft_grant");
-                // V13 retires the event-replay compensation table.
-                assertThat(tables).doesNotContain("data_compensation_task");
+                // V13 keeps only the marketing-decision replay outbox.
                 try (java.sql.ResultSet column = stmt.executeQuery(
                         "SELECT investigation_id FROM campaign_ai_draft LIMIT 0")) {
                     assertThat(column.getMetaData().getColumnCount()).isEqualTo(1);

@@ -81,6 +81,19 @@ public class EventPersistenceService {
     }
 
     /**
+     * Load the canonical event for compensation replay without touching metrics, clicks
+     * or attribution. Missing rows mean the compensation record no longer has a business
+     * basis and are reported as a stable failure code.
+     */
+    public PersistResult loadCanonical(String eventId) {
+        UserEvent event = userEventMapper.selectCanonicalEvent(eventId);
+        if (event == null) {
+            throw new IllegalStateException("CANONICAL_EVENT_MISSING");
+        }
+        return new PersistResult(event, buildContextFromEvent(event));
+    }
+
+    /**
      * Atomic upsert via INSERT ... ON DUPLICATE KEY UPDATE so concurrent
      * consumers / replays accumulate correctly without a select-then-write race.
      */

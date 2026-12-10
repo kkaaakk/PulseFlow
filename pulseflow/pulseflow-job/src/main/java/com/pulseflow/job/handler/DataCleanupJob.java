@@ -22,9 +22,18 @@ public class DataCleanupJob {
     public void execute() {
         log.info("DataCleanupJob started");
 
+        LocalDateTime expiry30Days = LocalDateTime.now().minusDays(30);
         LocalDateTime expiry90Days = LocalDateTime.now().minusDays(90);
 
         try {
+            // Only terminal compensation rows are history; PENDING/PROCESSING rows are
+            // still the recovery path for an unfinished marketing decision.
+            int compensationDeleted = jdbcTemplate.update(
+                    "DELETE FROM data_compensation_task WHERE status IN ('DONE','FAILED') "
+                            + "AND updated_at < ?",
+                    java.sql.Timestamp.valueOf(expiry30Days));
+            log.info("Cleaned {} expired compensation tasks", compensationDeleted);
+
             int attrDeleted = jdbcTemplate.update(
                     "DELETE FROM attribution_task WHERE created_at < ? "
                             + "AND paid_order_id IS NULL AND status IN ('MATCHED','EXPIRED','FAILED')",

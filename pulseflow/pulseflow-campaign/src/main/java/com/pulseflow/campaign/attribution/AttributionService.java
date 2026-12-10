@@ -42,7 +42,6 @@ public class AttributionService {
     private static final int ATTRIBUTION_WINDOW_HOURS = 24;
     static final int MAX_RETRY_COUNT = 5;
     static final int BASE_RETRY_DELAY_SECONDS = 30;
-    static final int MAX_RETRY_DELAY_SECONDS = 480;
 
     private final AttributionTaskMapper attributionTaskMapper;
     private final AttributionRecordMapper attributionRecordMapper;
@@ -117,6 +116,17 @@ public class AttributionService {
             return ExecutionResult.NOT_DUE;
         }
 
+        try {
+            return match(task);
+        } catch (RuntimeException e) {
+            // Carry the observed round to recordFailure. A failure that reaches it after
+            // the row has advanced is stale and must not consume another attempt.
+            throw new AttributionExecutionFailure(targetEventId, retryCountOf(task), e);
+        }
+    }
+
+    private ExecutionResult match(AttributionTask task) {
+        String targetEventId = task.getTargetEventId();
         LocalDateTime windowStart = task.getTargetEventTime().minusHours(ATTRIBUTION_WINDOW_HOURS);
         ClickEvent lastClick = clickEventMapper.selectLastValid(task.getUserId(), windowStart,
                 task.getTargetEventTime());
@@ -159,30 +169,58 @@ public class AttributionService {
     }
 
     /**
-     * Record a failed execution. Runs in its own transaction because the business
-     * transaction has already rolled back. The retry budget ends in a terminal FAILED row
-     * so one poison task cannot block the rest of the scan.
+     * Record a failed execution in its own transaction, after the business transaction
+     * rolled back. The row is locked first so concurrent instances cannot both compute a
+     * new attempt from the same snapshot:
+     *
+     * <ul>
+     *   <li>a terminal row is never changed or reactivated;</li>
+     *   <li>a row whose next retry is already scheduled (future {@code next_retry_at})
+     *       means another instance recorded this round, so the duplicate is skipped;</li>
+     *   <li>an observed round that no longer matches the row means the failure is stale
+     *       and must not consume the new round's budget.</li>
+     * </ul>
+     *
+     * <p>Backoff is 30, 60, 120 and 240 seconds for attempts 1-4; the fifth failure goes
+     * straight to the terminal FAILED state, so no 480-second delay exists.</p>
      */
     @Transactional
-    public void recordFailure(String targetEventId, Exception failure) {
-        AttributionTask current = attributionTaskMapper.selectByTargetEventId(targetEventId);
+    public void recordFailure(String targetEventId, Integer observedRetryCount, Exception failure) {
+        AttributionTask current = attributionTaskMapper.selectTargetForUpdate(targetEventId);
         if (current == null || !AttributionTaskStatus.PENDING.name().equals(current.getStatus())) {
             return;
         }
-        int attempt = (current.getRetryCount() == null ? 0 : current.getRetryCount()) + 1;
+        LocalDateTime now = LocalDateTime.now();
+        if (current.getNextRetryAt() != null && now.isBefore(current.getNextRetryAt())) {
+            log.info("Duplicate failure already scheduled a retry: targetEventId={}, nextRetryAt={}",
+                    targetEventId, current.getNextRetryAt());
+            return;
+        }
+        int currentRetryCount = retryCountOf(current);
+        if (observedRetryCount != null && observedRetryCount != currentRetryCount) {
+            log.info("Late failure from an older round ignored: targetEventId={}, observedRound={}, "
+                    + "currentRound={}", targetEventId, observedRetryCount, currentRetryCount);
+            return;
+        }
+
+        int attempt = currentRetryCount + 1;
         boolean exhausted = attempt >= MAX_RETRY_COUNT;
-        int delaySeconds = exhausted ? 0
-                : Math.min(BASE_RETRY_DELAY_SECONDS << Math.min(attempt - 1, 4), MAX_RETRY_DELAY_SECONDS);
+        int delaySeconds = exhausted ? 0 : BASE_RETRY_DELAY_SECONDS << (attempt - 1);
         String error = failure.getClass().getSimpleName();
+        LocalDateTime nextRetryAt = exhausted ? null : now.plusSeconds(delaySeconds);
 
         int updated = attributionTaskMapper.recordFailure(targetEventId,
                 exhausted ? AttributionTaskStatus.FAILED.name() : AttributionTaskStatus.PENDING.name(),
-                attempt, LocalDateTime.now().plusSeconds(delaySeconds), error);
+                attempt, nextRetryAt, error);
         if (updated == 1) {
             log.warn("Attribution execution failed: targetEventId={}, retryCount={}, "
                             + "nextDelaySeconds={}, terminal={}, error={}",
                     targetEventId, attempt, delaySeconds, exhausted, error);
         }
+    }
+
+    private static int retryCountOf(AttributionTask task) {
+        return task.getRetryCount() == null ? 0 : task.getRetryCount();
     }
 
     private void markTaskMatched(AttributionTask task, Long matchedTaskId) {
@@ -210,6 +248,23 @@ public class AttributionService {
         if (updated != 1) {
             throw new IllegalStateException("Attribution task status was not updated: targetEventId="
                     + task.getTargetEventId() + ", expectedStatus=" + expectedStatus);
+        }
+    }
+
+    /**
+     * Execution failure carrying the retry round observed under the row lock. The consumer
+     * passes it to {@link #recordFailure}, which uses it to reject stale failures.
+     */
+    public static class AttributionExecutionFailure extends RuntimeException {
+        private final int observedRetryCount;
+
+        public AttributionExecutionFailure(String targetEventId, int observedRetryCount, Throwable cause) {
+            super("Attribution execution failed: " + targetEventId, cause);
+            this.observedRetryCount = observedRetryCount;
+        }
+
+        public int getObservedRetryCount() {
+            return observedRetryCount;
         }
     }
 }

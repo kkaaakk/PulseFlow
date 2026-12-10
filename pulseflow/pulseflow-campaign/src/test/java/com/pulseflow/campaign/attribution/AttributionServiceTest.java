@@ -276,28 +276,65 @@ class AttributionServiceTest {
     }
 
     /**
-     * 第一次失败按 30 秒退避；达到第 5 次失败后写入 FAILED 终态，避免毒任务阻塞扫描。
+     * 退避依次为 30、60、120、240 秒；第 5 次失败直接进入 FAILED，不存在 480 秒退避。
      */
     @Test
-    @DisplayName("failure backoff grows and the retry budget ends terminal")
+    @DisplayName("failure backoff is 30/60/120/240 and the fifth failure ends terminal")
     void failureBackoffAndTerminalBudget() {
-        AttributionTask task = pendingTask();
-        task.setRetryCount(0);
-        when(attributionTaskMapper.selectByTargetEventId("first")).thenReturn(task);
-        when(attributionTaskMapper.selectByTargetEventId("last")).thenReturn(pendingTaskRetry(4));
         when(attributionTaskMapper.recordFailure(anyString(), anyString(), anyInt(), any(), anyString()))
                 .thenReturn(1);
 
-        LocalDateTime before = LocalDateTime.now();
-        attributionService.recordFailure("first", new IllegalStateException("boom"));
+        int[] expectedDelays = {30, 60, 120, 240};
+        for (int retryCount = 0; retryCount < expectedDelays.length; retryCount++) {
+            String eventId = "retry-" + retryCount;
+            when(attributionTaskMapper.selectTargetForUpdate(eventId))
+                    .thenReturn(pendingTaskRetry(eventId, retryCount));
+            LocalDateTime before = LocalDateTime.now();
+            attributionService.recordFailure(eventId, retryCount, new IllegalStateException("boom"));
 
-        var captured = ArgumentCaptor.forClass(LocalDateTime.class);
-        verify(attributionTaskMapper).recordFailure(eq("first"), eq("PENDING"), eq(1),
-                captured.capture(), eq("IllegalStateException"));
-        assertThat(captured.getValue()).isBetween(before.plusSeconds(29), before.plusSeconds(32));
+            var captured = ArgumentCaptor.forClass(LocalDateTime.class);
+            verify(attributionTaskMapper).recordFailure(eq(eventId), eq("PENDING"), eq(retryCount + 1),
+                    captured.capture(), eq("IllegalStateException"));
+            assertThat(captured.getValue())
+                    .isBetween(before.plusSeconds(expectedDelays[retryCount] - 1),
+                            before.plusSeconds(expectedDelays[retryCount] + 2));
+        }
 
-        attributionService.recordFailure("last", new IllegalStateException("boom"));
-        verify(attributionTaskMapper).recordFailure(eq("last"), eq("FAILED"), eq(5), any(), anyString());
+        when(attributionTaskMapper.selectTargetForUpdate("last"))
+                .thenReturn(pendingTaskRetry("last", 4));
+        attributionService.recordFailure("last", 4, new IllegalStateException("boom"));
+        verify(attributionTaskMapper).recordFailure(eq("last"), eq("FAILED"), eq(5),
+                isNull(), eq("IllegalStateException"));
+    }
+
+    /**
+     * 另一个实例已安排退避时，迟到的重复失败不能再次推进重试次数或缩短退避。
+     */
+    @Test
+    @DisplayName("a duplicate failure already scheduled for retry is ignored")
+    void duplicateFailureDoesNotAdvanceTheSchedule() {
+        AttributionTask task = pendingTaskRetry("dup", 1);
+        task.setNextRetryAt(LocalDateTime.now().plusSeconds(20));
+        when(attributionTaskMapper.selectTargetForUpdate("dup")).thenReturn(task);
+
+        attributionService.recordFailure("dup", 0, new IllegalStateException("late"));
+
+        verify(attributionTaskMapper, never()).recordFailure(anyString(), anyString(), anyInt(), any(), anyString());
+    }
+
+    /**
+     * 退避已到期但任务已进入下一轮时，旧轮次的失败仍必须被丢弃。
+     */
+    @Test
+    @DisplayName("a failure from an older execution round cannot consume the new round")
+    void staleRoundFailureIsIgnored() {
+        AttributionTask task = pendingTaskRetry("stale", 2);
+        task.setNextRetryAt(LocalDateTime.now().minusSeconds(1));
+        when(attributionTaskMapper.selectTargetForUpdate("stale")).thenReturn(task);
+
+        attributionService.recordFailure("stale", 0, new IllegalStateException("late"));
+
+        verify(attributionTaskMapper, never()).recordFailure(anyString(), anyString(), anyInt(), any(), anyString());
     }
 
     @Test
@@ -305,15 +342,33 @@ class AttributionServiceTest {
     void terminalTaskIsNeverRetried() {
         AttributionTask task = pendingTask();
         task.setStatus("MATCHED");
-        when(attributionTaskMapper.selectByTargetEventId("done")).thenReturn(task);
+        when(attributionTaskMapper.selectTargetForUpdate("done")).thenReturn(task);
 
-        attributionService.recordFailure("done", new IllegalStateException("late failure"));
+        attributionService.recordFailure("done", 0, new IllegalStateException("late failure"));
 
         verify(attributionTaskMapper, never()).recordFailure(anyString(), anyString(), anyInt(), any(), anyString());
     }
 
-    private AttributionTask pendingTaskRetry(int retryCount) {
+    /**
+     * 执行失败携带加锁时观察到的轮次，供 recordFailure 完成迟到判定。
+     */
+    @Test
+    @DisplayName("execution failure carries the observed retry round")
+    void executionFailureCarriesObservedRound() {
+        when(attributionTaskMapper.selectTargetForUpdate("round"))
+                .thenReturn(pendingTaskRetry("round", 3));
+        when(clickEventMapper.selectLastValid(any(), any(), any()))
+                .thenThrow(new IllegalStateException("temporary click store failure"));
+
+        assertThatThrownBy(() -> attributionService.executeAttribution("round"))
+                .isInstanceOfSatisfying(AttributionService.AttributionExecutionFailure.class,
+                        failure -> assertThat(failure.getObservedRetryCount()).isEqualTo(3))
+                .hasCauseInstanceOf(IllegalStateException.class);
+    }
+
+    private AttributionTask pendingTaskRetry(String eventId, int retryCount) {
         AttributionTask task = pendingTask();
+        task.setTargetEventId(eventId);
         task.setRetryCount(retryCount);
         return task;
     }
