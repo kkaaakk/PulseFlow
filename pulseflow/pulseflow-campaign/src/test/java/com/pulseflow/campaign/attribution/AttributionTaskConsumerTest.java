@@ -4,15 +4,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.util.Set;
+import java.util.List;
 
-import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
-import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.*;
 
 class AttributionTaskConsumerTest {
 
@@ -20,7 +18,7 @@ class AttributionTaskConsumerTest {
     private AttributionTaskConsumer consumer;
 
     /**
-     * 初始化归因消费者及其队列、服务替身。
+     * 初始化归因消费者及其服务替身。
      */
     @BeforeEach
     void setUp() {
@@ -29,89 +27,64 @@ class AttributionTaskConsumerTest {
     }
 
     /**
-     * 验证归因成功后完成队列 claim。
+     * 到期任务按顺序执行，成功路径不额外写入失败状态。
      */
     @Test
-    @DisplayName("successful attribution completes the processing claim")
-    void successfulAttributionCompletesClaim() {
-        when(attributionService.claimExpiredTasks()).thenReturn(Set.of("target-evt-1"));
+    @DisplayName("due tasks are executed and successful ones skip failure recording")
+    void executesDueTasks() {
+        when(attributionService.findDueTargetEventIds(100)).thenReturn(List.of("target-evt-1"));
 
-        consumer.processAttributionTasks();
+        consumer.processDueTasks();
 
-        verify(attributionService).claimExpiredTasks();
+        verify(attributionService).findDueTargetEventIds(100);
         verify(attributionService).executeAttribution("target-evt-1");
-        verify(attributionService).completeClaimedTask("target-evt-1");
-        verify(attributionService, never()).requeueClaimedTask("target-evt-1");
+        verify(attributionService, never()).recordFailure(anyString(), any(), any());
     }
 
     /**
-     * 验证归因异常重新入队，不错误完成任务。
+     * 执行异常记录一次失败并继续处理后续任务，单条任务不阻塞整批扫描。
      */
     @Test
-    @DisplayName("a temporarily invisible DB task requeues and never completes the claim")
-    void attributionExceptionRequeuesInsteadOfCompleting() {
-        when(attributionService.claimExpiredTasks()).thenReturn(Set.of("target-evt-1"));
-        doThrow(new RuntimeException("temporary attribution failure"))
-                .when(attributionService).executeAttribution("target-evt-1");
+    @DisplayName("one failed task records failure without blocking the rest of the batch")
+    void failureIsRecordedAndBatchContinues() {
+        when(attributionService.findDueTargetEventIds(100)).thenReturn(List.of("bad", "good"));
+        doThrow(new IllegalStateException("temporary"))
+                .when(attributionService).executeAttribution("bad");
 
-        consumer.processAttributionTasks();
+        consumer.processDueTasks();
 
-        verify(attributionService).claimExpiredTasks();
-        verify(attributionService).executeAttribution("target-evt-1");
-        verify(attributionService).requeueClaimedTask("target-evt-1");
-        verify(attributionService, never()).completeClaimedTask("target-evt-1");
+        verify(attributionService).executeAttribution("bad");
+        verify(attributionService).recordFailure(eq("bad"), isNull(), any(IllegalStateException.class));
+        verify(attributionService).executeAttribution("good");
     }
 
     /**
-     * 验证定时对账恢复孤立的待处理归因任务。
+     * 执行失败携带的轮次必须原样传给失败记录，用于拒绝迟到的旧轮次失败。
      */
     @Test
-    @DisplayName("scheduled reconciliation restores orphaned PENDING tasks")
-    void scheduledReconciliationRestoresOrphanedTasks() {
-        when(attributionService.reconcilePendingTasks()).thenReturn(1);
+    @DisplayName("observed retry round is forwarded to failure recording")
+    void observedRoundIsForwarded() {
+        when(attributionService.findDueTargetEventIds(100)).thenReturn(List.of("bad"));
+        doThrow(new AttributionService.AttributionExecutionFailure("bad", 3,
+                new IllegalStateException("temporary")))
+                .when(attributionService).executeAttribution("bad");
 
-        consumer.reconcileOrphanedTasks();
+        consumer.processDueTasks();
 
-        verify(attributionService).reconcilePendingTasks();
+        verify(attributionService).recordFailure(eq("bad"), eq(3),
+                any(AttributionService.AttributionExecutionFailure.class));
     }
 
     /**
-     * 验证后续轮询可重试失败任务并最终完成。
+     * 扫描本身失败时保留下一轮调度，不抛异常终止定时任务。
      */
     @Test
-    @DisplayName("a later poll can retry a failed task and complete it after success")
-    void laterPollRetriesThenCompletes() {
-        when(attributionService.claimExpiredTasks()).thenReturn(Set.of("target-evt-1"));
-        doThrow(new RuntimeException("first attempt"))
-                .doReturn(AttributionService.ExecutionResult.MATCHED)
-                .when(attributionService).executeAttribution("target-evt-1");
+    @DisplayName("a failed due scan keeps the next scheduled pass available")
+    void scanFailureDoesNotKillTheSchedule() {
+        when(attributionService.findDueTargetEventIds(100)).thenThrow(new IllegalStateException("db down"));
 
-        consumer.processAttributionTasks();
-        consumer.processAttributionTasks();
+        consumer.processDueTasks();
 
-        verify(attributionService, org.mockito.Mockito.times(2))
-                .executeAttribution("target-evt-1");
-        verify(attributionService).requeueClaimedTask("target-evt-1");
-        verify(attributionService).completeClaimedTask("target-evt-1");
-    }
-
-    /**
-     * 验证处理后清理失败时 claim 被重新排队。
-     */
-    @Test
-    @DisplayName("cleanup failure keeps the task discoverable through requeue")
-    void cleanupFailureRequeuesClaimedTask() {
-        when(attributionService.claimExpiredTasks()).thenReturn(Set.of("target-evt-1"));
-        doThrow(new RuntimeException("temporary redis cleanup failure"))
-                .when(attributionService).completeClaimedTask("target-evt-1");
-        doNothing().when(attributionService).requeueClaimedTask("target-evt-1");
-
-        consumer.processAttributionTasks();
-
-        verify(attributionService).claimExpiredTasks();
-        verify(attributionService).executeAttribution("target-evt-1");
-        verify(attributionService).completeClaimedTask("target-evt-1");
-        verify(attributionService).requeueClaimedTask("target-evt-1");
-        verifyNoMoreInteractions(attributionService);
+        verify(attributionService, never()).executeAttribution(anyString());
     }
 }

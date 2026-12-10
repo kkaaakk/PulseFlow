@@ -26,16 +26,17 @@ public class DataCleanupJob {
         LocalDateTime expiry90Days = LocalDateTime.now().minusDays(90);
 
         try {
-            int compDeleted = jdbcTemplate.update(
-                    "DELETE FROM data_compensation_task WHERE status IN ('DONE','FAILED') AND updated_at < ? "
-                            + "AND (task_type <> 'MARKETING_CLICK' OR NOT EXISTS (SELECT 1 FROM user_event e "
-                            + "WHERE e.event_id = data_compensation_task.event_id AND e.marketing_click_status = 'PENDING'))",
+            // Only terminal compensation rows are history; PENDING/PROCESSING rows are
+            // still the recovery path for an unfinished marketing decision.
+            int compensationDeleted = jdbcTemplate.update(
+                    "DELETE FROM data_compensation_task WHERE status IN ('DONE','FAILED') "
+                            + "AND updated_at < ?",
                     java.sql.Timestamp.valueOf(expiry30Days));
-            log.info("Cleaned {} expired compensation tasks", compDeleted);
+            log.info("Cleaned {} expired compensation tasks", compensationDeleted);
 
             int attrDeleted = jdbcTemplate.update(
                     "DELETE FROM attribution_task WHERE created_at < ? "
-                            + "AND paid_order_id IS NULL AND status IN ('MATCHED','EXPIRED')",
+                            + "AND paid_order_id IS NULL AND status IN ('MATCHED','EXPIRED','FAILED')",
                     java.sql.Timestamp.valueOf(expiry90Days));
             log.info("Cleaned {} expired attribution tasks", attrDeleted);
 

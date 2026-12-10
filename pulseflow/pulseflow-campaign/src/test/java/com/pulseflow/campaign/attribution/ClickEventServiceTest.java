@@ -7,17 +7,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
+
 import java.time.LocalDateTime;
+
 import static org.assertj.core.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class ClickEventServiceTest {
     final ClickEventMapper clicks = mock(ClickEventMapper.class);
     final UserEventMapper events = mock(UserEventMapper.class);
     final DeliveryTaskMapper tasks = mock(DeliveryTaskMapper.class);
-    final DataCompensationTaskMapper compensation = mock(DataCompensationTaskMapper.class);
-    final ClickEventService service = new ClickEventService(clicks, events, tasks, compensation);
+    final ClickEventService service = new ClickEventService(clicks, events, tasks);
     final LocalDateTime time = LocalDateTime.of(2026, 11, 2, 12, 0);
     DeliveryTask task;
 
@@ -37,7 +38,7 @@ class ClickEventServiceTest {
         UserEvent other = event("{\"taskId\":5}");
         other.setEventType("CONTENT_VIEW");
         assertThat(service.recordClick(other)).isEqualTo(ClickEventService.Result.ORDINARY);
-        verifyNoInteractions(clicks, compensation, events);
+        verifyNoInteractions(clicks, events);
     }
 
     @Test void validClickUsesCanonicalIdAndEffectiveTime() {
@@ -48,7 +49,7 @@ class ClickEventServiceTest {
         assertThat(fact.getValue().getSourceEventId()).isEqualTo("click-1");
         assertThat(fact.getValue().getClickTime()).isEqualTo(time);
         assertThat(e.getMarketingClickStatus()).isEqualTo("VALID");
-        verifyNoInteractions(compensation);
+        verify(events).updateMarketingClick("click-1", "VALID", null);
     }
 
     @ParameterizedTest
@@ -57,13 +58,13 @@ class ClickEventServiceTest {
         UserEvent e = event("{\"taskId\":" + value + "}");
         assertThat(service.recordClick(e)).isEqualTo(ClickEventService.Result.REJECTED);
         assertThat(e.getMarketingClickReason()).isEqualTo("INVALID_TASK_ID");
-        verifyNoInteractions(clicks, compensation);
+        verifyNoInteractions(clicks);
     }
 
     @ParameterizedTest @ValueSource(strings = {"[]", "null", "broken", "42"})
     void invalidPropertiesAreSafelyRejected(String properties) {
         assertThat(service.recordClick(event(properties))).isEqualTo(ClickEventService.Result.REJECTED);
-        verifyNoInteractions(clicks, compensation);
+        verifyNoInteractions(clicks);
     }
 
     @Test void publicClientCannotForgeProvenanceInsideProperties() {
@@ -71,7 +72,7 @@ class ClickEventServiceTest {
         e.setMarketingTrusted(0);
         assertThat(service.recordClick(e)).isEqualTo(ClickEventService.Result.REJECTED);
         assertThat(e.getMarketingClickReason()).isEqualTo("UNTRUSTED_SOURCE");
-        verifyNoInteractions(clicks, compensation);
+        verifyNoInteractions(clicks);
     }
 
     @Test void nonexistentTaskIsNotMarketing() {
@@ -85,42 +86,40 @@ class ClickEventServiceTest {
         UserEvent e = event("{\"taskId\":5}");
         assertThat(service.recordClick(e)).isEqualTo(ClickEventService.Result.REJECTED);
         assertThat(e.getMarketingClickReason()).isEqualTo("TASK_USER_MISMATCH");
-        verifyNoInteractions(clicks, compensation);
+        verifyNoInteractions(clicks);
     }
 
     @ParameterizedTest @ValueSource(strings = {"FAILED", "CANCELLED"})
     void terminalUnsentTasksAreRejected(String status) {
         task.setStatus(status);
         assertThat(service.recordClick(event("{\"taskId\":5}"))).isEqualTo(ClickEventService.Result.REJECTED);
-        verifyNoInteractions(clicks, compensation);
+        verifyNoInteractions(clicks);
     }
 
-    @Test void clickBeforeSendIsRejectedAndEqualityIsAllowed() {
-        task.setSentAt(time.plusSeconds(1));
-        assertThat(service.recordClick(event("{\"taskId\":5}"))).isEqualTo(ClickEventService.Result.REJECTED);
-        task.setSentAt(time);
-        assertThat(service.recordClick(event("{\"taskId\":5}"))).isEqualTo(ClickEventService.Result.VALID);
-    }
-
-    @Test void invisibleReceiptPersistsBoundedRetryWithoutMarketingFact() {
+    /**
+     * 发送状态不再参与点击有效性：回执可见性滞后（PROCESSING/WAIT_RETRY/sent_at 为空）
+     * 不能把可信点击降级成第二种状态机，也不产生任何补偿义务。
+     */
+    @ParameterizedTest @ValueSource(strings = {"PENDING", "PROCESSING", "WAIT_RETRY"})
+    void clickIsValidBeforeSendStateBecomesVisible(String status) {
+        task.setStatus(status);
         task.setSentAt(null);
         UserEvent e = event("{\"taskId\":5}");
-        assertThat(service.recordClick(e)).isEqualTo(ClickEventService.Result.PENDING);
-        verify(compensation).ensureMarketingClickPending("click-1");
-        verifyNoInteractions(clicks);
+        assertThat(service.recordClick(e)).isEqualTo(ClickEventService.Result.VALID);
+        verify(clicks).insertCanonical(any(ClickEvent.class));
+        assertThat(e.getMarketingClickStatus()).isEqualTo("VALID");
+    }
+
+    @Test void clickEarlierThanReceiptTimeIsStillAValidFact() {
+        task.setSentAt(time.plusSeconds(1));
+        assertThat(service.recordClick(event("{\"taskId\":5}"))).isEqualTo(ClickEventService.Result.VALID);
+        verify(clicks).insertCanonical(any(ClickEvent.class));
     }
 
     @Test void infrastructureFailureEscapesAndIsNeverBusinessRejection() {
         when(tasks.selectById(5L)).thenThrow(new DataAccessResourceFailureException("offline"));
         assertThatThrownBy(() -> service.recordClick(event("{\"taskId\":5}")))
                 .isInstanceOf(DataAccessResourceFailureException.class);
-        verifyNoInteractions(clicks, events, compensation);
-    }
-
-    @Test void retryUsesLockedCanonicalEvent() {
-        UserEvent e = event("{\"taskId\":5}");
-        when(events.selectByEventIdForUpdate("click-1")).thenReturn(e);
-        assertThat(service.retry("click-1")).isEqualTo(ClickEventService.Result.VALID);
-        verify(events).selectByEventIdForUpdate("click-1");
+        verifyNoInteractions(clicks, events);
     }
 }

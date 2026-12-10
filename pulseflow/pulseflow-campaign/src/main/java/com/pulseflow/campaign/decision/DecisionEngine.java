@@ -51,7 +51,7 @@ public class DecisionEngine {
     /**
      * Evaluate an event against matching active campaigns.
      * Handles both EVENT (immediate) and DELAYED (scheduled) trigger types.
-     * Called after event persistence commits and by EVENT_REPLAY.
+     * Called after event persistence commits; a thrown exception propagates to Kafka.
      *
      * <p><b>异常传播契约</b>：业务跳过（规则不匹配、预过滤不通过、dedup 命中）
      * 在内部处理，基础设施异常向外传播以触发补偿。</p>

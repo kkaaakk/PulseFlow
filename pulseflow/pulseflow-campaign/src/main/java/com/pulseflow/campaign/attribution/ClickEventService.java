@@ -5,24 +5,43 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pulseflow.entity.ClickEvent;
 import com.pulseflow.entity.DeliveryTask;
 import com.pulseflow.entity.UserEvent;
-import com.pulseflow.mapper.*;
+import com.pulseflow.mapper.ClickEventMapper;
+import com.pulseflow.mapper.DeliveryTaskMapper;
+import com.pulseflow.mapper.UserEventMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Objects;
+import java.util.Set;
 
-/** Promotes canonical, authenticated behavior events into validated marketing facts. */
+/**
+ * Promotes canonical, authenticated behavior events into validated marketing facts.
+ *
+ * <p>The association between a client payload and a delivery task is proven by
+ * server-side provenance: only a trusted upstream holding the event-source token can
+ * produce {@code marketingTrusted=1}, and that upstream is responsible for deriving the
+ * real userId/taskId from its own session and transaction context. On top of that proof
+ * this service still requires an integral positive taskId, an existing task owned by the
+ * same user, a deliverable (not terminally failed/cancelled) task, and a bounded source
+ * label. A client cannot mint a marketing click by guessing a taskId.</p>
+ *
+ * <p>Click validity deliberately does not depend on send-state visibility. A send receipt
+ * and the click can become visible in different orders; waiting for {@code SENT} created a
+ * second state machine ({@code PENDING} + compensation). Database failures now escape this
+ * transaction so Kafka redelivers the event and MySQL rolls back every write.</p>
+ */
 @Service
 @RequiredArgsConstructor
 public class ClickEventService {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Set<String> UNDELIVERABLE_STATUSES = Set.of("CANCELLED", "FAILED");
+
     private final ClickEventMapper clickEventMapper;
     private final UserEventMapper userEventMapper;
     private final DeliveryTaskMapper deliveryTaskMapper;
-    private final DataCompensationTaskMapper compensationTaskMapper;
 
-    public enum Result { ORDINARY, VALID, REJECTED, PENDING }
+    public enum Result { ORDINARY, VALID, REJECTED }
 
     /** Joins the event transaction; exceptions escape to roll back every MySQL write. */
     @Transactional(rollbackFor = Exception.class)
@@ -51,18 +70,10 @@ public class ClickEventService {
         DeliveryTask task = deliveryTaskMapper.selectById(taskId.longValue());
         if (task == null) return reject(event, "TASK_NOT_FOUND");
         if (!Objects.equals(task.getUserId(), event.getUserId())) return reject(event, "TASK_USER_MISMATCH");
-        if ("CANCELLED".equals(task.getStatus()) || "FAILED".equals(task.getStatus())) {
-            return reject(event, "TASK_NOT_SENT");
-        }
-        if (!"SENT".equals(task.getStatus()) || task.getSentAt() == null) {
-            // Channel receipt and SENT status may become visible separately.
-            update(event, "PENDING", "DELIVERY_NOT_VISIBLE");
-            compensationTaskMapper.ensureMarketingClickPending(event.getEventId());
-            return Result.PENDING;
-        }
-        if (event.getEffectiveEventTime().isBefore(task.getSentAt())) {
-            return reject(event, "CLICK_BEFORE_SEND");
-        }
+        // Only terminal states that can never deliver again prove the click impossible.
+        // Transient PENDING/PROCESSING/WAIT_RETRY states are not a validity gate.
+        if (UNDELIVERABLE_STATUSES.contains(task.getStatus())) return reject(event, "TASK_NOT_SENT");
+
         clickEventMapper.insertCanonical(ClickEvent.builder()
                 .sourceEventId(event.getEventId()).userId(event.getUserId()).taskId(task.getId())
                 .clickTime(event.getEffectiveEventTime())
@@ -70,23 +81,6 @@ public class ClickEventService {
                 .properties(event.getProperties()).build());
         update(event, "VALID", null);
         return Result.VALID;
-    }
-
-    /** Locks the original event, so replay cannot upgrade a forged duplicate payload. */
-    @Transactional(rollbackFor = Exception.class)
-    public Result retry(String eventId) {
-        UserEvent event = userEventMapper.selectByEventIdForUpdate(eventId);
-        if (event == null) throw new IllegalStateException("canonical_click_missing");
-        return recordClick(event);
-    }
-
-    /** Infrastructure failures must never turn a click into a business rejection. */
-    @Transactional(rollbackFor = Exception.class)
-    public void exhaustVisibilityRetries(String eventId) {
-        UserEvent event = userEventMapper.selectByEventIdForUpdate(eventId);
-        if (event != null && "PENDING".equals(event.getMarketingClickStatus())) {
-            reject(event, "DELIVERY_NOT_VISIBLE_EXHAUSTED");
-        }
     }
 
     private Result reject(UserEvent event, String reason) {

@@ -154,7 +154,7 @@ def reconcile(db, user_range):
     tasks = query(db, """SELECT COUNT(*), COUNT(DISTINCT target_event_id) FROM attribution_task
                         WHERE user_id BETWEEN %s AND %s""", user_range)[0]
     counts = {}
-    for table in ("delivery_task", "attribution_record", "data_compensation_task"):
+    for table in ("delivery_task", "attribution_record"):
         counts[table] = query(db, f"SELECT COUNT(*) FROM {table}")[0][0]
     return {
         "events": totals[0], "distinct_event_ids": totals[1], "clock_skew_events": totals[2],
