@@ -14,21 +14,27 @@ import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignExecution;
 import com.pulseflow.entity.CampaignRule;
+import com.pulseflow.entity.DeliveryTask;
 import com.pulseflow.mapper.UserEventMapper;
 import com.pulseflow.profile.service.ProfileService;
 import com.pulseflow.profile.service.UserPreferenceService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 @Slf4j
 @Service
@@ -42,6 +48,7 @@ public class DecisionEngine {
     private final UserPreferenceService userPreferenceService;
     private final UserEventMapper userEventMapper;
     private final CampaignConfigMetrics configMetrics;
+    private final PlatformTransactionManager transactions;
 
     /** Delayed task type used for the Redis ZSET namespace. */
     private static final String DELAYED_TASK_TYPE = DelayedTaskConstants.CAMPAIGN_TASK_TYPE;
@@ -49,23 +56,44 @@ public class DecisionEngine {
     /**
      * Evaluate an event against matching active campaigns.
      * Handles both EVENT (immediate) and DELAYED (scheduled) trigger types.
-     * Called after event persistence commits; a thrown exception propagates to Kafka.
+     * Called outside a transaction. Exceptions reach the caller's compensation logic.
      *
      * <p><b>异常传播契约</b>：业务跳过（规则不匹配、预过滤不通过、dedup 命中）
      * 在内部处理，基础设施异常向外传播以触发补偿。</p>
      */
-    @Transactional
     public void evaluate(Map<String, Object> eventMap) {
-        configMetrics.recordDecision(() -> evaluateEvent(eventMap));
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                || TransactionSynchronizationManager.isSynchronizationActive()) {
+            throw new IllegalTransactionStateException("Event decision must start outside a transaction");
+        }
+        List<DeliveryTask> committed = configMetrics.recordDecision(() -> decideInTransaction(eventMap));
+        if (!committed.isEmpty()) deliveryService.publishCommittedTasks(committed);
     }
 
-    private void evaluateEvent(Map<String, Object> eventMap) {
+    private List<DeliveryTask> decideInTransaction(Map<String, Object> eventMap) {
         String eventType = (String) eventMap.get("eventType");
         Long userId = toLong(eventMap.get("userId"));
         String eventId = (String) eventMap.get("eventId");
+        TransactionTemplate decision = new TransactionTemplate(transactions);
+        if (campaignConfigs.usesOriginalQueries()) {
+            return decision.execute(status -> evaluateEvent(eventMap, userId, eventId,
+                    campaignConfigs.eventCandidates(eventType), () -> delayedCandidates(eventType)));
+        }
 
+        List<CampaignConfig> immediate = campaignConfigs.eventCandidates(eventType);
+        List<CampaignConfig> delayed = delayedCandidates(eventType);
+        return decision.execute(status -> evaluateEvent(eventMap, userId, eventId, immediate, () -> delayed));
+    }
+
+    private List<CampaignConfig> delayedCandidates(String eventType) {
+        return "ADD_CART".equals(eventType) ? campaignConfigs.delayedCandidates(eventType) : List.of();
+    }
+
+    private List<DeliveryTask> evaluateEvent(Map<String, Object> eventMap, Long userId, String eventId,
+                                             List<CampaignConfig> immediate, Supplier<List<CampaignConfig>> delayed) {
+        List<DeliveryTask> inserted = new ArrayList<>();
         // ---- EVENT (immediate) campaigns ----
-        for (CampaignConfig config : campaignConfigs.eventCandidates(eventType)) {
+        for (CampaignConfig config : immediate) {
             Campaign campaign = config.campaign();
             if (!inActiveWindow(campaign)
                     || !allRulesMatched(campaignConfigs.eventRules(config), userId, eventMap, null)
@@ -78,17 +106,16 @@ public class DecisionEngine {
                     .triggerEventId(eventId).channel(campaign.getChannel())
                     .messageContent(campaign.getMessageTemplate()).createdAt(LocalDateTime.now())
                     .build();
-            deliveryService.createDeliveryTask(dto);
+            DeliveryTask task = deliveryService.insertPendingEventTask(dto);
+            if (task != null) inserted.add(task);
             log.info("EVENT rule matched: campaign={}, userId={}, eventId={}",
                     campaign.getId(), userId, eventId);
         }
 
-        if (!"ADD_CART".equals(eventType)) return;
-
         // ---- DELAYED campaigns (cart abandon) ----
         // Schedule a delayed task; actual delivery happens after delay_seconds
         // when DelayedTaskExecutor checks the condition (item still in cart).
-        for (CampaignConfig config : campaignConfigs.delayedCandidates(eventType)) {
+        for (CampaignConfig config : delayed.get()) {
             Campaign campaign = config.campaign();
             if (!inActiveWindow(campaign)) continue;
 
@@ -114,6 +141,7 @@ public class DecisionEngine {
             log.info("DELAYED task scheduled: campaign={}, userId={}, cartItemId={}, executeAt={}",
                     campaign.getId(), userId, cartItemId, executeAtMillis);
         }
+        return inserted;
     }
 
     /** Select a page outside a transaction, then fence its short write against the current lease. */

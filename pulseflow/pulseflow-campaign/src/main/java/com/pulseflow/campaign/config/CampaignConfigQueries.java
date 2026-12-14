@@ -9,9 +9,6 @@ import com.pulseflow.mapper.CampaignMapper;
 import com.pulseflow.mapper.CampaignRuleMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
-import org.springframework.transaction.annotation.Propagation;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -31,6 +28,7 @@ public class CampaignConfigQueries {
                 .stream().map(campaign -> new CampaignConfig(campaign, List.of())).toList();
     }
 
+    /** Each lookup runs without an enclosing SQL read view. */
     List<CampaignConfig> findJoined(TriggerType trigger, String eventType) {
         if (trigger == TriggerType.DELAYED) {
             return findCampaigns(trigger, eventType);
@@ -38,12 +36,6 @@ public class CampaignConfigQueries {
         metrics.joinQuery.increment();
         return campaigns.selectEventConfigs(eventType).stream()
                 .map(row -> new CampaignConfig(row.getCampaign(), row.getRules())).toList();
-    }
-
-    /** A shared cache must never be populated from an enclosing transaction's older read view. */
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true)
-    public List<CampaignConfig> findCommitted(TriggerType trigger, String eventType) {
-        return findJoined(trigger, eventType);
     }
 
     List<CampaignRule> enabledEventRules(Long campaignId) {

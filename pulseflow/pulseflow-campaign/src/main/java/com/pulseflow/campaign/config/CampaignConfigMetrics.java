@@ -8,6 +8,8 @@ import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.binder.cache.CaffeineCacheMetrics;
 import org.springframework.stereotype.Component;
 
+import java.util.function.Supplier;
+
 @Component
 public class CampaignConfigMetrics {
     private final MeterRegistry registry;
@@ -36,8 +38,8 @@ public class CampaignConfigMetrics {
         redisError = redisCounter("error");
     }
 
-    public void recordDecision(Runnable evaluation) {
-        decision.record(evaluation);
+    public <T> T recordDecision(Supplier<T> evaluation) {
+        return decision.record(evaluation);
     }
 
     void monitor(Cache<?, ?> cache) {

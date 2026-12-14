@@ -20,6 +20,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -58,8 +60,11 @@ class DecisionEngineTest {
         var properties = new CampaignConfigProperties(CampaignConfigProperties.Mode.ORIGINAL,
                 100, Duration.ofSeconds(5), Duration.ofSeconds(30));
         var metrics = new CampaignConfigMetrics(new SimpleMeterRegistry(), properties);
+        var transactions = mock(PlatformTransactionManager.class);
+        when(transactions.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
+        when(campaignConfigs.usesOriginalQueries()).thenReturn(true);
         decisionEngine = new DecisionEngine(campaignConfigs, profileService, deliveryService, delayedTaskManager,
-                userPreferenceService, mock(UserEventMapper.class), metrics);
+                userPreferenceService, mock(UserEventMapper.class), metrics, transactions);
 
         // Default: user passes pre-filter (DND / unsub / converted).
         when(userPreferenceService.canDeliver(anyLong(), anyLong(), anyString())).thenReturn(true);
@@ -147,7 +152,8 @@ class DecisionEngineTest {
 
         decisionEngine.evaluate(eventMap("evt-1", 1001L, "CONTENT_VIEW", Map.of()));
 
-        verify(deliveryService).createDeliveryTask(any(DeliveryTaskDto.class));
+        verify(deliveryService).insertPendingEventTask(any(DeliveryTaskDto.class));
+        verify(campaignConfigs, never()).delayedCandidates(anyString());
     }
 
     @Test
@@ -173,7 +179,7 @@ class DecisionEngineTest {
         decisionEngine.evaluate(eventMap("evt-3", 1001L, "ADD_CART",
                 Map.of("category", "electronics")));
 
-        verify(deliveryService).createDeliveryTask(any(DeliveryTaskDto.class));
+        verify(deliveryService).insertPendingEventTask(any(DeliveryTaskDto.class));
     }
 
     @Test
@@ -193,7 +199,7 @@ class DecisionEngineTest {
                 "{\"tagName\":\"HIGH_VALUE\",\"operator\":\"EQ\",\"value\":\"1\"}"));
         when(profileService.hasTag(1001L, "HIGH_VALUE")).thenReturn(true);
         var failure = new IllegalArgumentException("dependency configuration failed");
-        doThrow(failure).when(deliveryService).createDeliveryTask(any());
+        when(deliveryService.insertPendingEventTask(any())).thenThrow(failure);
         assertThatThrownBy(() -> decisionEngine.evaluate(eventMap("evt-5", 1001L, "CONTENT_VIEW", Map.of())))
                 .isSameAs(failure);
     }
@@ -236,7 +242,7 @@ class DecisionEngineTest {
                 eq("DELAYED_CAMPAIGN"),
                 eq("200:1001:SKU-123:evt-6"),
                 anyLong());
-        verify(deliveryService, never()).createDeliveryTask(any());
+        verify(deliveryService, never()).insertPendingEventTask(any());
     }
 
     @Test
@@ -244,7 +250,7 @@ class DecisionEngineTest {
         Campaign campaign = eventCampaign(101L, "CONTENT_VIEW");
         eventConfig(campaign, rule(101L, "EVENT", "{\"propertyKey\":99,\"propertyValue\":\"shoes\"}"));
         decisionEngine.evaluate(eventMap("evt-invalid-rule", 1001L, "CONTENT_VIEW", Map.of()));
-        verify(deliveryService, never()).createDeliveryTask(any(DeliveryTaskDto.class));
+        verify(deliveryService, never()).insertPendingEventTask(any(DeliveryTaskDto.class));
     }
 
 }

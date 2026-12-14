@@ -15,18 +15,24 @@ import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignRule;
 import com.pulseflow.mapper.CampaignMapper;
+import com.pulseflow.mapper.DeliveryTaskMapper;
 import com.pulseflow.profile.service.ProfileService;
 import com.pulseflow.profile.service.UserPreferenceService;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.executor.Executor;
 import org.apache.ibatis.mapping.MappedStatement;
+import org.apache.ibatis.mapping.SqlCommandType;
 import org.apache.ibatis.plugin.Interceptor;
 import org.apache.ibatis.plugin.Intercepts;
 import org.apache.ibatis.plugin.Invocation;
 import org.apache.ibatis.plugin.Signature;
 import org.apache.ibatis.session.ResultHandler;
 import org.apache.ibatis.session.RowBounds;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -34,32 +40,47 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.annotation.MapperScan;
 import org.redisson.Redisson;
 import org.redisson.api.RBucket;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.RedisException;
 import org.redisson.client.codec.StringCodec;
 import org.redisson.config.Config;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.util.TestPropertyValues;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -71,12 +92,20 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.pulseflow.campaign.config.CampaignConfigCache.KEY_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @EnabledIfEnvironmentVariable(named = "PULSEFLOW_TEST_DOCKER", matches = "true")
 @Testcontainers
@@ -86,6 +115,8 @@ class CampaignConfigIT {
             .withDatabaseName("pulseflow_campaign_test").withUsername("test").withPassword("test");
     @Container
     static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.2-alpine").withExposedPorts(6379);
+    @Container
+    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.0");
 
     private static final long USER = 1001;
     private static final LocalDateTime EVENT_TIME = LocalDateTime.of(2026, 1, 8, 12, 0);
@@ -246,7 +277,6 @@ class CampaignConfigIT {
             double queriesBeforeRollback = app.queries("join");
             app.transaction().executeWithoutResult(status -> {
                 writer.setCampaignStatus(campaign.getId(), CampaignStatus.PAUSED);
-                assertThat(template(app)).isEqualTo("original");
                 status.setRollbackOnly();
             });
             assertThat(template(app)).isEqualTo("original");
@@ -390,7 +420,7 @@ class CampaignConfigIT {
     }
 
     @Test
-    void sharedCacheMissDoesNotReuseTheEnclosingRepeatableReadSnapshot() throws Exception {
+    void rejectsAnOuterReadViewAndLoadsTheLatestCommitOutsideIt() {
         var pool = Executors.newSingleThreadExecutor();
         try (var reader = instance(Mode.REDIS); var author = instance(Mode.REDIS)) {
             var campaign = save(author.writer(), campaign("original"));
@@ -401,8 +431,15 @@ class CampaignConfigIT {
                 var committed = pool.submit(() -> author.writer().setCampaignStatus(campaign.getId(), CampaignStatus.PAUSED));
                 await().atMost(Duration.ofSeconds(5)).until(committed::isDone);
                 assertThat(statusOf(campaign)).isEqualTo("ACTIVE");
-                assertThat(reader.configs().eventCandidates("ADD_CART")).isEmpty();
+                assertThatThrownBy(() -> reader.configs().eventCandidates("ADD_CART"))
+                        .isInstanceOf(IllegalTransactionStateException.class);
+                assertThatThrownBy(() -> reader.engine().evaluate(event("ambient-transaction")))
+                        .isInstanceOf(IllegalTransactionStateException.class);
+                assertThat(reader.queries("join")).isZero();
+                assertThat(bucket().isExists()).isFalse();
             });
+            assertThat(reader.configs().eventCandidates("ADD_CART")).isEmpty();
+            assertThat(reader.queries("join")).isEqualTo(1);
             assertThat(author.configs().eventCandidates("ADD_CART")).isEmpty();
             assertThat(author.redisReads("hit")).isEqualTo(1);
         } finally {
@@ -487,6 +524,112 @@ class CampaignConfigIT {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(Mode.class)
+    void delayedFailureRollsBackAllEventWritesBeforePublishing(Mode mode) {
+        try (var app = instance(mode)) {
+            save(app.writer(), campaign("first"));
+            save(app.writer(), campaign("second"));
+            seedDelayed(app);
+            var redisQueue = redis.getBucket(QUEUE);
+            redisQueue.set("wrong-type");
+            var event = event("rollback-and-retry");
+            try {
+                assertThatThrownBy(() -> app.engine().evaluate(event))
+                        .isInstanceOf(RedisException.class).hasMessageContaining("WRONGTYPE");
+                assertThat(deliveries("rollback-and-retry")).isZero();
+                verifyNoInteractions(app.context().getBean(DeliveryTaskPublisher.class));
+            } finally {
+                redisQueue.delete();
+            }
+            app.engine().evaluate(event);
+            app.engine().evaluate(event);
+            assertThat(deliveries("rollback-and-retry")).isEqualTo(2);
+            assertThat(redis.getScoredSortedSet(QUEUE).size()).isEqualTo(1);
+        }
+    }
+
+    static Stream<Arguments> poolCases() {
+        return IntStream.of(4, 20, 32).boxed()
+                .flatMap(threads -> Stream.of(Mode.values()).map(mode -> Arguments.of(mode, threads)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("poolCases")
+    void fullDecisionsUseOneConnectionAtATimeOnColdAndWarmReads(Mode mode, int threads) throws Exception {
+        try (var pool = new DecisionPool(); var app = instance(mode, "20s", "30s", null, null, pool)) {
+            save(app.writer(), campaign("event for pool test"));
+            seedDelayed(app);
+            runDecisions(app, pool, threads, "cold");
+            double joins = app.queries("join");
+            double campaignQueries = app.queries("campaigns");
+            if (mode.usesLocalCache()) {
+                assertThat(joins).isEqualTo(1);
+                assertThat(campaignQueries).isEqualTo(1);
+            }
+            pool.expectWarmReads = mode.usesLocalCache() || mode.usesRedisValues();
+            if (threads > pool.getMaximumPoolSize()) pool.gate = new PoolGate(pool.getMaximumPoolSize());
+            runDecisions(app, pool, threads, "warm");
+            if (pool.expectWarmReads) {
+                assertThat(app.queries("join")).isEqualTo(joins);
+                assertThat(app.queries("campaigns")).isEqualTo(campaignQueries);
+            }
+
+            int expected = 2 * (threads - 1);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM delivery_task", Integer.class)).isEqualTo(expected);
+            assertThat(jdbc.queryForObject("SELECT COUNT(DISTINCT dedup_key) FROM delivery_task "
+                    + "WHERE dispatch_status='PUBLISHED'", Integer.class)).isEqualTo(expected);
+            assertThat(redis.getScoredSortedSet(QUEUE).size()).isEqualTo(expected);
+            assertThat(pool.nestedBorrows.get()).isZero();
+            assertThat(pool.timeouts.get()).isZero();
+            assertThat(pool.getHikariPoolMXBean().getActiveConnections()).isZero();
+            assertThat(pool.getHikariPoolMXBean().getThreadsAwaitingConnection()).isZero();
+            System.out.printf("Decision pool %s with %d threads returned all connections (peak %d, %d tasks)%n",
+                    mode, threads, pool.peakActive.get(), expected);
+        }
+    }
+
+    private static void seedDelayed(Instance app) {
+        var delayed = campaign("delayed");
+        delayed.setTriggerType(TriggerType.DELAYED.name());
+        delayed.setDelaySeconds(1800);
+        save(app.writer(), delayed);
+    }
+
+    private static void runDecisions(Instance app, DecisionPool pool, int threads, String prefix) throws Exception {
+        var executor = Executors.newFixedThreadPool(threads);
+        var start = new CountDownLatch(1);
+        var ready = new CountDownLatch(threads);
+        var tasks = new ArrayList<Future<?>>();
+        var gate = pool.gate;
+        try {
+            for (int i = 0; i < threads; i++) {
+                // One pair shares the same event to exercise the real SQL and Redis deduplication.
+                var event = event(prefix + "-" + Math.min(i, threads - 2));
+                tasks.add(executor.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Decision start barrier timed out");
+                    app.engine().evaluate(event);
+                    return null;
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            if (gate != null) {
+                // Stop at the first insert with each transaction's connection already checked out.
+                assertThat(gate.occupied.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(pool.getHikariPoolMXBean().getActiveConnections()).isEqualTo(pool.getMaximumPoolSize());
+                await().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(2))
+                        .until(() -> pool.getHikariPoolMXBean().getThreadsAwaitingConnection() > 0);
+                gate.release.countDown();
+            }
+            for (Future<?> task : tasks) task.get(30, TimeUnit.SECONDS);
+        } finally {
+            if (gate != null) gate.release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     private static Campaign campaign(String name) {
         return Campaign.builder().name(name).triggerType("EVENT").eventTypes("ADD_CART").status("ACTIVE")
                 .channel("IN_APP").messageTemplate(name).build();
@@ -552,18 +695,167 @@ class CampaignConfigIT {
     }
 
     private static Instance instance(Mode mode, String localTtl, String redisTtl, String username, HeldJoin hold) {
+        return instance(mode, localTtl, redisTtl, username, hold, null);
+    }
+
+    private static Instance instance(Mode mode, String localTtl, String redisTtl, String username, HeldJoin hold,
+                                     DecisionPool pool) {
         var context = new AnnotationConfigApplicationContext();
         TestPropertyValues.of("pulseflow.campaign.config-mode=" + mode, "pulseflow.campaign.local-ttl=" + localTtl,
                 "pulseflow.campaign.redis-ttl=" + redisTtl).applyTo(context);
-        context.registerBean(DataSource.class, () -> dataSource);
-        context.registerBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(dataSource));
+        DataSource instanceDataSource = pool == null ? dataSource : pool;
+        context.registerBean(DataSource.class, () -> instanceDataSource, bean -> bean.setDestroyMethodName(""));
+        context.registerBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(instanceDataSource));
         context.registerBean(RedissonClient.class, () -> newRedis(username), bean -> bean.setDestroyMethodName("shutdown"));
         context.registerBean(SimpleMeterRegistry.class);
-        context.registerBean(DeliveryTaskPublisher.class, () -> mock(DeliveryTaskPublisher.class));
         if (hold != null) context.registerBean(Interceptor.class, () -> hold);
+        if (pool == null) {
+            context.registerBean(DeliveryTaskPublisher.class, () -> mock(DeliveryTaskPublisher.class));
+        } else {
+            context.register(DecisionKafkaConfig.class);
+            context.registerBean(DeliveryTaskPublisher.class);
+            context.registerBean(PoolSqlProbe.class, () -> new PoolSqlProbe(mode, pool));
+            context.registerBean(BeanPostProcessor.class, () -> observeCandidateReads(mode, pool));
+        }
         context.register(InstanceConfig.class);
         context.refresh();
         return new Instance(context);
+    }
+
+    private static BeanPostProcessor observeCandidateReads(Mode mode, DecisionPool pool) {
+        return new BeanPostProcessor() {
+            @Override
+            public Object postProcessAfterInitialization(Object bean, String beanName) {
+                if (!(bean instanceof CampaignConfigService configs)) return bean;
+                var observed = spy(configs);
+                doAnswer(call -> checkConfigRead(mode, pool, () -> configs.eventCandidates(call.getArgument(0))))
+                        .when(observed).eventCandidates(anyString());
+                doAnswer(call -> checkConfigRead(mode, pool, () -> configs.delayedCandidates(call.getArgument(0))))
+                        .when(observed).delayedCandidates(anyString());
+                return observed;
+            }
+        };
+    }
+
+    private static List<CampaignConfig> checkConfigRead(Mode mode, DecisionPool pool,
+                                                        Supplier<List<CampaignConfig>> read) {
+        boolean original = mode == Mode.ORIGINAL;
+        var loans = pool.threadLoans.get();
+        int priorBorrows = loans.total;
+        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isEqualTo(original);
+        assertThat(loans.active).isEqualTo(original ? 1 : 0);
+        var result = read.get();
+        assertThat(loans.active).isEqualTo(original ? 1 : 0);
+        if (pool.expectWarmReads) assertThat(loans.total).isEqualTo(priorBorrows);
+        return result;
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class DecisionKafkaConfig {
+        @Bean
+        DefaultKafkaProducerFactory<String, String> decisionProducers() {
+            return new DefaultKafkaProducerFactory<>(Map.of(
+                    ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                    ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
+                    ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class));
+        }
+
+        @Bean
+        KafkaTemplate<String, String> decisionKafka(DefaultKafkaProducerFactory<String, String> decisionProducers) {
+            return new KafkaTemplate<>(decisionProducers);
+        }
+    }
+
+    @Intercepts({
+            @Signature(type = Executor.class, method = "query",
+                    args = {MappedStatement.class, Object.class, RowBounds.class, ResultHandler.class}),
+            @Signature(type = Executor.class, method = "update", args = {MappedStatement.class, Object.class})
+    })
+    private record PoolSqlProbe(Mode mode, DecisionPool pool) implements Interceptor {
+        @Override
+        public Object intercept(Invocation invocation) throws Throwable {
+            var statement = (MappedStatement) invocation.getArgs()[0];
+            if (statement.getSqlCommandType() == SqlCommandType.SELECT
+                    && statement.getId().startsWith(CampaignMapper.class.getName() + ".")) {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isEqualTo(mode == Mode.ORIGINAL);
+            } else if (statement.getId().equals(DeliveryTaskMapper.class.getName() + ".insert")) {
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+                var gate = pool.gate;
+                if (gate != null) gate.waitForCapacity();
+            }
+            return invocation.proceed();
+        }
+    }
+
+    private static class PoolGate {
+        private final CountDownLatch occupied;
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        PoolGate(int capacity) {
+            occupied = new CountDownLatch(capacity);
+        }
+
+        void waitForCapacity() throws InterruptedException {
+            occupied.countDown();
+            if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Pool saturation probe timed out");
+        }
+    }
+
+    /** Track loans per thread to detect nesting even in a wave that does not saturate Hikari. */
+    private static class DecisionPool extends HikariDataSource {
+        private final ThreadLocal<Loans> threadLoans = ThreadLocal.withInitial(Loans::new);
+        private final AtomicInteger nestedBorrows = new AtomicInteger();
+        private final AtomicInteger timeouts = new AtomicInteger();
+        private final AtomicInteger peakActive = new AtomicInteger();
+        private volatile boolean expectWarmReads;
+        private volatile PoolGate gate;
+
+        DecisionPool() {
+            super(poolConfig());
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            var loans = threadLoans.get();
+            if (loans.active > 0) nestedBorrows.incrementAndGet();
+            Connection delegate;
+            try {
+                delegate = super.getConnection();
+            } catch (SQLTransientConnectionException failure) {
+                timeouts.incrementAndGet();
+                throw failure;
+            }
+            loans.active++;
+            loans.total++;
+            peakActive.accumulateAndGet(getHikariPoolMXBean().getActiveConnections(), Math::max);
+            var closed = new AtomicBoolean();
+            return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                    (proxy, method, args) -> {
+                        try {
+                            return method.invoke(delegate, args);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        } finally {
+                            if (method.getName().equals("close") && closed.compareAndSet(false, true)) loans.active--;
+                        }
+                    });
+        }
+
+        private static HikariConfig poolConfig() {
+            var config = new HikariConfig();
+            config.setJdbcUrl(MYSQL.getJdbcUrl());
+            config.setUsername(MYSQL.getUsername());
+            config.setPassword(MYSQL.getPassword());
+            config.setMaximumPoolSize(20);
+            config.setMinimumIdle(1);
+            config.setConnectionTimeout(4000);
+            return config;
+        }
+
+        private static class Loans {
+            int active;
+            int total;
+        }
     }
 
     @Configuration(proxyBeanMethods = false)

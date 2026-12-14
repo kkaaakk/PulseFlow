@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -44,6 +45,17 @@ public class DeliveryService {
     public void createDeliveryTask(DeliveryTaskDto dto) {
         DeliveryTask task = toTask(dto);
         if (insert(task)) publishAfterCommit(task);
+    }
+
+    /** Insert within the event decision. Its caller publishes after all writes commit and the connection is returned. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public DeliveryTask insertPendingEventTask(DeliveryTaskDto dto) {
+        DeliveryTask task = toTask(dto);
+        return insert(task) ? task : null;
+    }
+
+    public void publishCommittedTasks(List<DeliveryTask> tasks) {
+        tasks.forEach(publisher::publish);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -96,7 +108,7 @@ public class DeliveryService {
         });
         if (committed == null) return false;
         // Kafka I/O runs after the commit and after releasing the execution lock and DB connection.
-        committed.forEach(publisher::publish);
+        publishCommittedTasks(committed);
         return true;
     }
 
