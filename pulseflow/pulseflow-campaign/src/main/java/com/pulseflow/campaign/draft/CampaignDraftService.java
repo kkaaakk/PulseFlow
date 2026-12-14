@@ -1,6 +1,7 @@
 package com.pulseflow.campaign.draft;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.pulseflow.campaign.config.CampaignConfigWriter;
 import com.pulseflow.campaign.dsl.CampaignDsl;
 import com.pulseflow.campaign.dsl.DraftStatus;
 import com.pulseflow.campaign.dsl.DslValidationResult;
@@ -14,8 +15,6 @@ import com.pulseflow.campaign.exception.CampaignResourceNotFoundException;
 import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignRule;
-import com.pulseflow.mapper.CampaignMapper;
-import com.pulseflow.mapper.CampaignRuleMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -46,8 +45,7 @@ import java.util.UUID;
 public class CampaignDraftService {
 
     private final CampaignDraftMapper draftMapper;
-    private final CampaignMapper campaignMapper;
-    private final CampaignRuleMapper campaignRuleMapper;
+    private final CampaignConfigWriter campaignConfigs;
     private final CampaignDslValidator validator;
     private final DslToRuleConverter converter;
     @Value("${pulseflow.campaign.draft-ttl-hours:24}")
@@ -238,21 +236,15 @@ public class CampaignDraftService {
                 .startTime(sendAtLocal)
                 .nextTriggerAt(sendAtLocal)
                 .build();
-        campaignMapper.insert(campaign);
-
         // Build Campaign rules
-        List<DslToRuleConverter.ConvertedRule> rules = converter.convert(dsl);
-        for (DslToRuleConverter.ConvertedRule r : rules) {
-            CampaignRule rule = CampaignRule.builder()
-                    .campaignId(campaign.getId())
-                    .ruleName(r.ruleName())
-                    .ruleType(r.ruleType())
-                    .ruleConfig(r.ruleConfigJson())
-                    .priority(0)
-                    .enabled(1)
-                    .build();
-            campaignRuleMapper.insert(rule);
-        }
+        List<CampaignRule> rules = converter.convert(dsl).stream()
+                .map(rule -> CampaignRule.builder()
+                        .ruleName(rule.ruleName())
+                        .ruleType(rule.ruleType())
+                        .ruleConfig(rule.ruleConfigJson())
+                        .build())
+                .toList();
+        campaignConfigs.createCampaign(campaign, rules);
 
         // Mark draft confirmed
         draft.setValidationStatus(DraftStatus.CONFIRMED.name());

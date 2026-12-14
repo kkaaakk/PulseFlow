@@ -1,5 +1,7 @@
 package com.pulseflow.campaign.draft;
 
+import com.pulseflow.campaign.config.CampaignConfigWriter;
+
 import com.pulseflow.campaign.draft.CampaignDraftService;
 import com.pulseflow.campaign.preview.AudiencePreviewResult;
 import com.pulseflow.campaign.preview.AudiencePreviewService;
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -96,8 +99,8 @@ class CampaignDraftServiceTest {
         ruleMapper = mock(CampaignRuleMapper.class);
         previewService = mock(AudiencePreviewService.class);
 
-        draftService = new CampaignDraftService(
-                draftMapper, campaignMapper, ruleMapper,
+        draftService = new CampaignDraftService(draftMapper,
+                new CampaignConfigWriter(campaignMapper, ruleMapper, mock(ApplicationEventPublisher.class)),
                 validator, converter);
         ReflectionTestUtils.setField(draftService, "audiencePreviewService", previewService);
         ReflectionTestUtils.setField(draftService, "draftTtlHours", 24);

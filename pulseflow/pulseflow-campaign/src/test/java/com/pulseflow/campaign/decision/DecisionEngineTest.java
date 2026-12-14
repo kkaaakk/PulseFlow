@@ -1,5 +1,9 @@
 package com.pulseflow.campaign.decision;
 
+import com.pulseflow.campaign.config.CampaignConfig;
+import com.pulseflow.campaign.config.CampaignConfigMetrics;
+import com.pulseflow.campaign.config.CampaignConfigProperties;
+import com.pulseflow.campaign.config.CampaignConfigService;
 import com.pulseflow.campaign.delay.DelayedTaskManager;
 import com.pulseflow.campaign.delivery.DeliveryService;
 import com.pulseflow.common.dto.DeliveryTaskDto;
@@ -8,17 +12,17 @@ import com.pulseflow.common.enums.TriggerType;
 import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignRule;
-import com.pulseflow.mapper.CampaignMapper;
-import com.pulseflow.mapper.CampaignRuleMapper;
 import com.pulseflow.mapper.UserEventMapper;
 import com.pulseflow.profile.service.ProfileService;
 import com.pulseflow.profile.service.ProfileService.WindowMetricsUnavailableException;
 import com.pulseflow.profile.service.UserPreferenceService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -34,8 +38,7 @@ import static org.mockito.Mockito.*;
 
 class DecisionEngineTest {
 
-    private CampaignMapper campaignMapper;
-    private CampaignRuleMapper campaignRuleMapper;
+    private CampaignConfigService campaignConfigs;
     private ProfileService profileService;
     private DeliveryService deliveryService;
     private DelayedTaskManager delayedTaskManager;
@@ -47,15 +50,16 @@ class DecisionEngineTest {
      */
     @BeforeEach
     void setUp() {
-        campaignMapper = mock(CampaignMapper.class);
-        campaignRuleMapper = mock(CampaignRuleMapper.class);
+        campaignConfigs = mock(CampaignConfigService.class);
         profileService = mock(ProfileService.class);
         deliveryService = mock(DeliveryService.class);
         delayedTaskManager = mock(DelayedTaskManager.class);
         userPreferenceService = mock(UserPreferenceService.class);
-        decisionEngine = new DecisionEngine(
-                campaignMapper, campaignRuleMapper, profileService,
-                deliveryService, delayedTaskManager, userPreferenceService, mock(UserEventMapper.class));
+        var properties = new CampaignConfigProperties(CampaignConfigProperties.Mode.ORIGINAL,
+                100, Duration.ofSeconds(5), Duration.ofSeconds(30));
+        var metrics = new CampaignConfigMetrics(new SimpleMeterRegistry(), properties);
+        decisionEngine = new DecisionEngine(campaignConfigs, profileService, deliveryService, delayedTaskManager,
+                userPreferenceService, mock(UserEventMapper.class), metrics);
 
         // Default: user passes pre-filter (DND / unsub / converted).
         when(userPreferenceService.canDeliver(anyLong(), anyLong(), anyString())).thenReturn(true);
@@ -109,6 +113,12 @@ class DecisionEngineTest {
                 .build();
     }
 
+    private void eventConfig(Campaign campaign, CampaignRule rule) {
+        var config = new CampaignConfig(campaign, List.of());
+        when(campaignConfigs.eventCandidates(campaign.getEventTypes())).thenReturn(List.of(config));
+        when(campaignConfigs.eventRules(config)).thenReturn(List.of(rule));
+    }
+
     /**
      * 构造具有用户、事件类型和业务属性的标准决策上下文。
      */
@@ -131,9 +141,8 @@ class DecisionEngineTest {
     @DisplayName("PROFILE tag EQ rule matches → creates DeliveryTask")
     void profileTagRuleMatches() {
         Campaign campaign = eventCampaign(100L, "CONTENT_VIEW");
-        when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
-        when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
-                rule(100L, "PROFILE", "{\"tagName\":\"HIGH_VALUE\",\"operator\":\"EQ\",\"value\":\"1\"}")));
+        eventConfig(campaign, rule(100L, "PROFILE",
+                "{\"tagName\":\"HIGH_VALUE\",\"operator\":\"EQ\",\"value\":\"1\"}"));
         when(profileService.hasTag(1001L, "HIGH_VALUE")).thenReturn(true);
 
         decisionEngine.evaluate(eventMap("evt-1", 1001L, "CONTENT_VIEW", Map.of()));
@@ -144,10 +153,8 @@ class DecisionEngineTest {
     @Test
     void eventWindowRuleCannotMatchOrReadMetrics() {
         Campaign campaign = eventCampaign(101L, "CONTENT_VIEW");
-        when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
-        when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
-                rule(101L, "PROFILE",
-                        "{\"metricType\":\"activeDays7d\",\"operator\":\"GTE\",\"threshold\":5}")));
+        eventConfig(campaign, rule(101L, "PROFILE",
+                "{\"metricType\":\"activeDays7d\",\"operator\":\"GTE\",\"threshold\":5}"));
         decisionEngine.evaluate(eventMap("evt-2", 1001L, "CONTENT_VIEW", Map.of()));
 
         verifyNoInteractions(profileService, deliveryService);
@@ -160,10 +167,8 @@ class DecisionEngineTest {
     @DisplayName("EVENT property equals rule matches → creates DeliveryTask")
     void eventPropertyRuleMatches() {
         Campaign campaign = eventCampaign(102L, "ADD_CART");
-        when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
-        when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
-                rule(102L, "EVENT",
-                        "{\"propertyKey\":\"category\",\"propertyValue\":\"electronics\"}")));
+        eventConfig(campaign, rule(102L, "EVENT",
+                "{\"propertyKey\":\"category\",\"propertyValue\":\"electronics\"}"));
 
         decisionEngine.evaluate(eventMap("evt-3", 1001L, "ADD_CART",
                 Map.of("category", "electronics")));
@@ -174,10 +179,8 @@ class DecisionEngineTest {
     @Test
     void eventFrequencyMetricFailsClosedEvenForALowThreshold() {
         Campaign campaign = eventCampaign(103L, "CONTENT_VIEW");
-        when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
-        when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
-                rule(103L, "FREQUENCY",
-                        "{\"metricType\":\"sendCount24h\",\"operator\":\"LT\",\"threshold\":3}")));
+        eventConfig(campaign, rule(103L, "FREQUENCY",
+                "{\"metricType\":\"sendCount24h\",\"operator\":\"LT\",\"threshold\":3}"));
         decisionEngine.evaluate(eventMap("evt-4", 1001L, "CONTENT_VIEW", Map.of()));
 
         verifyNoInteractions(profileService, deliveryService);
@@ -186,9 +189,8 @@ class DecisionEngineTest {
     @Test
     void enginePropagatesDependencyFailures() {
         Campaign campaign = eventCampaign(104L, "CONTENT_VIEW");
-        when(campaignMapper.selectList(any())).thenReturn(List.of(campaign), List.of());
-        when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
-                rule(104L, "PROFILE", "{\"tagName\":\"HIGH_VALUE\",\"operator\":\"EQ\",\"value\":\"1\"}")));
+        eventConfig(campaign, rule(104L, "PROFILE",
+                "{\"tagName\":\"HIGH_VALUE\",\"operator\":\"EQ\",\"value\":\"1\"}"));
         when(profileService.hasTag(1001L, "HIGH_VALUE")).thenReturn(true);
         var failure = new IllegalArgumentException("dependency configuration failed");
         doThrow(failure).when(deliveryService).createDeliveryTask(any());
@@ -224,8 +226,7 @@ class DecisionEngineTest {
     @DisplayName("DELAYED campaign with cartItemId → schedules delayed task")
     void delayedTaskScheduledWithCartItemId() {
         Campaign campaign = delayedCampaign(200L, "ADD_CART", 1800);
-        // First selectList (EVENT) returns empty; second (DELAYED) returns our campaign.
-        when(campaignMapper.selectList(any())).thenReturn(List.of(), List.of(campaign));
+        when(campaignConfigs.delayedCandidates("ADD_CART")).thenReturn(List.of(new CampaignConfig(campaign, List.of())));
 
         decisionEngine.evaluate(eventMap("evt-6", 1001L, "ADD_CART",
                 Map.of("cartItemId", "SKU-123")));
@@ -241,9 +242,7 @@ class DecisionEngineTest {
     @Test
     void malformedKnownRuleDoesNotBecomeAnUnconditionalMatch() {
         Campaign campaign = eventCampaign(101L, "CONTENT_VIEW");
-        when(campaignMapper.selectList(any())).thenReturn(List.of(campaign));
-        when(campaignRuleMapper.selectList(any())).thenReturn(List.of(
-                rule(101L, "EVENT", "{\"propertyKey\":99,\"propertyValue\":\"shoes\"}")));
+        eventConfig(campaign, rule(101L, "EVENT", "{\"propertyKey\":99,\"propertyValue\":\"shoes\"}"));
         decisionEngine.evaluate(eventMap("evt-invalid-rule", 1001L, "CONTENT_VIEW", Map.of()));
         verify(deliveryService, never()).createDeliveryTask(any(DeliveryTaskDto.class));
     }

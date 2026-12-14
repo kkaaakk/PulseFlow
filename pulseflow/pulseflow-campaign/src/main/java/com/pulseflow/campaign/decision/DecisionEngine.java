@@ -1,11 +1,11 @@
 package com.pulseflow.campaign.decision;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.pulseflow.campaign.config.CampaignConfig;
+import com.pulseflow.campaign.config.CampaignConfigMetrics;
+import com.pulseflow.campaign.config.CampaignConfigService;
 import com.pulseflow.campaign.delay.DelayedTaskManager;
 import com.pulseflow.campaign.delivery.DeliveryService;
 import com.pulseflow.common.dto.DeliveryTaskDto;
-import com.pulseflow.common.enums.CampaignStatus;
-import com.pulseflow.common.enums.TriggerType;
 import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.common.util.CartEvent;
 import com.pulseflow.common.util.DedupKeyUtil;
@@ -14,8 +14,6 @@ import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignExecution;
 import com.pulseflow.entity.CampaignRule;
-import com.pulseflow.mapper.CampaignMapper;
-import com.pulseflow.mapper.CampaignRuleMapper;
 import com.pulseflow.mapper.UserEventMapper;
 import com.pulseflow.profile.service.ProfileService;
 import com.pulseflow.profile.service.UserPreferenceService;
@@ -37,13 +35,13 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class DecisionEngine {
 
-    private final CampaignMapper campaignMapper;
-    private final CampaignRuleMapper campaignRuleMapper;
+    private final CampaignConfigService campaignConfigs;
     private final ProfileService profileService;
     private final DeliveryService deliveryService;
     private final DelayedTaskManager delayedTaskManager;
     private final UserPreferenceService userPreferenceService;
     private final UserEventMapper userEventMapper;
+    private final CampaignConfigMetrics configMetrics;
 
     /** Delayed task type used for the Redis ZSET namespace. */
     private static final String DELAYED_TASK_TYPE = DelayedTaskConstants.CAMPAIGN_TASK_TYPE;
@@ -58,20 +56,19 @@ public class DecisionEngine {
      */
     @Transactional
     public void evaluate(Map<String, Object> eventMap) {
+        configMetrics.recordDecision(() -> evaluateEvent(eventMap));
+    }
+
+    private void evaluateEvent(Map<String, Object> eventMap) {
         String eventType = (String) eventMap.get("eventType");
         Long userId = toLong(eventMap.get("userId"));
         String eventId = (String) eventMap.get("eventId");
 
         // ---- EVENT (immediate) campaigns ----
-        List<Campaign> immediateCampaigns = campaignMapper.selectList(
-                new LambdaQueryWrapper<Campaign>()
-                        .eq(Campaign::getStatus, CampaignStatus.ACTIVE.name())
-                        .eq(Campaign::getTriggerType, TriggerType.EVENT.name())
-                        .apply("FIND_IN_SET({0}, event_types) > 0", eventType));
-
-        for (Campaign campaign : immediateCampaigns) {
+        for (CampaignConfig config : campaignConfigs.eventCandidates(eventType)) {
+            Campaign campaign = config.campaign();
             if (!inActiveWindow(campaign)
-                    || !allRulesMatched(loadRules(campaign.getId()), userId, eventMap, null)
+                    || !allRulesMatched(campaignConfigs.eventRules(config), userId, eventMap, null)
                     || !userPreferenceService.canDeliver(userId, campaign.getId(), campaign.getChannel())) {
                 continue;
             }
@@ -91,13 +88,8 @@ public class DecisionEngine {
         // ---- DELAYED campaigns (cart abandon) ----
         // Schedule a delayed task; actual delivery happens after delay_seconds
         // when DelayedTaskExecutor checks the condition (item still in cart).
-        List<Campaign> delayedCampaigns = campaignMapper.selectList(
-                new LambdaQueryWrapper<Campaign>()
-                        .eq(Campaign::getStatus, CampaignStatus.ACTIVE.name())
-                        .eq(Campaign::getTriggerType, TriggerType.DELAYED.name())
-                        .apply("FIND_IN_SET({0}, event_types) > 0", eventType));
-
-        for (Campaign campaign : delayedCampaigns) {
+        for (CampaignConfig config : campaignConfigs.delayedCandidates(eventType)) {
+            Campaign campaign = config.campaign();
             if (!inActiveWindow(campaign)) continue;
 
             String cartItemId = CartEvent.itemId(getProperties(eventMap));
@@ -132,7 +124,7 @@ public class DecisionEngine {
             throw new IllegalStateException("Calendar date changed while selecting the audience");
         }
         List<Long> candidates = inActiveWindow(campaign)
-                ? matchWindowAudience(userIds, loadRules(campaign.getId()), now) : List.of();
+                ? matchWindowAudience(userIds, campaignConfigs.scheduledRules(campaign.getId()), now) : List.of();
         List<Long> eligible = userPreferenceService.deliverableUsers(candidates, campaign.getId(), campaign.getChannel());
         return deliveryService.createScheduledPage(campaign, attempt, eligible, window);
     }
@@ -161,17 +153,6 @@ public class DecisionEngine {
     }
 
     // ---------- rule evaluation ----------
-
-    /**
-     * 读取指定 Campaign 已启用的规则，并按优先级升序返回。
-     */
-    private List<CampaignRule> loadRules(Long campaignId) {
-        return campaignRuleMapper.selectList(
-                new LambdaQueryWrapper<CampaignRule>()
-                        .eq(CampaignRule::getCampaignId, campaignId)
-                        .eq(CampaignRule::getEnabled, 1)
-                        .orderByAsc(CampaignRule::getPriority));
-    }
 
     /**
      * 逐条执行规则并在首个失败处短路；空规则列表按全部匹配处理。
