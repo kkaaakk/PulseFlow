@@ -1,8 +1,6 @@
 package com.pulseflow.entity;
 
-import com.baomidou.mybatisplus.annotation.FieldFill;
 import com.baomidou.mybatisplus.annotation.IdType;
-import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.AllArgsConstructor;
@@ -12,6 +10,11 @@ import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
 
+/**
+ * Durable retry obligation for a marketing decision that failed after the event
+ * transaction committed. The canonical event itself is never copied here; the
+ * replay reads it from {@code user_event} by {@code eventId}.
+ */
 @Data
 @Builder
 @NoArgsConstructor
@@ -24,18 +27,11 @@ public class DataCompensationTask {
 
     private String eventId;
 
-    private String taskType;
-
-    private String payload;
-
     @Builder.Default
     private String status = "PENDING";
 
     @Builder.Default
     private Integer retryCount = 0;
-
-    @Builder.Default
-    private Integer maxRetry = 5;
 
     private LocalDateTime nextRetryAt;
 
@@ -43,6 +39,7 @@ public class DataCompensationTask {
 
     private String lastError;
 
-    @TableField(fill = FieldFill.INSERT_UPDATE)
+    private LocalDateTime createdAt;
+
     private LocalDateTime updatedAt;
 }

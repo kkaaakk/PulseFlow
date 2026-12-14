@@ -14,13 +14,13 @@ import org.springframework.stereotype.Repository;
 @Repository
 public interface ClickEventMapper extends BaseMapper<ClickEvent> {
     // One validity definition for Last-Touch, Campaign, Web and Agent queries.
-    // The task is the sole authoritative send fact; legacy clicks still require provenance.
+    // Provenance and task ownership are the association proof; delivery state is not,
+    // because a send receipt may become visible after the click itself.
     String VALID_FROM = " FROM click_event c JOIN delivery_task t ON t.id = c.task_id "
             + "JOIN user_event e ON e.event_id = c.source_event_id ";
     String VALID_WHERE = " e.marketing_trusted = 1 AND e.marketing_click_status = 'VALID' "
             + "AND e.event_type = 'CLICK' AND e.user_id = c.user_id AND e.effective_event_time = c.click_time "
-            + "AND t.user_id = c.user_id AND t.status = 'SENT' "
-            + "AND t.sent_at IS NOT NULL AND t.sent_at <= c.click_time ";
+            + "AND t.user_id = c.user_id ";
 
 
     @Insert("INSERT INTO click_event (source_event_id,user_id,task_id,click_time,click_source,properties) "

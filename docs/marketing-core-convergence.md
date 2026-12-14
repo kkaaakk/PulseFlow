@@ -66,7 +66,7 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 
 `user_metric_job_day` 以 `job_name` 为主键，保存 `business_date`。两条记录分别表示日汇总和窗口任务完成的日期。用户账号与基础数据由 `user_profile` 管理，已保存的标签规则查询 `user_tag` 的最新值。
 
-营销计划由 `campaign`、`campaign_rule`、`campaign_execution` 管理。`delivery_task` 保存触达意图、发布状态与最终发送事实，IN_APP 和 PUSH 以 `in_app_message`、`push_record` 保存渠道回执。可信点击和转化分别由 `click_event`、`attribution_task`、`attribution_record` 保存，活动绩效可汇总到 `campaign_performance_summary`。`data_compensation_task` 保存可重试的事件决策和点击验证义务。
+营销计划由 `campaign`、`campaign_rule`、`campaign_execution` 管理。`delivery_task` 保存触达意图、发布状态与最终发送事实，IN_APP 和 PUSH 以 `in_app_message`、`push_record` 保存渠道回执。可信点击和转化分别由 `click_event`、`attribution_task`、`attribution_record` 保存，活动绩效可汇总到 `campaign_performance_summary`。归因调度与失败重试都由 MySQL 承担；`data_compensation_task` 只承担营销决策失败后的重放，不再承担点击归因职责。
 
 ### Redis
 
@@ -74,7 +74,6 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 |---|---|---|
 | `user:window:{userId}` | Hash，`active_days_7d`、`order_count_30d`、`spend_30d` 为十进制字符串，`calculated_at` 为业务时区的 ISO 本地时间 | TTL 默认 600 秒，由 `PULSEFLOW_WINDOW_CACHE_TTL_SECONDS` 配置，并受指标最大陈旧时间限制。主动同步和回源均可重建。 |
 | `delay:pending:DELAYED_CAMPAIGN`、`delay:processing:DELAYED_CAMPAIGN` | ZSET，分数为到期或领取毫秒 | 无 TTL。Lua 领取及校验领取所有权，超过 5 分钟迁回 pending。 |
-| `delay:attribution`、`delay:attribution:processing` | ZSET，归因宽限、领取与重试 | 无 TTL，MySQL PENDING 对账可重建。 |
 | `freq:user:{userId}:{date}` | String 用户日计数 | 24 小时，按日期隔离。 |
 | `freq:campaign:{campaignId}:{userId}` | String 活动与用户计数 | 7 天，随新预占刷新。 |
 | `freq:reserved:{taskId}` | String 任务重试预占 | 24 小时，重试复用已有预占。 |
@@ -89,7 +88,7 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 | `pulseflow.raw.events` | `EventService` 等待 broker 确认，`EventConsumer` 提交事实后决策。组 `pulseflow-event-group`。 | 按用户分区，4 分区，消费者并发 4。 |
 | `pulseflow.delivery` | 任务提交后由发布器通知 `DeliveryConsumer`。组 `pulseflow-delivery-group`。 | 按用户分区，2 分区，消费者并发 2。 |
 
-两个监听器使用 `AckMode.RECORD` 和同步提交。监听器正常返回后提交 offset，基础设施异常按 Kafka 错误处理器的固定 1 秒重试配置重新投递。事件决策失败时，补偿记录成功写入才返回。
+两个监听器使用 `AckMode.RECORD` 和同步提交。监听器正常返回后提交 offset，基础设施异常按 Kafka 错误处理器的固定 1 秒重试配置重新投递。事件入库异常继续抛给 Kafka；营销决策异常写入 MySQL 补偿表后正常返回，由 `compensationJob` 重放，避免阻塞分区。
 
 ### XXL-JOB 与进程内任务
 
@@ -102,12 +101,12 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 | `campaignSelectionJob` | 恢复租约、建实例并圈选，每轮最多 10 个待执行实例 | 每分钟，`0 * * * * ?` |
 | `dispatchRetryJob` | 每轮重发最多 100 个待发布任务 | 每分钟 |
 | `retryCompensationJob` | 历史渠道回执、到期重试和超时恢复，每轮最多 100 条 | 每分钟 |
-| `compensationJob` | 恢复领取超时并处理事件重放或营销点击 | 按吞吐设置，例如每 10 秒 |
 | `delayTaskRecoveryJob` | 每轮恢复最多 500 条超过 5 分钟的延迟任务 | 每分钟 |
 | `campaignPerformanceSummaryJob` | 聚合发送、点击及转化 | 每 5 分钟 |
-| `dataCleanupJob` | 清理到期终态补偿和旧点击及归因任务 | 每日低峰 |
+| `compensationJob` | 恢复超时任务并重放营销决策，每轮一条 | 每分钟 |
+| `dataCleanupJob` | 清理旧点击、终态归因任务及 30 天前终态补偿任务 | 每日低峰 |
 
-`DelayedTaskExecutor.executeDue` 每秒领取最多 50 条。`AttributionTaskConsumer` 的处理和对账各每 30 秒运行。
+`DelayedTaskExecutor.executeDue` 每秒领取最多 50 条。`AttributionTaskConsumer` 每 30 秒扫描一次 MySQL 中的到期归因任务。
 
 ## 三种营销链路
 
@@ -115,7 +114,7 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 
 `POST /api/events` → Kafka → `EventPersistenceService.persist` 提交原始事实、小时桶及关联义务 → `DecisionEngine.evaluate` 匹配活动、当前事件属性及适用的标签规则 → 触达资格 → `DeliveryService.createDeliveryTask`。发送去重键包含活动、用户和事件。
 
-决策异常记录为 `EVENT_REPLAY`。写补偿失败由 Kafka 重投。`CompensationJob` 从 MySQL 加载规范事件并重试决策。历史支付事件可在重放中补建归因任务，待验证的可信点击继续由 `MARKETING_CLICK` 处理。补偿领取、租约、超时回收、退避和终态使用现有协议。
+决策异常写入 `data_compensation_task`，监听器正常返回并提交 offset，由 `compensationJob` 从 `user_event` 读取规范事件后只重放决策。重放时事件、指标、点击、触达任务与延迟任务全部幂等，因此不会重复累计或重复触达；持续失败的决策也不会阻塞 Kafka 分区。
 
 ### SCHEDULED
 
@@ -135,7 +134,7 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 
 三种触发创建发送任务，提交后发布到 Kafka，失败由 `dispatchRetryJob` 重发。消费者 CAS 领取任务，核对既有渠道回执、执行 Lua 频控并记录预占，再调用渠道发送。IN_APP 和 PUSH 以唯一渠道业务键写回执，任务状态可从已提交的回执恢复。EMAIL 沿用模拟发送和未知结果处理。
 
-可信点击需来自受信入口并匹配已发送任务，暂时不可验证时入补偿。原始支付与归因任务同事务提交。V11 对新任务按稳定订单身份去重。归因消费者在 5 分钟宽限后从 24 小时内选最近有效点击，持久化归因与任务完成状态。Redis 归因队列可从 MySQL 对账。
+可信点击需来自受信入口，并在入库时校验任务存在、任务归属一致且不是终态不可投递；点击有效性不依赖发送回执可见性。原始支付与归因任务同事务提交。V11 对新任务按稳定订单身份去重。归因消费者在 5 分钟宽限后从 24 小时内选最近有效点击，以 MySQL 行锁和短事务持久化归因与任务完成状态；失败重试同样由 MySQL 退避，不使用 Redis 归因队列或对账。
 
 ## 发布操作
 

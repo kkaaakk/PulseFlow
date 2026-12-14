@@ -6,7 +6,6 @@ import com.pulseflow.boot.web.WebQueryService;
 import com.pulseflow.campaign.analytics.PerformanceSummaryCalculator;
 import com.pulseflow.campaign.attribution.AttributionService;
 import com.pulseflow.campaign.attribution.AttributionTaskConsumer;
-import com.pulseflow.campaign.attribution.ClickEventService;
 import com.pulseflow.event.service.EventPersistenceService;
 import com.pulseflow.event.service.TrustedEventSource;
 import com.pulseflow.campaign.delay.DelayedTaskManager;
@@ -20,6 +19,9 @@ import com.pulseflow.job.handler.CampaignSelectionJob;
 import com.pulseflow.job.handler.CompensationJob;
 import com.pulseflow.job.handler.DailyMetricJob;
 import com.pulseflow.job.handler.WindowMetricJob;
+import com.pulseflow.job.service.CompensationClaimService;
+import com.pulseflow.entity.DataCompensationTask;
+import com.pulseflow.mapper.DataCompensationTaskMapper;
 import com.pulseflow.mapper.UserMetricDailyMapper;
 import com.pulseflow.mapper.UserProfileMapper;
 import com.pulseflow.mapper.UserTagMapper;
@@ -100,7 +102,6 @@ class MarketingClickPipelineIT {
     @Autowired PerformanceSummaryCalculator summaries;
     @Autowired AttributionService attribution;
     @Autowired AttributionTaskConsumer attributionConsumer;
-    @Autowired CompensationJob compensation;
     @Autowired DailyMetricJob daily;
     @Autowired WindowMetricJob windows;
     @Autowired com.pulseflow.mapper.UserBehaviorSummaryMapper behaviorSnapshots;
@@ -109,14 +110,15 @@ class MarketingClickPipelineIT {
     @Autowired UserTagMapper tags;
     @Autowired PlatformTransactionManager transactions;
     @Autowired CampaignSelectionJob selection;
+    @Autowired CompensationJob compensationJob;
+    @Autowired CompensationClaimService compensationClaimService;
+    @Autowired DataCompensationTaskMapper compensationTasks;
     @Autowired ProfileService profiles;
     @Autowired SqlAudiencePreviewService audiencePreview;
     @Autowired DelayedTaskManager delayedTasks;
-    @Autowired ClickEventService clicks;
     @Autowired EventPersistenceService persistence;
     @Autowired KafkaListenerEndpointRegistry listeners;
     @Autowired WebQueryService web;
-    @Autowired com.pulseflow.job.handler.DataCleanupJob cleanup;
     @Autowired org.redisson.api.RedissonClient redis;
     private static final AtomicLong IDS = new AtomicLong(510000);
     record Fixture(long campaign, long task, long user, LocalDateTime now) {}
@@ -208,7 +210,7 @@ class MarketingClickPipelineIT {
         post(paid, SOURCE_TOKEN);
         stored(id(f,"order"), "NONE");
         await().atMost(Duration.ofSeconds(40)).pollInterval(Duration.ofMillis(400)).untilAsserted(() -> {
-            attributionConsumer.processAttributionTasks();
+            attributionConsumer.processDueTasks();
             assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=? AND task_id=?",
                     id(f,"order"), secondTask)).isEqualTo(1);
         });
@@ -234,7 +236,7 @@ class MarketingClickPipelineIT {
         assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CLICK'",f.user)).isEqualTo(2);
     }
 
-    @Test void publicForgedMalformedUnsentAndEarlyClicksStayRawOnly() {
+    @Test void forgedMalformedTerminalAndForeignClicksStayRawOnly() {
         Fixture f = fixture(true);
         Map<String,Object> forged = body(id(f,"forged"),f.user,"CLICK",f.now,Map.of("taskId",f.task,"marketingTrusted",true));
         forged.put("marketingTrusted",true); post(forged,null); stored(id(f,"forged"),"REJECTED");
@@ -244,53 +246,63 @@ class MarketingClickPipelineIT {
         post(body(id(f,"bad-id"),f.user,"CLICK",f.now,Map.of("taskId","510000")),SOURCE_TOKEN);
         post(body(id(f,"missing"),f.user,"CLICK",f.now,Map.of("taskId",999999999)),SOURCE_TOKEN);
         post(body(id(f,"early"),f.user,"CLICK",f.now.minusMinutes(11),Map.of("taskId",f.task)),SOURCE_TOKEN);
-        // Use a receipt after the effective time; HTTP clock-skew correction must
-        // not make an intentionally old client timestamp into a false early click.
-        Fixture early = fixture(true);
-        jdbc.update("UPDATE delivery_task SET sent_at=? WHERE id=?",early.now.plusSeconds(20),early.task);
-        click(early,"before-send",early.now);
+        // Send visibility is intentionally not a click-validity gate: a receipt whose
+        // sent_at is later than a trusted click no longer rejects the click fact.
+        Fixture receiptLater = fixture(true);
+        jdbc.update("UPDATE delivery_task SET sent_at=? WHERE id=?",receiptLater.now.plusSeconds(20),receiptLater.task);
+        click(receiptLater,"receipt-later",receiptLater.now);
+        Fixture unsent = fixture(false); // PROCESSING: no receipt yet
+        click(unsent,"unsent",unsent.now);
         Fixture other = fixture(true);
         post(body(id(f,"other-user"),f.user,"CLICK",f.now,Map.of("taskId",other.task)),SOURCE_TOKEN);
         Fixture failed = fixture(false);
         jdbc.update("UPDATE delivery_task SET status='FAILED' WHERE id=?",failed.task);
         click(failed,"failed",failed.now);
-        barrier(f); stored(id(early,"before-send"),"REJECTED"); stored(id(failed,"failed"),"REJECTED");
+        barrier(f);
+        stored(id(receiptLater,"receipt-later"),"VALID");
+        stored(id(unsent,"unsent"),"VALID");
+        stored(id(failed,"failed"),"REJECTED");
         assertThat(status(id(f,"ordinary"))).isEqualTo("NONE");
         assertThat(status(id(f,"early"))).isEqualTo("VALID"); // existing clock-skew policy uses effective time
         for (String suffix : List.of("wrong-token","bad-id","missing","other-user")) assertThat(status(id(f,suffix))).isEqualTo("REJECTED");
         assertThat(count("SELECT marketing_trusted FROM user_event WHERE event_id=?",id(f,"forged"))).isZero();
         assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(f,"forged"))).isZero();
-        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(early,"before-send"))).isZero();
+        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(receiptLater,"receipt-later"))).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(unsent,"unsent"))).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(failed,"failed"))).isZero();
         HttpHeaders h=new HttpHeaders(); h.setContentType(MediaType.APPLICATION_JSON);
         assertThat(http.postForEntity("/api/events",new HttpEntity<>(body(id(f,"bad-properties"),f.user,"CLICK",f.now,List.of(1)),h),String.class)
                 .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
     }
 
-    @Test void deferredClickSurvivesConsumerRestartAndRepeatedCompensation() {
-        Fixture f = fixture(false); click(f,"deferred",f.now.minusSeconds(2)); stored(id(f,"deferred"),"PENDING");
-        compensation.execute();
-        assertThat(count("SELECT retry_count FROM data_compensation_task WHERE event_id=?",id(f,"deferred"))).isEqualTo(1);
+    /**
+     * 回执可见性不再是点击有效性的前置条件：任务仍在 PROCESSING 时到达的可信点击
+     * 立即成为规范营销事实，重复上报、消费者重启和随后到达的回执都不会改变它。
+     */
+    @Test void clickBeforeSendVisibilityIsStoredOnceAndSurvivesConsumerRestart() {
+        Fixture f = fixture(false); // PROCESSING, no receipt yet
+        click(f,"deferred",f.now.minusSeconds(2)); stored(id(f,"deferred"),"VALID");
+        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(f,"deferred"))).isEqualTo(1);
+
         click(f,"deferred",f.now.minusSeconds(2)); barrier(f);
-        assertThat(count("SELECT retry_count FROM data_compensation_task WHERE event_id=?",id(f,"deferred"))).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(f,"deferred"))).isEqualTo(1);
+
         listeners.stop(); listeners.start();
         receipt(f,f.task);
-        jdbc.update("UPDATE data_compensation_task SET next_retry_at=NOW() WHERE event_id=?",id(f,"deferred"));
-        compensation.execute(); stored(id(f,"deferred"),"VALID");
-        compensation.execute(); clicks.retry(id(f,"deferred"));
+        click(f,"deferred",f.now.minusSeconds(2)); barrier(f);
+        assertThat(status(id(f,"deferred"))).isEqualTo("VALID");
         assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(f,"deferred"))).isEqualTo(1);
-        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?",String.class,id(f,"deferred"))).isEqualTo("DONE");
     }
 
-    @Test void visibilityRetryIsBoundedAndDuplicateHttpDoesNotResetIt() {
-        Fixture f = fixture(false); click(f,"never-sent",f.now); stored(id(f,"never-sent"),"PENDING");
-        for(int i=0;i<5;i++) {
-            jdbc.update("UPDATE data_compensation_task SET next_retry_at=NOW() WHERE event_id=?",id(f,"never-sent"));
-            compensation.execute();
-        }
-        stored(id(f,"never-sent"),"REJECTED");
+    /**
+     * 终态不可投递任务（CANCELLED/FAILED）仍按不可信来源处理，且不产生任何点击事实。
+     */
+    @Test void terminalFailedTaskClicksStayRejectedWithoutAFact() {
+        Fixture f = fixture(false);
+        jdbc.update("UPDATE delivery_task SET status='FAILED' WHERE id=?",f.task);
+        click(f,"never-sent",f.now); stored(id(f,"never-sent"),"REJECTED");
         click(f,"never-sent",f.now); barrier(f);
-        assertThat(count("SELECT retry_count FROM data_compensation_task WHERE event_id=?",id(f,"never-sent"))).isEqualTo(5);
-        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?",String.class,id(f,"never-sent"))).isEqualTo("FAILED");
+        assertThat(status(id(f,"never-sent"))).isEqualTo("REJECTED");
         assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",id(f,"never-sent"))).isZero();
     }
 
@@ -352,38 +364,48 @@ class MarketingClickPipelineIT {
         assertThat(mapper.selectLastValid(f.user,f.now.minusSeconds(3),f.now.minusSeconds(3))).isNull();
         assertThat(summaries.compute(f.campaign).getClickedCount()).isEqualTo(1);
         await().atMost(Duration.ofSeconds(40)).pollInterval(Duration.ofMillis(400)).untilAsserted(()->{
-            attributionConsumer.processAttributionTasks();
+            attributionConsumer.processDueTasks();
             assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=? AND task_id=?",id(f,"lookup"),f.task)).isEqualTo(1);
         });
     }
     @Autowired com.pulseflow.mapper.ClickEventMapper clickMapper;
 
-    @Test void purchaseWaitsForPendingClickAndLateReceiptIsCompensatedBeforeMatching() {
+    /**
+     * 购买宽限期结束后，归因直接使用已持久化的可信点击；不再等待发送回执，
+     * 也不再有 marketing_click_pending 闸门或点击补偿任务。
+     */
+    @Test void lateVisibleReceiptNoLongerBlocksOrCompensatesAttribution() {
         Fixture f=fixture(false);
         LocalDateTime purchase=f.now.minusMinutes(4).minusSeconds(50);
         post(body(id(f,"late-order"),f.user,"ORDER_PAID",purchase,Map.of()),SOURCE_TOKEN);
-        click(f,"late-click",purchase.minusSeconds(2)); stored(id(f,"late-click"),"PENDING");
+        click(f,"late-click",purchase.minusSeconds(2)); stored(id(f,"late-click"),"VALID");
         await().atMost(Duration.ofSeconds(15)).until(()->LocalDateTime.now().isAfter(purchase.plusMinutes(5)));
-        assertThatThrownBy(()->attribution.executeAttribution(id(f,"late-order")))
-                .isInstanceOf(IllegalStateException.class).hasMessage("marketing_click_pending");
-        receipt(f,f.task); compensation.execute(); stored(id(f,"late-click"),"VALID");
-        assertThat(attribution.executeAttribution(id(f,"late-order"))).isEqualTo(AttributionService.ExecutionResult.MATCHED);
-        assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=?",id(f,"late-order"))).isEqualTo(1);
+        // Either the scheduled scan or this explicit pass may win; only the outcome matters.
+        await().atMost(Duration.ofSeconds(40)).pollInterval(Duration.ofMillis(400)).untilAsserted(() -> {
+            attributionConsumer.processDueTasks();
+            assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=?",id(f,"late-order")))
+                    .isEqualTo(1);
+        });
+        assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id=?",String.class,
+                id(f,"late-order"))).isEqualTo("MATCHED");
     }
 
-    @Test void compensationDatabaseFailureIsRetryableAndNeverRejectedAsInvalid() {
-        Fixture f=fixture(false); String event=id(f,"comp-infra");
-        click(f,"comp-infra",f.now); stored(event,"PENDING"); receipt(f,f.task);
-        jdbc.execute("CREATE TRIGGER click_comp_failure BEFORE INSERT ON click_event FOR EACH ROW "
-                + "BEGIN IF NEW.source_event_id='"+event+"' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test_comp_failure'; END IF; END");
+    /**
+     * 点击入库遇到数据库故障时直接回滚并交给 Kafka 重投，不会被误判为业务拒绝。
+     */
+    @Test void clickDatabaseFailureIsRetriedByKafkaAndNeverRejected() {
+        Fixture f=fixture(false); String event=id(f,"click-infra");
+        jdbc.execute("CREATE TRIGGER click_infra_failure BEFORE INSERT ON click_event FOR EACH ROW "
+                + "BEGIN IF NEW.source_event_id='"+event+"' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test_click_failure'; END IF; END");
         try {
-            compensation.execute();
-            assertThat(status(event)).isEqualTo("PENDING");
-            assertThat(jdbc.queryForObject("SELECT last_error FROM data_compensation_task WHERE event_id=?",String.class,event))
-                    .isEqualTo("INFRASTRUCTURE_FAILURE");
-        } finally { jdbc.execute("DROP TRIGGER click_comp_failure"); }
-        jdbc.update("UPDATE data_compensation_task SET next_retry_at=NOW() WHERE event_id=?",event);
-        compensation.execute(); stored(event,"VALID");
+            click(f,"click-infra",f.now);
+            await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(20))
+                    .until(() -> count("SELECT COUNT(*) FROM user_event WHERE event_id=?", event) == 0);
+            assertThat(status(event)).isEqualTo("MISSING");
+        } finally { jdbc.execute("DROP TRIGGER click_infra_failure"); }
+        stored(event,"VALID");
+        assertThat(count("SELECT COUNT(*) FROM click_event WHERE source_event_id=?",event)).isEqualTo(1);
+        assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=?",f.user)).isEqualTo(1);
     }
 
     @Test void historicalReplayClickOutside24HoursCannotConvert() {
@@ -394,7 +416,7 @@ class MarketingClickPipelineIT {
         raw.put("receivedAt",old.toString()); raw.put("effectiveEventTime",old.toString()); raw.put("marketingTrusted",true);
         persistence.persist(raw); assertThat(status(id(f,"old-click"))).isEqualTo("VALID");
         attribution.onTargetEvent(id(f,"expired-order"),f.user,"ORDER_PAID",f.now.minusMinutes(6));
-        attributionConsumer.processAttributionTasks();
+        attributionConsumer.processDueTasks();
         assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id=?",String.class,id(f,"expired-order")))
                 .isEqualTo("EXPIRED");
         assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=?",id(f,"expired-order"))).isZero();
@@ -407,45 +429,29 @@ class MarketingClickPipelineIT {
         assertThat(count("SELECT duration_sum FROM user_metric_hourly WHERE user_id=? AND event_type='CLICK'",f.user)).isZero();
     }
 
-    @Test void abandonedAttributionClaimIsRecoveredAfterWorkerCrash() {
+    /**
+     * 到期任务只依赖 MySQL：扫描即可执行，不读取也不创建任何归因 Redis 键。
+     */
+    @Test void dueAttributionTaskRunsFromMysqlWithoutRedis() {
         Fixture f=fixture(true); String event=id(f,"abandoned");
+        assertThat(redis.getKeys().countExists("delay:attribution", "delay:attribution:processing")).isZero();
         attribution.onTargetEvent(event,f.user,"ORDER_PAID",f.now.minusMinutes(6));
-        redis.getScoredSortedSet("delay:attribution",org.redisson.client.codec.StringCodec.INSTANCE).remove(event);
-        redis.getScoredSortedSet("delay:attribution:processing",org.redisson.client.codec.StringCodec.INSTANCE).add(System.currentTimeMillis()-360000,event);
-        attributionConsumer.processAttributionTasks();
+        attributionConsumer.processDueTasks();
         assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id=?",String.class,event)).isEqualTo("EXPIRED");
-        assertThat(redis.getScoredSortedSet("delay:attribution:processing",org.redisson.client.codec.StringCodec.INSTANCE).contains(event)).isFalse();
+        assertThat(redis.getKeys().countExists("delay:attribution", "delay:attribution:processing")).isZero();
     }
 
-    @Test void reconciliationRotatesPastFirstHundredOwnedPendingTasks() {
+    /**
+     * 单轮扫描有界，但连续扫描必须覆盖超过一批（100 条）的到期任务，不能饿死后续任务。
+     */
+    @Test void boundedScanEventuallyProcessesMoreThanOneBatch() {
         Fixture f=fixture(true);
         for(int i=0;i<101;i++) {
-            String event=id(f,"reconcile-"+i);
-            attribution.onTargetEvent(event,f.user,"ORDER_PAID",f.now.plusMinutes(10));
+            attribution.onTargetEvent(id(f,"batch-"+i),f.user,"ORDER_PAID",f.now.minusMinutes(10));
         }
-        String orphan=id(f,"reconcile-100"); redis.getScoredSortedSet("delay:attribution",org.redisson.client.codec.StringCodec.INSTANCE).remove(orphan);
-        for(int i=0;i<4;i++) attribution.reconcilePendingTasks();
-        assertThat(redis.getScoredSortedSet("delay:attribution",org.redisson.client.codec.StringCodec.INSTANCE).contains(orphan)).isTrue();
-    }
-
-    @Test void exhaustedInfrastructureRetryRemainsAuditableAndCanBeManuallyRecovered() {
-        Fixture f=fixture(false); String event=id(f,"exhaust-infra");
-        click(f,"exhaust-infra",f.now); stored(event,"PENDING"); receipt(f,f.task);
-        jdbc.execute("CREATE TRIGGER click_exhaust_failure BEFORE INSERT ON click_event FOR EACH ROW "
-                + "BEGIN IF NEW.source_event_id='"+event+"' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test_outage'; END IF; END");
-        try {
-            for(int i=0;i<5;i++) {
-                jdbc.update("UPDATE data_compensation_task SET next_retry_at=NOW() WHERE event_id=?",event);
-                compensation.execute();
-            }
-            assertThat(status(event)).isEqualTo("PENDING");
-            assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?",String.class,event)).isEqualTo("FAILED");
-        } finally { jdbc.execute("DROP TRIGGER click_exhaust_failure"); }
-        jdbc.update("UPDATE data_compensation_task SET updated_at=NOW()-INTERVAL 40 DAY WHERE event_id=?",event);
-        cleanup.execute();
-        assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?",event)).isEqualTo(1);
-        jdbc.update("UPDATE data_compensation_task SET status='PENDING',retry_count=0,next_retry_at=NOW() WHERE event_id=?",event);
-        compensation.execute(); stored(event,"VALID");
+        for(int i=0;i<3;i++) attributionConsumer.processDueTasks();
+        assertThat(count("SELECT COUNT(*) FROM attribution_task WHERE user_id=? AND status='PENDING'",f.user)).isZero();
+        assertThat(count("SELECT COUNT(*) FROM attribution_task WHERE user_id=? AND status='EXPIRED'",f.user)).isEqualTo(101);
     }
     @Autowired com.pulseflow.campaign.delivery.DeliveryConsumer deliveryConsumer;
     @Autowired com.pulseflow.campaign.delivery.DeliveryService deliveryService;
@@ -454,7 +460,6 @@ class MarketingClickPipelineIT {
     @Autowired org.springframework.kafka.core.KafkaTemplate<String,String> kafka;
     @Autowired com.pulseflow.mapper.DeliveryTaskMapper deliveryTasks;
     @Autowired com.pulseflow.campaign.delivery.DeliveryRecoveryService deliveryRecovery;
-    @Autowired com.pulseflow.mapper.DataCompensationTaskMapper compensationTasks;
 
     Fixture pending(String channel) {
         Fixture f=fixture(false);
@@ -540,7 +545,7 @@ class MarketingClickPipelineIT {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"IN_APP","PUSH"})
-    void taskWriteFailureRecoversOriginalChannelTimeBeforeQuotaAndCompensatesRealClick(String channel) {
+    void taskWriteFailureRecoversOriginalChannelTimeBeforeQuotaWhileClickIsAlreadyValid(String channel) {
         Fixture f=pending(channel);
         jdbc.execute("CREATE TRIGGER task_write_failure BEFORE UPDATE ON delivery_task FOR EACH ROW BEGIN IF NEW.id="
                 +f.task+" AND NEW.status='SENT' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='task_write_failure'; END IF; END");
@@ -548,14 +553,14 @@ class MarketingClickPipelineIT {
         assertThat(taskStatus(f)).isEqualTo("WAIT_RETRY");
         LocalDateTime original=jdbc.queryForObject("SELECT "+("PUSH".equals(channel)?"pushed_at FROM push_record":"created_at FROM in_app_message")
                 +" WHERE business_key=?",LocalDateTime.class,f.task);
-        click(f,"recovery-click",LocalDateTime.now()); stored(id(f,"recovery-click"),"PENDING");
+        // The click is a valid fact immediately even though the send result is still invisible.
+        click(f,"recovery-click",LocalDateTime.now()); stored(id(f,"recovery-click"),"VALID");
         // Recovery must win even at exhausted budget and with quota denied.
         jdbc.update("UPDATE delivery_task SET retry_count=5 WHERE id=?",f.task);
         jdbc.update("UPDATE campaign SET user_daily_limit=0 WHERE id=?",f.campaign);
         deliveryRetries.execute();
         assertThat(taskStatus(f)).isEqualTo("SENT");
         assertThat(sent(f)).isEqualTo(original);
-        compensation.execute(); stored(id(f,"recovery-click"),"VALID");
         consume(f); assertThat(sent(f)).isEqualTo(original);
         assertThat(count("SELECT COUNT(*) FROM "+("PUSH".equals(channel)?"push_record":"in_app_message")
                 +" WHERE business_key=?",f.task)).isEqualTo(1);
@@ -631,7 +636,7 @@ class MarketingClickPipelineIT {
             post(body(id(actual,"full-order"),f.user,"ORDER_PAID",LocalDateTime.now(),Map.of("price",19.9)),SOURCE_TOKEN);
             stored(id(actual,"full-order"),"NONE");
             await().atMost(Duration.ofMinutes(6)).pollInterval(Duration.ofSeconds(2)).untilAsserted(()->{
-                attributionConsumer.processAttributionTasks();
+                attributionConsumer.processDueTasks();
                 assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=? AND task_id=?",
                         id(actual,"full-order"),task)).isEqualTo(1);
             });
@@ -1013,7 +1018,6 @@ class MarketingClickPipelineIT {
                     "SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND status='SENT' AND trigger_event_id=?",
                     campaign, user + "-match")).isEqualTo(1));
             assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
-            assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?", user + "-match")).isZero();
             assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
                     user)).isEqualTo(2);
         } finally {
@@ -1303,35 +1307,76 @@ class MarketingClickPipelineIT {
         jdbc.update("UPDATE delivery_task SET status='CANCELLED' WHERE id=?", f.task);
     }
 
+    /**
+     * 多实例并发执行同一到期任务时，行锁和 PENDING 条件更新保证只产生一条归因结果。
+     */
     @Test
-    void duplicateReplayKeepsClaimAndBackoffAndStaleWorkerCannotRewriteTerminalState() {
-        String eventId = "review-comp-lease-" + IDS.incrementAndGet();
-        compensationTasks.ensureEventReplayPending(eventId, "{}");
-        long id = count("SELECT id FROM data_compensation_task WHERE event_id=?", eventId);
-        assertThat(compensationTasks.markProcessing(id)).isEqualTo(1);
-        var stale = compensationTasks.selectById(id);
-        compensationTasks.ensureEventReplayPending(eventId, "{}");
-        assertThat(compensationTasks.selectById(id).getLockedAt()).isEqualTo(stale.getLockedAt());
-        jdbc.update("UPDATE data_compensation_task SET status='PENDING',retry_count=1,locked_at=NULL,"
-                + "next_retry_at=NOW()+INTERVAL 10 MINUTE WHERE id=?", id);
-        LocalDateTime due = compensationTasks.selectById(id).getNextRetryAt();
-        compensationTasks.ensureEventReplayPending(eventId, "{}");
-        assertThat(compensationTasks.selectById(id).getNextRetryAt()).isEqualTo(due);
-        assertThat(compensationTasks.markProcessing(id)).isEqualTo(1);
-        var current = compensationTasks.selectById(id);
-        assertThat(compensationTasks.finishAttempt(current, "DONE", 1, null, null)).isEqualTo(1);
-        assertThat(compensationTasks.finishAttempt(stale, "PENDING", 1, "old failure", 60L)).isZero();
-        compensationTasks.ensureEventReplayPending(eventId, "{}");
-        assertThat(compensationTasks.selectById(id).getStatus()).isEqualTo("DONE");
-        assertThat(compensationTasks.selectById(id).getRetryCount()).isEqualTo(1);
+    void concurrentAttributionInstancesProduceExactlyOneRecord() throws Exception {
+        Fixture f=fixture(true);
+        LocalDateTime purchase=f.now.minusMinutes(4).minusSeconds(50);
+        click(f,"race",purchase.minusSeconds(1)); stored(id(f,"race"),"VALID");
+        String order=id(f,"race-order");
+        attribution.onTargetEvent(order,f.user,"ORDER_PAID",purchase);
+        jdbc.update("UPDATE attribution_task SET next_retry_at=NOW()-INTERVAL 1 SECOND WHERE target_event_id=?",order);
+
+        ExecutorService pool=Executors.newFixedThreadPool(4);
+        try {
+            List<Future<?>> calls=new ArrayList<>();
+            for(int i=0;i<4;i++) calls.add(pool.submit(() -> {
+                try { attribution.executeAttribution(order); }
+                catch (RuntimeException ignored) {
+                    // A loser must not corrupt state; the winner already closed the task.
+                }
+            }));
+            for(var call:calls) call.get(20,TimeUnit.SECONDS);
+        } finally { pool.shutdownNow(); }
+        assertThat(count("SELECT COUNT(*) FROM attribution_record WHERE target_event_id=?",order)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id=?",String.class,order))
+                .isEqualTo("MATCHED");
     }
 
+    /**
+     * 多实例同时记录同一轮失败时，行锁与到期校验只允许推进一次重试预算。
+     */
     @Test
-    void kafkaRetriesWhenCompensationInsertFailsAndReplayReadsCanonicalFact() {
+    void concurrentAttributionFailuresAdvanceTheRetryBudgetOnce() throws Exception {
+        Fixture f = fixture(true);
+        String order = id(f, "failure-race");
+        attribution.onTargetEvent(order, f.user, "ORDER_PAID", f.now.minusMinutes(6));
+        jdbc.update("UPDATE attribution_task SET next_retry_at=NOW()-INTERVAL 1 SECOND "
+                + "WHERE target_event_id=?", order);
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<?>> calls = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                calls.add(pool.submit(() -> attribution.recordFailure(order, 0,
+                        new IllegalStateException("temporary"))));
+            }
+            for (Future<?> call : calls) call.get(20, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM attribution_task WHERE target_event_id=?",
+                Integer.class, order)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT status FROM attribution_task WHERE target_event_id=?",
+                String.class, order)).isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject("SELECT next_retry_at FROM attribution_task WHERE target_event_id=?",
+                LocalDateTime.class, order)).isAfter(LocalDateTime.now().plusSeconds(20));
+    }
+
+    /**
+     * 决策失败只写 MySQL 补偿，Kafka 继续提交 offset 并消费后续事件；补偿 Job 从规范事件
+     * 重放决策。重放不累加小时指标，重复执行也不会产生第二条触达任务。
+     */
+    @Test
+    void decisionFailureIsIsolatedIntoCompensationAndReplayedWithoutBlockingThePartition() {
         long campaign = IDS.addAndGet(100);
         long user = 16_000_000 + campaign;
-        LocalDateTime time = LocalDateTime.now();
+        LocalDateTime time = LocalDateTime.now().withNano(0);
         String eventId = "review-comp-write-" + user;
+        String nextEventId = eventId + "-next";
         jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
                 + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_DECISION_" + campaign);
         jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
@@ -1339,39 +1384,138 @@ class MarketingClickPipelineIT {
         jdbc.execute("CREATE TRIGGER review_reject_delivery BEFORE INSERT ON delivery_task FOR EACH ROW "
                 + "BEGIN IF NEW.campaign_id = " + campaign + " THEN "
                 + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='decision temporarily unavailable'; END IF; END");
-        jdbc.execute("CREATE TRIGGER review_reject_comp_insert BEFORE INSERT ON data_compensation_task "
-                + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='compensation temporarily unavailable'");
         try {
             post(body(eventId, user, "CONTENT_VIEW", time, Map.of("category", "review")), null);
             stored(eventId, "NONE");
-            await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(5)).until(() ->
-                    count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=?", eventId) == 0);
-            jdbc.execute("DROP TRIGGER review_reject_comp_insert");
-
-            // The same Kafka record retries after the compensation write fails.
-            await().atMost(Duration.ofSeconds(25)).until(() ->
-                    count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='PENDING'", eventId) == 1);
-            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
-            jdbc.update("UPDATE data_compensation_task SET payload=JSON_OBJECT('eventType','CLICK') WHERE event_id=?", eventId);
-            jdbc.execute("DROP TRIGGER review_reject_delivery");
-            await().atMost(Duration.ofSeconds(25)).untilAsserted(() -> {
-                compensation.execute();
-                assertThat(count("SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='DONE'", eventId))
-                        .isEqualTo(1);
-                assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND status='SENT'", campaign))
-                        .isEqualTo(1);
-            });
+            await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(count(
+                    "SELECT COUNT(*) FROM data_compensation_task WHERE event_id=? AND status='PENDING'", eventId))
+                    .isEqualTo(1));
+            // Same user maps to the same partition. If the failed decision blocked the
+            // listener this next event could never reach MySQL.
+            post(body(nextEventId, user, "CONTENT_VIEW", time.plusSeconds(1), Map.of("category", "other")), null);
+            stored(nextEventId, "NONE");
+            assertThat(count("SELECT COUNT(*) FROM user_event WHERE event_id=?", eventId)).isEqualTo(1);
             assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
-                    user)).isEqualTo(1);
+                    user)).isEqualTo(2);
+            assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isZero();
         } finally {
-            jdbc.execute("DROP TRIGGER IF EXISTS review_reject_comp_insert");
             jdbc.execute("DROP TRIGGER IF EXISTS review_reject_delivery");
-            jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
         }
+
+        compensationJob.execute();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("DONE");
+        await().atMost(Duration.ofSeconds(40)).untilAsserted(() ->
+                assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=? AND trigger_event_id=? "
+                        + "AND status='SENT'", campaign, eventId)).isEqualTo(1));
+        assertThat(count("SELECT SUM(event_count) FROM user_metric_hourly WHERE user_id=? AND event_type='CONTENT_VIEW'",
+                user)).isEqualTo(2);
+
+        // A terminal compensation row is never replayed again, so delivery stays unique.
+        compensationJob.execute();
+        assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
+        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
     }
 
+    /**
+     * 多实例并发领取同一条到期补偿任务时，只有一个执行者获得所有权。
+     */
     @Test
-    void committedOrderOutboxRecoversRedisFailureAndDeduplicatesStableOrders() {
+    void compensationClaimIsSafeAcrossConcurrentInstances() throws Exception {
+        long user = 17_000_000 + IDS.incrementAndGet();
+        String eventId = user + "-claim";
+        fact(user, "claim", "REMOVE_CART", LocalDateTime.now(), Map.of());
+        jdbc.update("DELETE FROM data_compensation_task WHERE status IN ('PENDING','PROCESSING')");
+        jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,next_retry_at) "
+                + "VALUES (?,'PENDING',0,NOW())", eventId);
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        List<DataCompensationTask> claimed = new CopyOnWriteArrayList<>();
+        try {
+            List<Future<?>> calls = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                calls.add(pool.submit(() -> {
+                    DataCompensationTask task = compensationClaimService.claimOne();
+                    if (task != null) claimed.add(task);
+                }));
+            }
+            for (Future<?> call : calls) call.get(20, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(claimed).extracting(DataCompensationTask::getEventId).containsExactly(eventId);
+        compensationTasks.finishAttempt(claimed.get(0), "DONE", 0, null, null);
+    }
+
+    /**
+     * 执行器崩溃后超时任务恢复；旧执行者的结束写入不能覆盖新所有者的结果。
+     */
+    @Test
+    void staleCompensationLeaseIsRecoveredAndLateExecutorCannotOverwrite() {
+        long user = 18_000_000 + IDS.incrementAndGet();
+        String eventId = user + "-stale";
+        fact(user, "stale", "REMOVE_CART", LocalDateTime.now(), Map.of());
+        jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,locked_at,next_retry_at,last_error) "
+                + "VALUES (?,'PROCESSING',0,NOW()-INTERVAL 6 MINUTE,NOW()-INTERVAL 6 MINUTE,'CRASH')", eventId);
+        Long id = jdbc.queryForObject("SELECT id FROM data_compensation_task WHERE event_id=?", Long.class, eventId);
+        DataCompensationTask staleClaim = compensationTasks.selectById(id);
+
+        compensationJob.execute();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("DONE");
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM data_compensation_task WHERE event_id=?", Integer.class, eventId))
+                .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT locked_at FROM data_compensation_task WHERE event_id=?", LocalDateTime.class, eventId))
+                .isNull();
+
+        assertThat(compensationTasks.finishAttempt(staleClaim, "PENDING", 1, "LATE", LocalDateTime.now()))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("DONE");
+    }
+
+    /**
+     * 第 5 次执行失败进入 FAILED 终态，不再安排退避，也不会反复被扫描。
+     */
+    @Test
+    void compensationRetryExhaustionEndsTerminal() {
+        long campaign = IDS.addAndGet(100);
+        long user = 19_000_000 + campaign;
+        LocalDateTime time = LocalDateTime.now().withNano(0);
+        String eventId = user + "-exhaust";
+        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
+                + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_EXHAUST_" + campaign);
+        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
+                + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"review\"}')", campaign);
+        fact(user, "exhaust", "CONTENT_VIEW", time, Map.of("category", "review"));
+        jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,next_retry_at) "
+                + "VALUES (?,'PENDING',4,NOW()-INTERVAL 1 SECOND)", eventId);
+        jdbc.execute("CREATE TRIGGER review_exhaust_delivery BEFORE INSERT ON delivery_task FOR EACH ROW "
+                + "BEGIN IF NEW.campaign_id = " + campaign + " THEN "
+                + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='decision permanently unavailable'; END IF; END");
+        try {
+            compensationJob.execute();
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS review_exhaust_delivery");
+        }
+
+        assertThat(jdbc.queryForObject("SELECT status FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("SELECT retry_count FROM data_compensation_task WHERE event_id=?", Integer.class, eventId))
+                .isEqualTo(5);
+        assertThat(jdbc.queryForObject("SELECT next_retry_at FROM data_compensation_task WHERE event_id=?", LocalDateTime.class, eventId))
+                .isNull();
+        assertThat(jdbc.queryForObject("SELECT last_error FROM data_compensation_task WHERE event_id=?", String.class, eventId))
+                .isNotBlank();
+        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+    }
+
+    /**
+     * 归因任务只写 MySQL：即使归因 Redis 键处于错误类型，支付事件仍能持久化任务并按订单去重。
+     */
+    @Test
+    void orderPaidTaskIsPersistedRegardlessOfRedisAndDeduplicatesStableOrders() {
         long user = 18_000_000 + IDS.incrementAndGet();
         LocalDateTime time = LocalDateTime.now();
         String first = user + "-first";
@@ -1387,10 +1531,13 @@ class MarketingClickPipelineIT {
             fact(user, "duplicate", "ORDER_PAID", time.plusSeconds(1), Map.of("orderId", "stable"));
             assertThat(count("SELECT COUNT(*) FROM user_event WHERE user_id=? AND event_type='ORDER_PAID'", user))
                     .isEqualTo(2);
-            assertThat(count("SELECT COUNT(*) FROM attribution_task WHERE user_id=? AND status='PENDING'", user))
-                    .isEqualTo(1);
+            assertThat(count("SELECT COUNT(*) FROM attribution_task WHERE user_id=?", user)).isEqualTo(1);
             assertThat(jdbc.queryForObject("SELECT target_event_id FROM attribution_task WHERE user_id=?", String.class, user))
                     .isEqualTo(first);
+            assertThat(jdbc.queryForObject("SELECT next_retry_at FROM attribution_task WHERE user_id=?",
+                    LocalDateTime.class, user)).isNotNull();
+            // The wrong-type value is untouched: attribution no longer reads that key.
+            assertThat(redis.getBucket("delay:attribution", StringCodec.INSTANCE).get()).isEqualTo("wrong type");
         } finally {
             script.eval(org.redisson.api.RScript.Mode.READ_WRITE, """
                     redis.call('DEL', KEYS[1])
@@ -1398,11 +1545,6 @@ class MarketingClickPipelineIT {
                     return 1
                     """, org.redisson.api.RScript.ReturnType.INTEGER, keys);
         }
-        var queue = redis.<String>getScoredSortedSet("delay:attribution", StringCodec.INSTANCE);
-        await().atMost(Duration.ofSeconds(15)).until(() -> {
-            attribution.reconcilePendingTasks();
-            return queue.contains(first);
-        });
     }
 
     private void fact(long user, String suffix, String type, LocalDateTime time, Map<String, Object> properties) {

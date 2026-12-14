@@ -159,14 +159,14 @@ class EventIdempotentConsumptionIT {
 
         EventPersistenceService.PersistResult result = eventPersistenceService.persist(eventMap);
 
-        assertTrue(result.isOk(), "persist should succeed");
+        assertNotNull(result.context(), "persist should succeed");
         UserEvent saved = userEventMapper.selectOne(
                 new LambdaQueryWrapper<UserEvent>()
                         .eq(UserEvent::getEventId, "evt_it_001"));
         assertNotNull(saved, "user_event must be persisted");
         assertEquals("CONTENT_VIEW", saved.getEventType());
-        assertNotNull(result.getContext(), "canonical context must be returned from DB event");
-        assertEquals("evt_it_001", result.getContext().get("eventId"));
+        assertNotNull(result.context(), "canonical context must be returned from DB event");
+        assertEquals("evt_it_001", result.context().get("eventId"));
     }
 
     /**
@@ -179,13 +179,13 @@ class EventIdempotentConsumptionIT {
         Map<String, Object> eventMap = buildEvent("evt_it_002", "SEARCH");
 
         EventPersistenceService.PersistResult first = eventPersistenceService.persist(eventMap);
-        assertTrue(first.isOk());
+        assertNotNull(first.context());
 
         // 第二次重复 —— 应走 DuplicateKeyException 分支，从 DB 加载标准事件
         EventPersistenceService.PersistResult second = eventPersistenceService.persist(eventMap);
-        assertTrue(second.isOk(), "duplicate persist must not fail (idempotent)");
-        assertNotNull(second.getEvent(), "canonical event must be loaded from DB");
-        assertEquals("evt_it_002", second.getEvent().getEventId());
+        assertNotNull(second.context(), "duplicate persist must not fail (idempotent)");
+        assertNotNull(second.event(), "canonical event must be loaded from DB");
+        assertEquals("evt_it_002", second.event().getEventId());
     }
 
     /**
@@ -227,7 +227,7 @@ class EventIdempotentConsumptionIT {
         EventPersistenceService.PersistResult nullResult =
                 eventPersistenceService.persist(nullEvent);
 
-        assertTrue(nullResult.isOk());
+        assertNotNull(nullResult.context());
         Integer sqlNullRows = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM user_event WHERE event_id = ? AND target_id IS NULL",
                 Integer.class,
@@ -246,7 +246,7 @@ class EventIdempotentConsumptionIT {
         EventPersistenceService.PersistResult zeroResult =
                 eventPersistenceService.persist(zeroEvent);
 
-        assertTrue(zeroResult.isOk());
+        assertNotNull(zeroResult.context());
         Integer zeroRows = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM user_event WHERE event_id = ? AND target_id = 0",
                 Integer.class,

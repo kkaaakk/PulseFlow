@@ -28,8 +28,6 @@
   "fixedDeliveryTaskIds": [9203],
   "fixedUserIds": [7000001, 9000001, 9000002],
   "redis": {
-    "attributionPendingKey": "delay:attribution",
-    "attributionProcessingKey": "delay:attribution:processing",
     "delayedPendingKey": "delay:pending:DELAYED_CAMPAIGN",
     "delayedProcessingKey": "delay:processing:DELAYED_CAMPAIGN"
   }

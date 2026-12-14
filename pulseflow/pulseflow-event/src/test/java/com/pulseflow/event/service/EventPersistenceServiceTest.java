@@ -90,11 +90,10 @@ class EventPersistenceServiceTest {
         // No exception should propagate.
         EventPersistenceService.PersistResult result = service.persist(rawEventMap);
 
-        assertThat(result.isOk()).isTrue();
-        assertThat(result.getEvent()).isNotNull();
-        assertThat(result.getEvent().getEventId()).isEqualTo("evt-dup-1");
-        assertThat(result.getContext()).isNotNull();
-        assertThat(result.getContext().get("eventId")).isEqualTo("evt-dup-1");
+        assertThat(result.event()).isNotNull();
+        assertThat(result.event().getEventId()).isEqualTo("evt-dup-1");
+        assertThat(result.context()).isNotNull();
+        assertThat(result.context().get("eventId")).isEqualTo("evt-dup-1");
 
         // selectOne was called to load the canonical record
         verify(userEventMapper).selectByEventIdForUpdate(any());
@@ -123,10 +122,9 @@ class EventPersistenceServiceTest {
 
         EventPersistenceService.PersistResult result = service.persist(rawEventMap);
 
-        assertThat(result.isOk()).isTrue();
-        assertThat(result.getEvent().getEventTime())
+        assertThat(result.event().getEventTime())
                 .isEqualTo(LocalDateTime.of(2026, 8, 23, 23, 0));
-        assertThat(result.getEvent().getReceivedAt())
+        assertThat(result.event().getReceivedAt())
                 .isEqualTo(LocalDateTime.of(2026, 8, 28, 15, 45, 37, 450_000_000));
         verify(userEventMapper).insert(any(UserEvent.class));
         verify(userMetricHourlyMapper).upsertAccumulate(

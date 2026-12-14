@@ -71,7 +71,7 @@ final class CacheChecks {
         bench.clear(existing);
         bench.jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", CAMPAIGN);
         for (String table : List.of("campaign_rule", "delivery_task", "campaign_execution", "campaign",
-                "in_app_message", "attribution_task", "attribution_record", "data_compensation_task",
+                "in_app_message", "attribution_task", "attribution_record",
                 "user_behavior_summary", "user_metric_job_day", "user_metric_daily",
                 "user_metric_hourly", "user_event", "user_profile")) {
             bench.jdbc.update("DELETE FROM " + table);

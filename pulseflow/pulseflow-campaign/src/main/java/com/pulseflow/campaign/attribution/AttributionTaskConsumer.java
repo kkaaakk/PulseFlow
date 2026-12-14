@@ -5,88 +5,55 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.util.Set;
+import java.util.List;
 
+/**
+ * Scans MySQL for due attribution tasks and runs each one in its own short transaction.
+ *
+ * <p>There is no Redis queue to claim from and no reconciliation pass: the durable
+ * {@code attribution_task} row is the schedule. Concurrent instances may select the same
+ * id, but the business transaction takes the row lock and only the first owner can move
+ * the task from PENDING, so the second sees a terminal row and writes nothing.</p>
+ */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class AttributionTaskConsumer {
 
+    private static final int BATCH_SIZE = 100;
+
     private final AttributionService attributionService;
 
-    /**
-     * Poll every 30 seconds for attribution tasks whose grace window has expired.
-     *
-     * <p>用 {@link AttributionService#claimExpiredTasks()} 原子领取（pending → processing），
-     * 多实例不会重复处理。只有业务执行成功后才调用
-     * {@link AttributionService#completeClaimedTask} 清理 processing ZSET；
-     * 异常时调用 {@link AttributionService#requeueClaimedTask} 回到 pending，
-     * 避免 PENDING 任务从调度系统中消失。</p>
-     */
-    @Scheduled(fixedDelay = 30000)
-    public void processAttributionTasks() {
-        Set<String> claimedTasks;
+    @Scheduled(fixedDelay = 30000, initialDelay = 5000)
+    public void processDueTasks() {
+        List<String> due;
         try {
-            claimedTasks = attributionService.claimExpiredTasks();
+            due = attributionService.findDueTargetEventIds(BATCH_SIZE);
         } catch (Exception e) {
-            log.error("Attribution claim failed: {}", e.getMessage(), e);
+            log.error("Attribution due scan failed: {}", e.getMessage(), e);
+            return;
+        }
+        if (due.isEmpty()) {
             return;
         }
 
-        if (claimedTasks.isEmpty()) {
-            return;
-        }
-
-        log.info("Processing {} expired attribution tasks", claimedTasks.size());
-
-        for (String targetEventId : claimedTasks) {
+        log.info("Processing {} due attribution tasks", due.size());
+        for (String targetEventId : due) {
             try {
                 attributionService.executeAttribution(targetEventId);
             } catch (Exception e) {
                 log.error("Attribution matching failed for {}: {}", targetEventId, e.getMessage(), e);
+                Integer observedRound = e instanceof AttributionService.AttributionExecutionFailure failure
+                        ? failure.getObservedRetryCount() : null;
                 try {
-                    attributionService.requeueClaimedTask(targetEventId);
-                } catch (Exception requeueException) {
-                    log.error("Failed to requeue attribution task {} after execution failure: {}",
-                            targetEventId, requeueException.getMessage(), requeueException);
-                }
-                continue;
-            }
-
-            try {
-                attributionService.completeClaimedTask(targetEventId);
-            } catch (Exception e) {
-                // The business transaction completed, but cleanup failed. Try
-                // the same atomic move used for execution failures so the
-                // claimed item remains discoverable until cleanup succeeds.
-                log.warn("Failed to remove completed attribution task {} from processing ZSET: {}",
-                        targetEventId, e.getMessage());
-                try {
-                    attributionService.requeueClaimedTask(targetEventId);
-                } catch (Exception requeueException) {
-                    log.error("Failed to requeue attribution task {} after cleanup failure: {}",
-                            targetEventId, requeueException.getMessage(), requeueException);
+                    // Separate transaction: the failed business transaction already rolled back.
+                    attributionService.recordFailure(targetEventId, observedRound, e);
+                } catch (Exception recordException) {
+                    // The row stays PENDING and due; the next scan retries it.
+                    log.error("Failed to record attribution failure for {}: {}", targetEventId,
+                            recordException.getMessage(), recordException);
                 }
             }
-        }
-    }
-
-    /**
-     * Rebuild Redis scheduling from MySQL PENDING rows. This closes the
-     * unavoidable DB-commit-to-Redis-write failure window without reviving
-     * MATCHED/EXPIRED tasks (the service query only selects PENDING rows).
-     */
-    @Scheduled(fixedDelay = 30000, initialDelay = 5000)
-    public void reconcileOrphanedTasks() {
-        try {
-            int recovered = attributionService.reconcilePendingTasks();
-            if (recovered > 0) {
-                log.info("Reconciled {} orphaned PENDING attribution tasks", recovered);
-            }
-        } catch (Exception e) {
-            // Keep the next scheduled pass available; a transient DB/Redis
-            // outage must not stop the consumer from processing owned claims.
-            log.error("Attribution reconciliation failed: {}", e.getMessage(), e);
         }
     }
 }

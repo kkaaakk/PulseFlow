@@ -73,18 +73,24 @@ public class EventPersistenceService {
         if (inserted) upsertMetricHourlyAtomic(event, rawEventMap);
         clickEventService.recordClick(event);
         if ("ORDER_PAID".equals(event.getEventType())) {
-            // Durable attribution outbox even when Redis/decision is unavailable.
+            // Durability comes from the same MySQL transaction: there is no queue to publish.
             attributionService.onTargetEvent(event.getEventId(), event.getUserId(),
                     event.getEventType(), event.getEffectiveEventTime());
         }
-        return PersistResult.ok(event, buildContextFromEvent(event));
+        return new PersistResult(event, buildContextFromEvent(event));
     }
 
-    /** Fetch the same canonical fact for compensation, without re-running persistence. */
+    /**
+     * Load the canonical event for compensation replay without touching metrics, clicks
+     * or attribution. Missing rows mean the compensation record no longer has a business
+     * basis and are reported as a stable failure code.
+     */
     public PersistResult loadCanonical(String eventId) {
         UserEvent event = userEventMapper.selectCanonicalEvent(eventId);
-        if (event == null) throw new IllegalStateException("CANONICAL_EVENT_MISSING");
-        return PersistResult.ok(event, buildContextFromEvent(event));
+        if (event == null) {
+            throw new IllegalStateException("CANONICAL_EVENT_MISSING");
+        }
+        return new PersistResult(event, buildContextFromEvent(event));
     }
 
     /**
@@ -231,47 +237,8 @@ public class EventPersistenceService {
     }
 
     /**
-     * Result of canonical event persistence.
+     * Canonical event plus the normalized context used by the marketing decision.
      */
-    public static class PersistResult {
-        private final boolean ok;
-        private final UserEvent event;
-        private final Map<String, Object> context;
-
-        /**
-         * 组合持久化结果、事件实体及营销决策上下文。
-         */
-        private PersistResult(boolean ok, UserEvent event, Map<String, Object> context) {
-            this.ok = ok;
-            this.event = event;
-            this.context = context;
-        }
-
-        /**
-         * 构造成功结果，携带已确定的事件事实和标准化处理上下文。
-         */
-        static PersistResult ok(UserEvent event, Map<String, Object> context) {
-            return new PersistResult(true, event, context);
-        }
-
-        /**
-         * 构造失败结果，事件和上下文均为空，通知消费者不要继续业务处理。
-         */
-        static PersistResult fail() {
-            return new PersistResult(false, null, null);
-        }
-
-        /**
-         * 返回事件持久化阶段是否成功。
-         */
-        public boolean isOk() { return ok; }
-        /**
-         * 返回持久化阶段确定的事件实体；失败结果中为 null。
-         */
-        public UserEvent getEvent() { return event; }
-        /**
-         * 返回后续处理应使用的事件上下文；失败结果中为 null。
-         */
-        public Map<String, Object> getContext() { return context; }
+    public record PersistResult(UserEvent event, Map<String, Object> context) {
     }
 }

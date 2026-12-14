@@ -6,43 +6,45 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
+
 /**
- * Claims a single PENDING compensation task inside its own short transaction.
+ * Claims one due marketing-decision compensation task inside its own short transaction.
  *
- * <p>Extracted from {@code CompensationJob} because the previous private
- * {@code claimTask()} was called via {@code this.} (self-invocation) — Spring's
- * proxy-based {@code @Transactional} silently no-op'd, so {@code FOR UPDATE}
- * never held a lock and multi-instance executors could grab the same row.</p>
- *
- * <p>Uses {@code FOR UPDATE SKIP LOCKED} so concurrent executors proceed
- * independently instead of blocking (MySQL 8+).</p>
- *
- * <p>过滤 {@code retry_count < max_retry}：达到重试上限的 PENDING 任务不再被领取，
- * 由 CompensationJob 的 stuck-recovery 转为 FAILED。MyBatis-Plus 的 LambdaQueryWrapper
- * 不支持列间比较，所以用自定义 SQL（见 {@link DataCompensationTaskMapper#selectOneDueUnderRetryForUpdate}）。</p>
+ * <p>The claim is separated from the replay because the replay calls external systems and
+ * must run outside the row-lock transaction. {@code FOR UPDATE SKIP LOCKED} lets parallel
+ * executors take different rows instead of blocking on the same one.</p>
  */
 @Service
 @RequiredArgsConstructor
 public class CompensationClaimService {
 
+    /** Retry budget shared with {@code CompensationJob} when it schedules backoff. */
+    public static final int MAX_RETRY = 5;
+
     private final DataCompensationTaskMapper compensationTaskMapper;
 
     /**
-     * Atomically claim the oldest due PENDING task (under retry limit).
+     * Atomically move the oldest due PENDING task to PROCESSING.
      *
-     * @return the claimed task (status now PROCESSING), or {@code null} if none due.
+     * @return the claimed task with its lease timestamp, or {@code null} when nothing is due
      */
     @Transactional
     public DataCompensationTask claimOne() {
-        DataCompensationTask task = compensationTaskMapper.selectOneDueUnderRetryForUpdate();
-
+        LocalDateTime now = LocalDateTime.now().withNano(0);
+        DataCompensationTask task = compensationTaskMapper.selectOneDueForUpdate(now, MAX_RETRY);
         if (task == null) {
             return null;
         }
 
-        if (compensationTaskMapper.markProcessing(task.getId()) != 1) {
+        // DATETIME has second precision; keep the in-memory lease identical to the stored
+        // value so finishAttempt's ownership fence matches exactly.
+        LocalDateTime lockedAt = LocalDateTime.now().withNano(0);
+        if (compensationTaskMapper.markProcessing(task.getId(), lockedAt) != 1) {
             throw new IllegalStateException("Compensation claim did not update the locked row");
         }
-        return compensationTaskMapper.selectById(task.getId());
+        task.setStatus("PROCESSING");
+        task.setLockedAt(lockedAt);
+        return task;
     }
 }
