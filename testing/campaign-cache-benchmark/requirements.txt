@@ -1,0 +1,2 @@
+-r ../metrics-benchmark/requirements.txt
+redis==6.4.0
