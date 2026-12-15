@@ -19,7 +19,7 @@ Event API → Kafka → MySQL 原始行为及小时指标 → EVENT 决策与 DE
 
 EVENT 通过 MyBatis `LEFT JOIN` 加载活动及启用规则，DELAYED 单独读取活动基础配置。各实例用 Caffeine 做 Cache Aside 和同 Key 加载合并，默认容量 100、TTL 5 秒。活动或规则提交后通过 Spring `AFTER_COMMIT` 清理本地缓存，再经 Redis Pub/Sub 通知其他实例，TTL 为失效兜底。决策事务开始前读取配置，提交并归还数据库连接后再投递 Kafka。 [部署与一致性边界](docs/marketing-core-convergence.md#营销配置缓存)
 
-Phase 02.4 的 100 线程短压中，每组 3 轮，每轮 1,600 个事件。下表为中位数，收益包含 JOIN、缓存与事务边界调整。Kafka 消费 TPS 按监听器实际完成业务处理计量。Java 专项的理想热态吞吐衡量配置读取。 [五组实测与限制](docs/validation/campaign-config-cache-benchmark-phase-02.md)
+Phase 02.4 的 100 线程短压中，每组 3 轮，每轮 1,600 个事件。下表为中位数，收益包含 JOIN、缓存与事务边界调整。Kafka 消费 TPS 按监听器实际完成业务处理计量。Java 专项的理想热态吞吐衡量配置读取。 [五组实测与限制](docs/validation/campaign-config-cache-benchmark-phase-02.md) · [最终选型、回归与复测](docs/validation/campaign-config-cache-final-phase-02.md)
 
 | 指标 | ORIGINAL | CAFFEINE | 综合收益 |
 | --- | ---: | ---: | ---: |
