@@ -6,6 +6,7 @@ import com.pulseflow.boot.web.WebQueryService;
 import com.pulseflow.campaign.analytics.PerformanceSummaryCalculator;
 import com.pulseflow.campaign.attribution.AttributionService;
 import com.pulseflow.campaign.attribution.AttributionTaskConsumer;
+import com.pulseflow.campaign.config.CampaignConfigWriter;
 import com.pulseflow.event.service.EventPersistenceService;
 import com.pulseflow.event.service.TrustedEventSource;
 import com.pulseflow.campaign.delay.DelayedTaskManager;
@@ -13,13 +14,18 @@ import com.pulseflow.campaign.dsl.AudienceCondition;
 import com.pulseflow.campaign.dsl.AudienceGroup;
 import com.pulseflow.campaign.dsl.CampaignDsl;
 import com.pulseflow.campaign.preview.SqlAudiencePreviewService;
+import com.pulseflow.common.enums.CampaignStatus;
+import com.pulseflow.common.enums.TriggerType;
 import com.pulseflow.common.util.BehaviorWindow;
 import com.pulseflow.common.util.DedupKeyUtil;
+import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.job.handler.CampaignSelectionJob;
 import com.pulseflow.job.handler.CompensationJob;
 import com.pulseflow.job.handler.DailyMetricJob;
 import com.pulseflow.job.handler.WindowMetricJob;
 import com.pulseflow.job.service.CompensationClaimService;
+import com.pulseflow.entity.Campaign;
+import com.pulseflow.entity.CampaignRule;
 import com.pulseflow.entity.DataCompensationTask;
 import com.pulseflow.mapper.DataCompensationTaskMapper;
 import com.pulseflow.mapper.UserMetricDailyMapper;
@@ -120,6 +126,7 @@ class MarketingClickPipelineIT {
     @Autowired KafkaListenerEndpointRegistry listeners;
     @Autowired WebQueryService web;
     @Autowired org.redisson.api.RedissonClient redis;
+    @Autowired CampaignConfigWriter campaignConfigs;
     private static final AtomicLong IDS = new AtomicLong(510000);
     record Fixture(long campaign, long task, long user, LocalDateTime now) {}
 
@@ -131,6 +138,22 @@ class MarketingClickPipelineIT {
         Fixture f = new Fixture(id, id, id + 8000000, now);
         task(f, id, sent);
         return f;
+    }
+
+    private void createViewCampaign(long id, String name, String message, String category) {
+        var campaign = Campaign.builder().id(id).name(name).triggerType(TriggerType.EVENT.name())
+                .eventTypes("CONTENT_VIEW").channel("IN_APP").messageTemplate(message)
+                .status(CampaignStatus.ACTIVE.name()).build();
+        var rule = CampaignRule.builder().ruleName("category").ruleType("EVENT")
+                .ruleConfig(JsonUtil.toJson(Map.of("propertyKey", "category", "propertyValue", category))).build();
+        campaignConfigs.createCampaign(campaign, List.of(rule));
+    }
+
+    private void createCartReminder(long id, String name) {
+        var campaign = Campaign.builder().id(id).name(name).triggerType(TriggerType.DELAYED.name())
+                .eventTypes("ADD_CART").channel("PUSH").messageTemplate("加购优惠").delaySeconds(60)
+                .status(CampaignStatus.ACTIVE.name()).build();
+        campaignConfigs.createCampaign(campaign, List.of());
     }
 
     void task(Fixture f, long taskId, boolean sent) {
@@ -622,8 +645,8 @@ class MarketingClickPipelineIT {
     @Test void decisionSendClickPurchaseSummaryAndAgentCompleteTheEntireRealPipeline() {
         Fixture f=fixture(false);
         jdbc.update("DELETE FROM delivery_task WHERE id=?",f.task);
-        jdbc.update("UPDATE campaign SET status='ACTIVE',event_types='CONTENT_VIEW',user_daily_limit=10,"
-                +"campaign_weekly_limit=10 WHERE id=?",f.campaign);
+        campaignConfigs.updateCampaign(Campaign.builder().id(f.campaign).status(CampaignStatus.ACTIVE.name())
+                .eventTypes("CONTENT_VIEW").userDailyLimit(10).campaignWeeklyLimit(10).build());
         try {
             String trigger=id(f,"decision");
             post(body(trigger,f.user,"CONTENT_VIEW",LocalDateTime.now(),Map.of()),SOURCE_TOKEN);
@@ -651,7 +674,7 @@ class MarketingClickPipelineIT {
             assertThat(web.delivery(task).record().id()).isNull();
             assertThat(web.delivery(task).record().sentAt()).isEqualTo(deliveryTasks.selectById(task).getSentAt());
             assertThat(web.campaignPerformance(f.campaign).convertedCount()).isEqualTo(1);
-        } finally { jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?",f.campaign); }
+        } finally { campaignConfigs.setCampaignStatus(f.campaign, CampaignStatus.PAUSED); }
     }
 
     @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
@@ -915,8 +938,7 @@ class MarketingClickPipelineIT {
     @Test
     void delayedCartReminderSendsOnceAndCancelsForRemoveOrCommittedPayment() {
         long campaign = IDS.addAndGet(100);
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,delay_seconds,channel,message_template,status) "
-                + "VALUES (?,?,'DELAYED','ADD_CART',60,'PUSH','加购优惠','ACTIVE')", campaign, "PF_TEST_CART_" + campaign);
+        createCartReminder(campaign, "PF_TEST_CART_" + campaign);
         long sends = campaign + 11_000_000;
         long removed = sends + 1;
         long paid = sends + 2;
@@ -952,7 +974,7 @@ class MarketingClickPipelineIT {
         pending.add(System.currentTimeMillis() - 1, repeated);
         await().atMost(Duration.ofSeconds(30)).until(() -> !pending.contains(repeated) && !processing.contains(repeated));
         assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
-        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+        campaignConfigs.setCampaignStatus(campaign, CampaignStatus.PAUSED);
     }
 
     @Test
@@ -999,10 +1021,7 @@ class MarketingClickPipelineIT {
         long campaign = IDS.addAndGet(100);
         long user = campaign + 12_000_000;
         LocalDateTime time = LocalDateTime.now();
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
-                + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','浏览优惠','ACTIVE')", campaign, "PF_TEST_VIEW_" + campaign);
-        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
-                + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"it-category\"}')", campaign);
+        createViewCampaign(campaign, "PF_TEST_VIEW_" + campaign, "浏览优惠", "it-category");
         var wrongType = redis.<String>getBucket("user:window:" + user, StringCodec.INSTANCE);
         wrongType.set("simulated WRONGTYPE");
         Map<String, Object> matching = body(user + "-match", user, "CONTENT_VIEW", time, Map.of("category", "it-category"));
@@ -1022,7 +1041,7 @@ class MarketingClickPipelineIT {
                     user)).isEqualTo(2);
         } finally {
             wrongType.delete();
-            jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+            campaignConfigs.setCampaignStatus(campaign, CampaignStatus.PAUSED);
         }
     }
 
@@ -1038,8 +1057,7 @@ class MarketingClickPipelineIT {
         LocalDateTime time = LocalDateTime.now().withNano(0);
         var pending = redis.<String>getScoredSortedSet("delay:pending:DELAYED_CAMPAIGN");
         var processing = redis.<String>getScoredSortedSet("delay:processing:DELAYED_CAMPAIGN");
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,delay_seconds,channel,message_template,status) "
-                + "VALUES (?,?,'DELAYED','ADD_CART',60,'PUSH','加购优惠','ACTIVE')", campaign, "PF_REVIEW_CART_" + campaign);
+        createCartReminder(campaign, "PF_REVIEW_CART_" + campaign);
         try {
             post(body(removeId, user, "REMOVE_CART", time, Map.of("cartItemId", item)), null);
             post(body(oldAddId, user, "ADD_CART", time, Map.of("cartItemId", item)), null);
@@ -1061,7 +1079,7 @@ class MarketingClickPipelineIT {
             assertThat(jdbc.queryForObject("SELECT trigger_event_id FROM delivery_task WHERE dedup_key=?", String.class, newKey))
                     .isEqualTo(newAddId);
         } finally {
-            jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+            campaignConfigs.setCampaignStatus(campaign, CampaignStatus.PAUSED);
         }
     }
 
@@ -1377,10 +1395,7 @@ class MarketingClickPipelineIT {
         LocalDateTime time = LocalDateTime.now().withNano(0);
         String eventId = "review-comp-write-" + user;
         String nextEventId = eventId + "-next";
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
-                + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_DECISION_" + campaign);
-        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
-                + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"review\"}')", campaign);
+        createViewCampaign(campaign, "PF_REVIEW_DECISION_" + campaign, "测试优惠", "review");
         jdbc.execute("CREATE TRIGGER review_reject_delivery BEFORE INSERT ON delivery_task FOR EACH ROW "
                 + "BEGIN IF NEW.campaign_id = " + campaign + " THEN "
                 + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='decision temporarily unavailable'; END IF; END");
@@ -1414,7 +1429,7 @@ class MarketingClickPipelineIT {
         // A terminal compensation row is never replayed again, so delivery stays unique.
         compensationJob.execute();
         assertThat(count("SELECT COUNT(*) FROM delivery_task WHERE campaign_id=?", campaign)).isEqualTo(1);
-        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+        campaignConfigs.setCampaignStatus(campaign, CampaignStatus.PAUSED);
     }
 
     /**
@@ -1484,10 +1499,7 @@ class MarketingClickPipelineIT {
         long user = 19_000_000 + campaign;
         LocalDateTime time = LocalDateTime.now().withNano(0);
         String eventId = user + "-exhaust";
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,event_types,channel,message_template,status) "
-                + "VALUES (?,?,'EVENT','CONTENT_VIEW','IN_APP','测试优惠','ACTIVE')", campaign, "PF_REVIEW_EXHAUST_" + campaign);
-        jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
-                + "VALUES (?,'category','EVENT','{\"propertyKey\":\"category\",\"propertyValue\":\"review\"}')", campaign);
+        createViewCampaign(campaign, "PF_REVIEW_EXHAUST_" + campaign, "测试优惠", "review");
         fact(user, "exhaust", "CONTENT_VIEW", time, Map.of("category", "review"));
         jdbc.update("INSERT INTO data_compensation_task(event_id,status,retry_count,next_retry_at) "
                 + "VALUES (?,'PENDING',4,NOW()-INTERVAL 1 SECOND)", eventId);
@@ -1508,7 +1520,7 @@ class MarketingClickPipelineIT {
                 .isNull();
         assertThat(jdbc.queryForObject("SELECT last_error FROM data_compensation_task WHERE event_id=?", String.class, eventId))
                 .isNotBlank();
-        jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+        campaignConfigs.setCampaignStatus(campaign, CampaignStatus.PAUSED);
     }
 
     /**

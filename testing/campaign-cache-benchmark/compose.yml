@@ -1,0 +1,81 @@
+x-app: &app
+  image: ${PHASE24_JAVA_IMAGE:-eclipse-temurin:17-jre-jammy}
+  cpus: 3
+  mem_limit: 1280m
+  entrypoint:
+    - java
+    - -Xms256m
+    - -Xmx768m
+    - -XX:ActiveProcessorCount=3
+    - -Duser.timezone=Asia/Shanghai
+    - -Dloader.path=/bench/classes
+    - -Dloader.main=phase24.BenchMain
+    - -cp
+    - /bench/app.jar
+    - org.springframework.boot.loader.launch.PropertiesLauncher
+  volumes:
+    - type: bind
+      source: ${PHASE24_JAR:?compile the application before running the suite}
+      target: /bench/app.jar
+      read_only: true
+      bind: { create_host_path: false }
+    - type: bind
+      source: ${PHASE24_CLASSES:?compile the benchmark before running the suite}
+      target: /bench/classes
+      read_only: true
+      bind: { create_host_path: false }
+  environment:
+    SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/pulseflow_test?serverTimezone=Asia/Shanghai&characterEncoding=UTF-8"
+    SPRING_DATASOURCE_USERNAME: test
+    SPRING_DATASOURCE_PASSWORD: test
+    SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: 20
+    SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE: 5
+    SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT: 30000
+    SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    SPRING_REDIS_HOST: redis
+    SPRING_DATA_REDIS_HOST: redis
+    PULSEFLOW_CAMPAIGN_LOCAL_TTL: ${PHASE24_LOCAL_TTL:-5s}
+    PULSEFLOW_EVENTS_TRUSTED_SOURCE_TOKEN: ${PHASE24_TOKEN:?the suite generates an isolated token}
+    PULSEFLOW_LOCAL_AUTH_ENABLED: "false"
+    PULSEFLOW_AGENT_SERVICE_URL: ""
+    PULSEFLOW_AGENT_INTERNAL_TOKEN: ""
+    PULSEFLOW_OTEL_DISABLED: "true"
+    XXL_JOB_ADMIN_ADDRESSES: ""
+    XXL_JOB_EXECUTOR_LOGPATH: /tmp/pulseflow-xxl
+    LOGGING_LEVEL_ROOT: WARN
+    LOGGING_LEVEL_COM_PULSEFLOW: WARN
+    LOGGING_LEVEL_COM_PULSEFLOW_MAPPER: WARN
+    LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_KAFKA: WARN
+    PHASE24_CONSUME: ${PHASE24_CONSUME:-false}
+  depends_on:
+    mysql: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    kafka: { condition: service_healthy }
+
+services:
+  mysql:
+    ports: !override ["127.0.0.1:24306:3306"]
+    cpus: 3
+    mem_limit: 1280m
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql --protocol=TCP -h127.0.0.1 -u$$MYSQL_USER -D$$MYSQL_DATABASE -e 'SELECT 1'"]
+      interval: 2s
+  redis:
+    ports: !override ["127.0.0.1:26479:6379"]
+    volumes: !reset []
+    tmpfs: [/data]
+    cpus: 1
+    mem_limit: 384m
+  kafka:
+    ports: !override ["127.0.0.1:29192:19092"]
+    cpus: 2
+    mem_limit: 1280m
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:29192
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+  phase-app:
+    <<: *app
+    ports: ["127.0.0.1:28480:8080"]
+  phase-peer:
+    <<: *app
+    ports: ["127.0.0.1:28481:8080"]

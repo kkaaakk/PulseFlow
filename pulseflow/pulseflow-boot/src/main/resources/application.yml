@@ -127,3 +127,5 @@ pulseflow:
     admin-name: ${PULSEFLOW_ADMIN_NAME:Administrator}
   campaign:
     draft-ttl-hours: 24
+    local-max-size: ${PULSEFLOW_CAMPAIGN_LOCAL_MAX_SIZE:100}
+    local-ttl: ${PULSEFLOW_CAMPAIGN_LOCAL_TTL:5s}
