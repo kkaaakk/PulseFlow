@@ -63,7 +63,7 @@
 
 ### 功能回归
 
-本地 `mvn -B clean verify` 在未设置 `PULSEFLOW_TEST_DOCKER` 时通过 167 项单元测试，失败 0、跳过 0；79 项 Docker 集成测试按环境开关跳过，1 项不依赖 Docker 的迁移用例执行通过。GitHub Actions 以 `PULSEFLOW_TEST_DOCKER=true` 运行完整 80 项集成测试，结果随 PR 检查项记录。
+本地 `mvn -B clean verify` 在未设置 `PULSEFLOW_TEST_DOCKER` 时通过 167 项单元测试，失败 0、跳过 0；79 项 Docker 集成测试按环境开关跳过，1 项不依赖 Docker 的启动用例执行通过。GitHub Actions 以 `PULSEFLOW_TEST_DOCKER=true` 运行同一命令，通过 167 项单元测试与 94 项真实依赖集成测试，零失败、零跳过。
 
 最终方案覆盖缓存命中与未命中、空集合缓存、TTL 到期回源、同 Key 并发合并、防御性拷贝、活动自然到期、活动及规则写入失效、事务回滚不失效、双实例 Pub/Sub、广播失败 TTL 兜底、并发旧值回填的有限陈旧窗口、MySQL 异常传播，以及 4、20、32 线程下完整决策的连接归还、无嵌套借用、无超时与任务幂等。测试数量比 02.4 少，差异来自五种模式的参数化对照分支被删除，最终方案的覆盖没有降低。
 
