@@ -1,18 +1,18 @@
 # Phase 02.4 营销配置性能实验
 
-从仓库根目录运行。需要 Java 17、Maven、Python 3.11、JMeter 5.6.3 和 Docker Compose。Compose 需支持 `!reset` 和 `!override`。使用现有测试 Compose 的 MySQL 8.0、Redis 7.2 和 Kafka 3.7 镜像。`--image` 指定本地已准备好的 Java 17 运行镜像。
+从仓库根目录运行。需要 Java 17、Maven、Python 3.11、JMeter 5.6.3 和 Docker Compose。Compose 需支持 `!reset` 和 `!override`。实验使用本地镜像。首次复现时可先拉取 `mysql:8.0`、`redis:7.2-alpine`、`apache/kafka:3.7.0` 和 `eclipse-temurin:17-jre-jammy`，或通过 `--image` 使用本地已有的 Java 17 运行镜像。
 
 ```powershell
-$out = 'testing/reports/campaign-phase-024'
+$out = 'testing/reports/campaign-phase-024-rerun'
 $tools = 'testing/reports/campaign-phase-024-tools'
 .\testing\campaign-cache-benchmark\build.ps1 -Output "$tools/build"
 python -m pip install -r testing/campaign-cache-benchmark/requirements.txt --target "$tools/pydeps"
 $env:PYTHONPATH = (Resolve-Path "$tools/pydeps").Path
 $driver = 'testing/campaign-cache-benchmark/suite.py'
-$common = @('--build', "$tools/build", '--image', 'pulseflow-test-java:latest')
-python -u $driver java --project pf-phase24-java --out "$out/java" @common
-python -u $driver jmeter --project pf-phase24-jmeter --out "$out/jmeter" --jmeter-home 'C:/develop/apache-jmeter-5.6.3' @common
-python -u $driver multi --project pf-phase24-multi --out "$out/multi" @common
+$common = @('--build', "$tools/build", '--image', 'eclipse-temurin:17-jre-jammy')
+python -u $driver java --project pf-phase24-rerun-java --out "$out/java" @common
+python -u $driver jmeter --project pf-phase24-rerun-jmeter --out "$out/jmeter" --jmeter-home 'C:/develop/apache-jmeter-5.6.3' @common
+python -u $driver multi --project pf-phase24-rerun-multi --out "$out/multi" @common
 ```
 
 各阶段串行执行。脚本使用回环端口 `24306`、`26479`、`29192`、`28480` 和 `28481`，检查 MySQL 和 Redis 服务身份。每次使用新目录及新 Compose 项目。切换模式前移除上一组应用，为下一组重建独立的 Redis 进程与 tmpfs。阶段结束后，脚本移除当次项目自建的容器、网络和卷。逐轮结果、执行日志、采样与报告保留在 `--out`。

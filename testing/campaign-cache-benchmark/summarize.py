@@ -20,6 +20,13 @@ def read(path):
         return [json.loads(line) for line in stream]
 
 
+def environment(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    background = data.pop("background_docker_before")
+    data["background_docker_cpu_and_memory_before"] = [line.split(maxsplit=1)[1] for line in background.splitlines()]
+    return data
+
+
 def flatten(phase, row, source):
     result = {key: row[key] for key in ("scenario", "mode", "repeat", "ok")}
     result["source"] = source.name + "/" + row.get("files", "rounds.jsonl")
@@ -110,7 +117,7 @@ def write_csv(path, rows):
     rows = list(rows)
     columns = list(dict.fromkeys(key for row in rows for key in row))
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
-        output = csv.DictWriter(stream, fieldnames=columns)
+        output = csv.DictWriter(stream, fieldnames=columns, lineterminator="\n")
         output.writeheader()
         for row in rows:
             output.writerow({key: json.dumps(val, ensure_ascii=False, separators=(",", ":")) if isinstance(val, dict) else val
@@ -119,7 +126,8 @@ def write_csv(path, rows):
 
 def fmt(value, rate=False):
     if rate:
-        return f"{value:.2%}"
+        precision = 5 if 0.9999 < value < 1 else 2
+        return f"{value:.{precision}%}"
     return f"{value:,.4f}".rstrip("0").rstrip(".") if value else "0"
 
 
@@ -156,11 +164,17 @@ def tables(destination, groups):
                                      ("periodic", "candidate", "Java 周期性过期 · 候选 TTL")):
         matching = sorted((r for r in rows if r["scenario"] == scenario and r["ttl"] == profile), key=sort)
         table(lines, title, matching, {"candidates": "候选", "mixed": "窗口", "threads": "线程", "mode": "模式"}, config)
-    table(lines, "JMeter 正式轮次", sorted((r for r in groups["jmeter"] if r["scenario"] == "formal"),
-                                           key=lambda r: (r["threads"], MODES.index(r["mode"]))),
+    formal = sorted((r for r in groups["jmeter"] if r["scenario"] == "formal"),
+                    key=lambda r: (r["threads"], MODES.index(r["mode"])))
+    table(lines, "JMeter 正式轮次", formal,
           {"threads": "线程", "mode": "模式"}, {"http_qps": "HTTP QPS", "http_p95_ms": "HTTP P95 ms",
            "decision_p95_ms": "决策 P95 ms", "kafka_tps": "Kafka TPS", "raw_kafka_drain_ms": "原始 Kafka 排空 ms",
            "business_drain_ms": "完整排空 ms", "peak_raw_lag": "采样峰值 Lag", "sql": "配置 SQL", "http_error_rate": "HTTP 错误率"})
+    table(lines, "JMeter 决策分位与业务验收", formal, {"threads": "线程", "mode": "模式"},
+          {"decision_p50_ms": "决策 P50 ms", "decision_p99_ms": "决策 P99 ms",
+           "delivery_kafka_drain_ms": "触达 Kafka 排空 ms", "business_success_rate": "业务成功率",
+           "redis_reads": "Redis 配置读", "redis_total_commands": "Redis 总命令", "hikari_active_peak_observed": "活跃连接峰值",
+           "hikari_pending_peak_observed": "等待连接线程峰值", "hikari_timeouts": "连接超时"})
     for scenario, title in (("steady", "双实例稳定读取"), ("simultaneous-cold", "双实例同时冷读"),
                             ("process-restart", "单实例进程重启"), ("writer-invalidation", "配置提交与失效")):
         matching = sorted((r for r in groups["multi"] if r["scenario"] == scenario),
@@ -169,7 +183,7 @@ def tables(destination, groups):
               {"tps": "读取 TPS", "p95_ms": "P95 ms", "sql": "MySQL 配置查询", "redis_reads": "Redis 配置读",
                "caffeine_hit_rate": "L1 命中率", "redis_hit_rate": "Redis 命中率", "startup_ms": "启动 ms",
                "recovery_ms": "失效后恢复 ms"})
-    (destination / "tables.md").write_text("\n".join(lines), encoding="utf-8")
+    (destination / "tables.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
 def representative(destination, sources, raw_rows):
@@ -181,7 +195,7 @@ def representative(destination, sources, raw_rows):
                     continue
                 if phase == "java" and row["candidates"] == 10 and not row["mixed"] and row["threads"] == 16:
                     picked.append(row)
-                elif phase == "multi" and row["mode"] == "MULTI_LEVEL":
+                elif phase == "multi":
                     picked.append(row)
                 elif phase == "jmeter" and row["scenario"] == "formal" and row["threads"] == 100:
                     folder = source / row["files"]
@@ -192,6 +206,8 @@ def representative(destination, sources, raw_rows):
         for phase, paths in sources.items():
             for path in paths:
                 archive.write(path / "switches.jsonl", f"{phase}/{path.name}-switches.jsonl")
+                if phase in ("java", "multi"):
+                    archive.write(path / "signatures.jsonl", f"{phase}/{path.name}-signatures.jsonl")
 
 
 def main():
@@ -205,14 +221,14 @@ def main():
     sources = {phase: getattr(args, phase) for phase in ("java", "jmeter", "multi")}
     environments, groups, raw_rows = {}, {}, {}
     for phase, paths in sources.items():
-        environments[phase] = {p.name: json.loads((p / "environment.json").read_text(encoding="utf-8")) for p in paths}
+        environments[phase] = {p.name: environment(p / "environment.json") for p in paths}
         raw_rows[phase] = [(p, row) for p in paths for row in read(p / "rounds.jsonl")]
         rows = [flatten(phase, row, p) for p, row in raw_rows[phase]]
         write_csv(args.out / f"{phase}-rounds.csv", rows)
         groups[phase] = grouped(rows, phase)
     environments["jmeter_tool"] = {p.name: json.loads((p / "jmeter.json").read_text(encoding="utf-8")) for p in args.jmeter}
     for name, data in (("summary.json", groups), ("environment.json", environments)):
-        (args.out / name).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (args.out / name).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     write_csv(args.out / "improvements.csv", comparisons(groups))
     tables(args.out, groups)
     representative(args.out, sources, raw_rows)

@@ -1,0 +1,177 @@
+{
+  "java": {
+    "java-hot": {
+      "started_utc": "2026-12-14T14:59:54.744816+00:00",
+      "project": "pf-phase24-java-hot",
+      "git_head": "05e51a10484fd4da18a9042a61cd44d1533fd71e",
+      "business_source_status": "",
+      "jar_sha256": "d1e573c4cdd42fb6a6cb3e506c3bac1e2ddc636aaf2e860f33ec86278c7bd564",
+      "java_harness_sha256": {
+        "BenchMain.java": "274fb9548813b9f61fc8884845f705e5cf35243ee93cd2170bf654f2441df442",
+        "CampaignRead.java": "d4f31d868e235d3833b2c4a968ab2b60173387cc915fb04e2e67ba61df902d69"
+      },
+      "host": {
+        "os": "Windows-10-10.0.26300-SP0",
+        "cpu": "AMD Ryzen 7 8845H w/ Radeon 780M Graphics",
+        "logical_cpus": 16,
+        "physical_cores": 8,
+        "ram_bytes": 16421982208
+      },
+      "docker": "29.9.2 Docker Desktop CPUs=16 bytes=7950495744 Kernel=6.6.87.2-microsoft-standard-WSL2",
+      "compose": "Docker Compose version v5.6.1",
+      "mysql": [
+        "8.0.46",
+        "REPEATABLE-READ",
+        1,
+        1
+      ],
+      "redis": "7.2.16",
+      "python": "3.11.9",
+      "kafka": "3.7.0",
+      "containers": [
+        "/pf-phase24-java-hot-kafka-1 ea5114bd4135573dfa27263a6660e28cbfefcc0c5567d5da539ec329be1adc3e sha256:41c20d65b0a2180b9deca056d47540771752e69fe9225d5748dd65a25a9675d7 cpu=2000000000 mem=1342177280",
+        "/pf-phase24-java-hot-mysql-1 f4909d2d4c60a6c7e7de7868224117c8fe54f1506c5e5c79decd2c463ef91c59 sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b cpu=3000000000 mem=1342177280",
+        "/pf-phase24-java-hot-redis-1 6b9997d83c575679047a7c215fc69576f18d7dca801087fbc668ecd817bf983c sha256:ccd6aa8d45ff3f033d6fa15b8cc1a50579f65c89f38cf9bb607a954c4f2128ed cpu=1000000000 mem=402653184"
+      ],
+      "background_docker_cpu_and_memory_before": [
+        "0.60% 424.1MiB / 7.404GiB",
+        "0.62% 425MiB / 7.404GiB",
+        "4.95% 440.1MiB / 7.404GiB",
+        "4.89% 427.9MiB / 7.404GiB"
+      ]
+    },
+    "java-ttl": {
+      "started_utc": "2026-12-15T00:15:56.562645+00:00",
+      "project": "pf-phase24-java-ttl",
+      "git_head": "05e51a10484fd4da18a9042a61cd44d1533fd71e",
+      "business_source_status": "",
+      "jar_sha256": "d1e573c4cdd42fb6a6cb3e506c3bac1e2ddc636aaf2e860f33ec86278c7bd564",
+      "java_harness_sha256": {
+        "BenchMain.java": "274fb9548813b9f61fc8884845f705e5cf35243ee93cd2170bf654f2441df442",
+        "CampaignRead.java": "d4f31d868e235d3833b2c4a968ab2b60173387cc915fb04e2e67ba61df902d69"
+      },
+      "host": {
+        "os": "Windows-10-10.0.26300-SP0",
+        "cpu": "AMD Ryzen 7 8845H w/ Radeon 780M Graphics",
+        "logical_cpus": 16,
+        "physical_cores": 8,
+        "ram_bytes": 16421982208
+      },
+      "docker": "29.9.2 Docker Desktop CPUs=16 bytes=7950495744 Kernel=6.6.87.2-microsoft-standard-WSL2",
+      "compose": "Docker Compose version v5.6.1",
+      "mysql": [
+        "8.0.46",
+        "REPEATABLE-READ",
+        1,
+        1
+      ],
+      "redis": "7.2.16",
+      "python": "3.11.9",
+      "kafka": "3.7.0",
+      "containers": [
+        "/pf-phase24-java-ttl-kafka-1 9c20eece2d13b18a34615c075eaba42e1eee1ee5339c0251315684be24dee8d9 sha256:41c20d65b0a2180b9deca056d47540771752e69fe9225d5748dd65a25a9675d7 cpu=2000000000 mem=1342177280",
+        "/pf-phase24-java-ttl-mysql-1 fd516741f3c160a78f83c8e46af0760b64a229a8a2f3cade3f92dd5a850a84af sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b cpu=3000000000 mem=1342177280",
+        "/pf-phase24-java-ttl-redis-1 b07ac201232a384e0755735829fbf96501781cb299bfcdf47c21cc2188be6f65 sha256:ccd6aa8d45ff3f033d6fa15b8cc1a50579f65c89f38cf9bb607a954c4f2128ed cpu=1000000000 mem=402653184"
+      ],
+      "background_docker_cpu_and_memory_before": [
+        "4.63% 426.3MiB / 7.404GiB",
+        "5.17% 440.4MiB / 7.404GiB",
+        "0.53% 437.4MiB / 7.404GiB",
+        "5.02% 434.7MiB / 7.404GiB"
+      ]
+    }
+  },
+  "jmeter": {
+    "jmeter": {
+      "started_utc": "2026-12-14T15:11:11.969290+00:00",
+      "project": "pf-phase24-jmeter",
+      "git_head": "05e51a10484fd4da18a9042a61cd44d1533fd71e",
+      "business_source_status": "",
+      "jar_sha256": "d1e573c4cdd42fb6a6cb3e506c3bac1e2ddc636aaf2e860f33ec86278c7bd564",
+      "java_harness_sha256": {
+        "BenchMain.java": "274fb9548813b9f61fc8884845f705e5cf35243ee93cd2170bf654f2441df442",
+        "CampaignRead.java": "d4f31d868e235d3833b2c4a968ab2b60173387cc915fb04e2e67ba61df902d69"
+      },
+      "host": {
+        "os": "Windows-10-10.0.26300-SP0",
+        "cpu": "AMD Ryzen 7 8845H w/ Radeon 780M Graphics",
+        "logical_cpus": 16,
+        "physical_cores": 8,
+        "ram_bytes": 16421982208
+      },
+      "docker": "29.9.2 Docker Desktop CPUs=16 bytes=7950495744 Kernel=6.6.87.2-microsoft-standard-WSL2",
+      "compose": "Docker Compose version v5.6.1",
+      "mysql": [
+        "8.0.46",
+        "REPEATABLE-READ",
+        1,
+        1
+      ],
+      "redis": "7.2.16",
+      "python": "3.11.9",
+      "kafka": "3.7.0",
+      "containers": [
+        "/pf-phase24-jmeter-kafka-1 198e538e5c42a7199e7d1e535ec9a8a395350bf1495eaad4424b81546a55e4fa sha256:41c20d65b0a2180b9deca056d47540771752e69fe9225d5748dd65a25a9675d7 cpu=2000000000 mem=1342177280",
+        "/pf-phase24-jmeter-mysql-1 1f3d72c07dcb89368bc2ae2dcab9abe2000b5a8b5a0426c2c01b0918eaa174a4 sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b cpu=3000000000 mem=1342177280",
+        "/pf-phase24-jmeter-redis-1 62ea31e0b9b6ee35dd438321d7e6c2badcaa54be70f6a70d4dd7efbee26df307 sha256:ccd6aa8d45ff3f033d6fa15b8cc1a50579f65c89f38cf9bb607a954c4f2128ed cpu=1000000000 mem=402653184"
+      ],
+      "background_docker_cpu_and_memory_before": [
+        "0.53% 424.2MiB / 7.404GiB",
+        "0.58% 424.8MiB / 7.404GiB",
+        "0.58% 440.1MiB / 7.404GiB",
+        "0.58% 427.8MiB / 7.404GiB"
+      ]
+    }
+  },
+  "multi": {
+    "multi-rerun": {
+      "started_utc": "2026-12-15T00:01:59.859001+00:00",
+      "project": "pf-phase24-multi-rerun",
+      "git_head": "05e51a10484fd4da18a9042a61cd44d1533fd71e",
+      "business_source_status": "",
+      "jar_sha256": "d1e573c4cdd42fb6a6cb3e506c3bac1e2ddc636aaf2e860f33ec86278c7bd564",
+      "java_harness_sha256": {
+        "BenchMain.java": "274fb9548813b9f61fc8884845f705e5cf35243ee93cd2170bf654f2441df442",
+        "CampaignRead.java": "d4f31d868e235d3833b2c4a968ab2b60173387cc915fb04e2e67ba61df902d69"
+      },
+      "host": {
+        "os": "Windows-10-10.0.26300-SP0",
+        "cpu": "AMD Ryzen 7 8845H w/ Radeon 780M Graphics",
+        "logical_cpus": 16,
+        "physical_cores": 8,
+        "ram_bytes": 16421982208
+      },
+      "docker": "29.9.2 Docker Desktop CPUs=16 bytes=7950495744 Kernel=6.6.87.2-microsoft-standard-WSL2",
+      "compose": "Docker Compose version v5.6.1",
+      "mysql": [
+        "8.0.46",
+        "REPEATABLE-READ",
+        1,
+        1
+      ],
+      "redis": "7.2.16",
+      "python": "3.11.9",
+      "kafka": "3.7.0",
+      "containers": [
+        "/pf-phase24-multi-rerun-kafka-1 d2ea2f816bd929ba94e8c9405652f169911a7f594fe40c663686b3cbdb45a064 sha256:41c20d65b0a2180b9deca056d47540771752e69fe9225d5748dd65a25a9675d7 cpu=2000000000 mem=1342177280",
+        "/pf-phase24-multi-rerun-mysql-1 810a48d5078b34ef207439af83757d29f22e0e13ca094f620dbf3429d475c6b9 sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b cpu=3000000000 mem=1342177280",
+        "/pf-phase24-multi-rerun-redis-1 e639c3844638797d45593102243654a042853031fd33ff3d165602a4c8597705 sha256:ccd6aa8d45ff3f033d6fa15b8cc1a50579f65c89f38cf9bb607a954c4f2128ed cpu=1000000000 mem=402653184"
+      ],
+      "background_docker_cpu_and_memory_before": [
+        "0.64% 426.2MiB / 7.404GiB",
+        "5.00% 439.7MiB / 7.404GiB",
+        "5.09% 437.4MiB / 7.404GiB",
+        "0.61% 434.3MiB / 7.404GiB"
+      ]
+    }
+  },
+  "jmeter_tool": {
+    "jmeter": {
+      "version": "WARN StatusConsoleListener The use of package scanning to locate plugins is deprecated and will be removed in a future release\nWARN StatusConsoleListener The use of package scanning to locate plugins is deprecated and will be removed in a future release\nWARN StatusConsoleListener The use of package scanning to locate plugins is deprecated and will be removed in a future release\nWARN StatusConsoleListener The use of package scanning to locate plugins is deprecated and will be removed in a future release\n    _    ____   _    ____ _   _ _____       _ __  __ _____ _____ _____ ____\n   / \\  |  _ \\ / \\  / ___| | | | ____|     | |  \\/  | ____|_   _| ____|  _ \\\n  / _ \\ | |_) / _ \\| |   | |_| |  _|    _  | | |\\/| |  _|   | | |  _| | |_) |\n / ___ \\|  __/ ___ \\ |___|  _  | |___  | |_| | |  | | |___  | | | |___|  _ <\n/_/   \\_\\_| /_/   \\_\\____|_| |_|_____|  \\___/|_|  |_|_____| |_| |_____|_| \\_\\ 5.6.3\n\nCopyright (c) 1999-2024 The Apache Software Foundation",
+      "java": "openjdk version \"17.0.2\" 2022-01-18\nOpenJDK Runtime Environment (build 17.0.2+8-86)\nOpenJDK 64-Bit Server VM (build 17.0.2+8-86, mixed mode, sharing)",
+      "binary_sha256": "9c18010142b88cba2659a8471be414b34dd993e181bb10d6218fbab3e7b8712b",
+      "raw_topic_timestamp_type": "LogAppendTime",
+      "poll_seconds": 0.25
+    }
+  }
+}
