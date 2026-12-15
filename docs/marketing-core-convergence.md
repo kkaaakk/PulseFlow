@@ -112,9 +112,17 @@ Redis 读取异常时可整批回源。同步失败记录起始用户、数量�
 
 ### EVENT
 
-`POST /api/events` → Kafka → `EventPersistenceService.persist` 提交原始事实、小时桶及关联义务 → `DecisionEngine.evaluate` 匹配活动、当前事件属性及适用的标签规则 → 触达资格 → `DeliveryService.createDeliveryTask`。发送去重键包含活动、用户和事件。
+`POST /api/events` → Kafka → `EventPersistenceService.persist` 提交原始事实、小时桶及关联义务 → `DecisionEngine.evaluate`。决策先在事务外读取 EVENT 和所需的 DELAYED 配置，再使用 `TransactionTemplate` 执行有效时间、规则和触达资格检查，写入即时任务及安排延迟营销。决策事务提交并归还连接后，发布器向 Kafka 投递并更新发布回执。发送去重键包含活动、用户和事件。
 
 决策异常写入 `data_compensation_task`，监听器正常返回并提交 offset，由 `compensationJob` 从 `user_event` 读取规范事件后只重放决策。重放时事件、指标、点击、触达任务与延迟任务全部幂等，因此不会重复累计或重复触达；持续失败的决策也不会阻塞 Kafka 分区。
+
+### 营销配置缓存
+
+各 Java 实例保有独立的 Caffeine 缓存，缓存 Key 由触发类型与事件类型组成。EVENT 未命中时通过 MyBatis `LEFT JOIN` 从 MySQL 取活动和启用规则。DELAYED 读取活动基础配置，SCHEDULED 仍按活动独立查询规则。Caffeine 的 `cache.get(key, mappingFunction)` 合并同实例同 Key 的并发回源，成功的空结果也可缓存。调用方取得活动和规则的防御性拷贝，MySQL 查询异常向决策链路传播。
+
+默认最大容量为 100 个 Key，由 `PULSEFLOW_CAMPAIGN_LOCAL_MAX_SIZE` 配置。`PULSEFLOW_CAMPAIGN_LOCAL_TTL` 默认 5 秒，从开始回源计时，命中读取沿用原期限。活动起止时间在决策时重新检查。
+
+通过 `CampaignConfigWriter` 生效的活动或规则变更在 MySQL 提交后触发 Spring `AFTER_COMMIT`，清空当前实例缓存并发布到 `campaign:config-invalidation`。其他实例订阅后清空自己的缓存。Redis 在营销配置读写链路中仅提供失效广播，配置快照存在各 JVM。广播失败、通知丢失或失效与旧快照加载交错时，由原期限兜底。配置缓存提供最终一致性，暂停提交时仍可能有决策已取得旧快照并继续执行。直连 MySQL 的运维修改需要显式失效，或等待本地 TTL。
 
 ### SCHEDULED
 

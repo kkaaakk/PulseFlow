@@ -302,7 +302,7 @@ def round_run(stack, admin, engine, run_key, mode, threads, count, repeat, scena
         raise RuntimeError(f"End-to-end validation failed: {validation['checks']} JMeter exit={returncode}; see {directory}")
 
 
-def execute(stack):
+def prepare(stack):
     args = stack.args
     engine = jmeter_bin(args.jmeter_home)
     version = stack.command(engine + ["--version"])
@@ -314,15 +314,24 @@ def execute(stack):
                                               config={"message.timestamp.type": "LogAppendTime"})],
                                      request_timeout=15).values():
         future.result(16)
-    run_key = secrets.token_hex(4)
-    for mode in args.modes:
+    return admin, engine, secrets.token_hex(4)
+
+
+def run_campaign_load(stack, admin, engine, run_key, mode):
+    args = stack.args
+    with connect_db() as db:
+        seed(db, 10)
+    round_run(stack, admin, engine, run_key, mode, 5, 100, 1, "smoke")
+    if args.smoke:
+        return
+    round_run(stack, admin, engine, run_key, mode, 10, 400, 1, "pilot")
+    for repeat in range(1, args.repeats + 1):
+        for threads in args.threads:
+            round_run(stack, admin, engine, run_key, mode, threads, args.requests, repeat, "formal")
+
+
+def execute(stack):
+    admin, engine, run_key = prepare(stack)
+    for mode in stack.args.modes:
         stack.switch(mode, "candidate", consumers=True)
-        with connect_db() as db:
-            seed(db, 10)
-        round_run(stack, admin, engine, run_key, mode, 5, 100, 1, "smoke")
-        if args.smoke:
-            continue
-        round_run(stack, admin, engine, run_key, mode, 10, 400, 1, "pilot")
-        for repeat in range(1, args.repeats + 1):
-            for threads in args.threads:
-                round_run(stack, admin, engine, run_key, mode, threads, args.requests, repeat, "formal")
+        run_campaign_load(stack, admin, engine, run_key, mode)

@@ -1,6 +1,6 @@
 # JMeter 营销事件链路
 
-正式运行由 [Phase 02.4 套件](../campaign-cache-benchmark/README.md) 编排。使用的真实接口为 `POST /api/events`，测试服务和 JMeter 共用本次生成的 `X-PulseFlow-Event-Token`。JMX 校验 HTTP 200、响应中的业务码 200、`accepted` 和事件 ID。CSV 仅包含合成事件与 ID。
+通过 [最终方案复测或历史实验入口](../campaign-cache-benchmark/README.md) 编排。真实接口为 `POST /api/events`，测试服务和 JMeter 共用本次生成的 `X-PulseFlow-Event-Token`。JMX 校验 HTTP 200、响应中的业务码 200、`accepted` 和事件 ID。CSV 仅包含合成事件与 ID。
 
 已启动隔离服务时，也可直接运行 CLI。确保 `--requests` 和 `-Jrequests` 相同，使用新 CSV、JTL 和报告目录。`local.properties` 中的 `sourceToken` 应与该实验服务的值相同。
 

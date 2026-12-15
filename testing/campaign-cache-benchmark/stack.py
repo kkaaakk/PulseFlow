@@ -87,8 +87,8 @@ class Stack:
         self.args = args
         self.out = args.out.resolve()
         self.out.mkdir(parents=True, exist_ok=False)
-        if not re.fullmatch(r"pf-phase24-[a-z0-9-]+", args.project):
-            raise ValueError("Use a fresh Compose project beginning with pf-phase24-")
+        if not re.fullmatch(r"pf-phase(?:24|25)-[a-z0-9-]+", args.project):
+            raise ValueError("Use a fresh Compose project beginning with pf-phase24- or pf-phase25-")
         self.docker = ["docker", "--context", args.context]
         self.compose = self.docker + ["compose", "--env-file", str(HERE.parent / "metrics-benchmark/isolated.env.example"),
             "-p", args.project, "-f", str(HERE.parent / "docker-compose.test.yml"), "-f", str(HERE / "compose.yml")]

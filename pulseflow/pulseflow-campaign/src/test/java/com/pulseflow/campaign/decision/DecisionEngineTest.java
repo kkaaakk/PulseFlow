@@ -2,7 +2,6 @@ package com.pulseflow.campaign.decision;
 
 import com.pulseflow.campaign.config.CampaignConfig;
 import com.pulseflow.campaign.config.CampaignConfigMetrics;
-import com.pulseflow.campaign.config.CampaignConfigProperties;
 import com.pulseflow.campaign.config.CampaignConfigService;
 import com.pulseflow.campaign.delay.DelayedTaskManager;
 import com.pulseflow.campaign.delivery.DeliveryService;
@@ -24,7 +23,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.math.BigDecimal;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -57,12 +55,9 @@ class DecisionEngineTest {
         deliveryService = mock(DeliveryService.class);
         delayedTaskManager = mock(DelayedTaskManager.class);
         userPreferenceService = mock(UserPreferenceService.class);
-        var properties = new CampaignConfigProperties(CampaignConfigProperties.Mode.ORIGINAL,
-                100, Duration.ofSeconds(5), Duration.ofSeconds(30));
-        var metrics = new CampaignConfigMetrics(new SimpleMeterRegistry(), properties);
+        var metrics = new CampaignConfigMetrics(new SimpleMeterRegistry());
         var transactions = mock(PlatformTransactionManager.class);
         when(transactions.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
-        when(campaignConfigs.usesOriginalQueries()).thenReturn(true);
         decisionEngine = new DecisionEngine(campaignConfigs, profileService, deliveryService, delayedTaskManager,
                 userPreferenceService, mock(UserEventMapper.class), metrics, transactions);
 
@@ -119,9 +114,8 @@ class DecisionEngineTest {
     }
 
     private void eventConfig(Campaign campaign, CampaignRule rule) {
-        var config = new CampaignConfig(campaign, List.of());
+        var config = new CampaignConfig(campaign, List.of(rule));
         when(campaignConfigs.eventCandidates(campaign.getEventTypes())).thenReturn(List.of(config));
-        when(campaignConfigs.eventRules(config)).thenReturn(List.of(rule));
     }
 
     /**

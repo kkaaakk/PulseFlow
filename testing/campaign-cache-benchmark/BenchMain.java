@@ -24,7 +24,6 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.listener.RecordInterceptor;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -147,7 +146,7 @@ public class BenchMain {
     @RequestMapping("/phase24")
     static final class Probe {
         private static final List<String> METERS = List.of("pulseflow.campaign.config.mysql.queries",
-                "pulseflow.campaign.config.redis.reads", "pulseflow.campaign.config.read", DECISION,
+                "pulseflow.campaign.config.read", DECISION,
                 "cache.gets", "cache.evictions", "hikaricp.connections.active", "hikaricp.connections.pending",
                 "hikaricp.connections.max", "hikaricp.connections.acquire", "hikaricp.connections.timeout");
 
@@ -159,9 +158,9 @@ public class BenchMain {
         private final AtomicBoolean ready = new AtomicBoolean();
         private final String process = UUID.randomUUID().toString();
 
-        Probe(CampaignConfigService service, PlatformTransactionManager transactions, ApplicationContext context,
+        Probe(CampaignConfigService service, ApplicationContext context,
               CampaignConfigWriter writer, CampaignConfigProperties config, MeterRegistry meters, ListenerTimes listener) {
-            this.reader = new CampaignRead(service, transactions, context);
+            this.reader = new CampaignRead(service, context);
             this.writer = writer;
             this.config = config;
             this.meters = meters;
@@ -188,9 +187,9 @@ public class BenchMain {
             var heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
             var gc = ManagementFactory.getGarbageCollectorMXBeans();
             var result = new LinkedHashMap<String, Object>();
-            result.put("mode", config.configMode());
+            result.put("implementation", "CAFFEINE");
+            result.put("local_max_size", config.localMaxSize());
             result.put("local_ttl_ms", config.localTtl().toMillis());
-            result.put("redis_ttl_ms", config.redisTtl().toMillis());
             result.put("process", process);
             result.put("ready", ready.get());
             result.put("meters", values);

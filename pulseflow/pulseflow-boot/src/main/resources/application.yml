@@ -127,10 +127,5 @@ pulseflow:
     admin-name: ${PULSEFLOW_ADMIN_NAME:Administrator}
   campaign:
     draft-ttl-hours: 24
-    # Set one mode for the whole business environment, including every config writer.
-    # Isolate Redis keys and the Pub/Sub topic for each experiment, for example with a dedicated Redis instance.
-    # To switch modes, stop old instances, clear only campaign:config:* keys, then start all instances in the new mode.
-    config-mode: ${PULSEFLOW_CAMPAIGN_CONFIG_MODE:ORIGINAL}
     local-max-size: ${PULSEFLOW_CAMPAIGN_LOCAL_MAX_SIZE:100}
     local-ttl: ${PULSEFLOW_CAMPAIGN_LOCAL_TTL:5s}
-    redis-ttl: ${PULSEFLOW_CAMPAIGN_REDIS_TTL:30s}

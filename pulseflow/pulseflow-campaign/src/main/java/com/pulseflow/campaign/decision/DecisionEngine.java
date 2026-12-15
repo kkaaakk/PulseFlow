@@ -34,7 +34,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 
 @Slf4j
 @Service
@@ -66,37 +65,29 @@ public class DecisionEngine {
                 || TransactionSynchronizationManager.isSynchronizationActive()) {
             throw new IllegalTransactionStateException("Event decision must start outside a transaction");
         }
-        List<DeliveryTask> committed = configMetrics.recordDecision(() -> decideInTransaction(eventMap));
+        List<DeliveryTask> committed = configMetrics.recordDecision(() -> decide(eventMap));
         if (!committed.isEmpty()) deliveryService.publishCommittedTasks(committed);
     }
 
-    private List<DeliveryTask> decideInTransaction(Map<String, Object> eventMap) {
+    private List<DeliveryTask> decide(Map<String, Object> eventMap) {
         String eventType = (String) eventMap.get("eventType");
         Long userId = toLong(eventMap.get("userId"));
         String eventId = (String) eventMap.get("eventId");
-        TransactionTemplate decision = new TransactionTemplate(transactions);
-        if (campaignConfigs.usesOriginalQueries()) {
-            return decision.execute(status -> evaluateEvent(eventMap, userId, eventId,
-                    campaignConfigs.eventCandidates(eventType), () -> delayedCandidates(eventType)));
-        }
-
         List<CampaignConfig> immediate = campaignConfigs.eventCandidates(eventType);
-        List<CampaignConfig> delayed = delayedCandidates(eventType);
-        return decision.execute(status -> evaluateEvent(eventMap, userId, eventId, immediate, () -> delayed));
-    }
-
-    private List<CampaignConfig> delayedCandidates(String eventType) {
-        return "ADD_CART".equals(eventType) ? campaignConfigs.delayedCandidates(eventType) : List.of();
+        List<CampaignConfig> delayed = "ADD_CART".equals(eventType)
+                ? campaignConfigs.delayedCandidates(eventType) : List.of();
+        return new TransactionTemplate(transactions)
+                .execute(status -> evaluateEvent(eventMap, userId, eventId, immediate, delayed));
     }
 
     private List<DeliveryTask> evaluateEvent(Map<String, Object> eventMap, Long userId, String eventId,
-                                             List<CampaignConfig> immediate, Supplier<List<CampaignConfig>> delayed) {
+                                             List<CampaignConfig> immediate, List<CampaignConfig> delayed) {
         List<DeliveryTask> inserted = new ArrayList<>();
         // ---- EVENT (immediate) campaigns ----
         for (CampaignConfig config : immediate) {
             Campaign campaign = config.campaign();
             if (!inActiveWindow(campaign)
-                    || !allRulesMatched(campaignConfigs.eventRules(config), userId, eventMap, null)
+                    || !allRulesMatched(config.rules(), userId, eventMap, null)
                     || !userPreferenceService.canDeliver(userId, campaign.getId(), campaign.getChannel())) {
                 continue;
             }
@@ -115,7 +106,7 @@ public class DecisionEngine {
         // ---- DELAYED campaigns (cart abandon) ----
         // Schedule a delayed task; actual delivery happens after delay_seconds
         // when DelayedTaskExecutor checks the condition (item still in cart).
-        for (CampaignConfig config : delayed.get()) {
+        for (CampaignConfig config : delayed) {
             Campaign campaign = config.campaign();
             if (!inActiveWindow(campaign)) continue;
 

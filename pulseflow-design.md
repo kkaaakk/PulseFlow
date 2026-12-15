@@ -96,11 +96,10 @@ EventConsumer 已提交事件
   ↓
 DecisionEngine.evaluate(event)
   ↓
-查找 ACTIVE + EVENT Campaign
+事务外读取 EVENT 与所需的 DELAYED 配置
+Caffeine 未命中时从 MySQL 加载，EVENT 使用 MyBatis LEFT JOIN
   ↓
-按 eventType 匹配
-  ↓
-加载 CampaignRule
+TransactionTemplate 开启决策事务并检查活动有效期
   ↓
 读取当前事件属性与仍适用的标签条件
   ↓
@@ -110,10 +109,14 @@ UserPreferenceService 快速预过滤
   ↓
 生成 dedup_key
   ↓
-DeliveryService.createDeliveryTask(...)
+DeliveryService.insertPendingEventTask(...)
+  ↓
+事务提交并归还连接 → Kafka 投递 → 更新发布回执
 ```
 
 预过滤包括免打扰、退订、已转化等不应该继续创建触达任务的场景。
+
+每实例使用 Caffeine Cache Aside 合并同 Key 加载。活动和规则提交后清理本地缓存，并用 Redis Pub/Sub 通知其他实例。 [配置与一致性边界](docs/marketing-core-convergence.md#营销配置缓存)
 
 ### 3.3.2 DELAYED：延迟触发
 

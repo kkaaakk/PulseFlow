@@ -1,43 +1,53 @@
-# Phase 02.4 营销配置性能实验
+# 营销配置缓存实验
 
-从仓库根目录运行。需要 Java 17、Maven、Python 3.11、JMeter 5.6.3 和 Docker Compose。Compose 需支持 `!reset` 和 `!override`。实验使用本地镜像。首次复现时可先拉取 `mysql:8.0`、`redis:7.2-alpine`、`apache/kafka:3.7.0` 和 `eclipse-temurin:17-jre-jammy`，或通过 `--image` 使用本地已有的 Java 17 运行镜像。
+需要 Java 17、Maven、Python 3.11、JMeter 5.6.3 和支持 `!reset`、`!override` 的 Docker Compose。本地镜像使用 `mysql:8.0`、`redis:7.2-alpine`、`apache/kafka:3.7.0` 和 Java 17 运行镜像。可通过 `--image` 指定实验环境已有的 Java 镜像。
 
-```powershell
-$out = 'testing/reports/campaign-phase-024-rerun'
-$tools = 'testing/reports/campaign-phase-024-tools'
-.\testing\campaign-cache-benchmark\build.ps1 -Output "$tools/build"
-python -m pip install -r testing/campaign-cache-benchmark/requirements.txt --target "$tools/pydeps"
-$env:PYTHONPATH = (Resolve-Path "$tools/pydeps").Path
-$driver = 'testing/campaign-cache-benchmark/suite.py'
-$common = @('--build', "$tools/build", '--image', 'eclipse-temurin:17-jre-jammy')
-python -u $driver java --project pf-phase24-rerun-java --out "$out/java" @common
-python -u $driver jmeter --project pf-phase24-rerun-jmeter --out "$out/jmeter" --jmeter-home 'C:/develop/apache-jmeter-5.6.3' @common
-python -u $driver multi --project pf-phase24-rerun-multi --out "$out/multi" @common
-```
+## Phase 02.5 最终方案复测
 
-各阶段串行执行。脚本使用回环端口 `24306`、`26479`、`29192`、`28480` 和 `28481`，检查 MySQL 和 Redis 服务身份。每次使用新目录及新 Compose 项目。切换模式前移除上一组应用，为下一组重建独立的 Redis 进程与 tmpfs。阶段结束后，脚本移除当次项目自建的容器、网络和卷。逐轮结果、执行日志、采样与报告保留在 `--out`。
-
-`build.ps1` 编译生产 JAR，再使用该 JAR 的真实依赖编译独立的 Java 实验入口。实验路由和 Kafka 监听测量仅存在于测试类目录，由实验 Compose 挂载并加载。
-
-## Java 与双实例
+从当前仓库根目录串行执行。`build.ps1` 构建生产 JAR，并用相同依赖编译单独挂载的 Java 测量入口。JMeter JMX、事件生成器、Kafka 与 MySQL 对账复用历史实验的实现。
 
 ```powershell
-python -u $driver java --smoke --project pf-phase24-smoke --out "$out/smoke" --modes ORIGINAL MULTI_LEVEL --threads 4 @common
-python -u $driver java --project pf-phase24-hot --out "$out/hot" --profiles hot --hot-seconds 30 @common
-python -u $driver java --project pf-phase24-ttl --out "$out/ttl" --profiles equal candidate @common
+$root = 'testing/reports/campaign-phase-025-rerun'
+.\testing\campaign-cache-benchmark\build.ps1 -Output "$root/build"
+python -m pip install -r testing/campaign-cache-benchmark/requirements.txt --target "$root/pydeps"
+$env:PYTHONPATH = (Resolve-Path "$root/pydeps").Path
+$driver = 'testing/campaign-cache-benchmark/retest.py'
+$common = @('--build', "$root/build", '--image', 'eclipse-temurin:17-jre-jammy')
+python -u $driver java --project pf-phase25-rerun-java --out "$root/java" @common
+python -u $driver jmeter --project pf-phase25-rerun-jmeter --out "$root/jmeter" --jmeter-home 'C:/develop/apache-jmeter-5.6.3' @common
 ```
 
-Java 读取端通过 `CampaignConfigService` 取得活动和规则，`ORIGINAL` 使用与决策相同的默认事务模板，在读规则之前检查活动窗口。`ADD_CART` 读取 EVENT 与 DELAYED。`signatures.jsonl` 记载对真实配置的规模、规则顺序和跨模式内容校验。规模夹具含 3、10、50 个候选活动。混合窗口夹具含未开始、已结束及无规则活动。每次加载后在计时前做等价性校验。`--hot-seconds` 控制理想热态每轮长度，默认 5 秒。正式运行预热 JVM 12 秒。热态每轮重新预热 Key，TTL 为 180 秒。冷态分别有 1 和 16 个线程同时首读。周期性过期使用统一的 5 秒 TTL 或 L1 5 秒、Redis 30 秒的候选参数，测量窗口为 16 或 66 秒。
+Java 用 10 个有效活动、每活动 3 条规则、16 线程，测量 5 轮 3 秒热态、3 轮并发首读及 3 轮 66 秒的 5 秒 TTL 持续读。JMeter 正式轮次在 100、200 线程下各执行 3 轮，保持 1,600 条事件、1 秒 Ramp-up 和 50 ms 请求间隔。每轮保留 `rounds.jsonl` 与原始采样。JMeter 还保留 JTL、HTML、broker 记录和业务验收结果。 [JMeter 参数与指标边界](../jmeter/README.md)
 
-双实例的两个真实 JVM 分享中间件。每实例默认 8 线程，同时开始读取。合并真实延迟直方图计算总体百分位。`process-restart` 记录真实 JVM 进程标识变化、启动时间、各时点 Redis 剩余 TTL 和首次加载。`writer-invalidation` 通过 `CampaignConfigWriter` 提交规则变更，再观察实际的 Redis Key、Pub/Sub 和两实例第一次读到新规则的时间。
+每次运行使用新目录和独立 Compose 项目，固定回环端口。编排核对 MySQL 与 Redis 服务身份，运行结束后移除本轮创建的项目资源，原始文件保存在 `--out`。
 
-`rounds.jsonl` 的 Java 延迟采用 `System.nanoTime()`，成功和失败分别保留三位有效数字的 HdrHistogram。冷读按每线程一次记录。`latency_windows` 在持续至少 12 秒的轮次给出每秒 P99 上界，使用每个二倍区间 16 个桶。TPS 为成功操作数除以最早开始到最后完成的测量时间。`samples` 约每秒采集 MySQL 配置计数、JVM、GC 和连接池。`cache` 记录 Micrometer 的 Mapper 调用、L1 命中、Redis 读取结果、Redis 命令计数差值中的配置回填 `SET`、`SETEX`、`PSETEX`。连接池峰值为采样观察值。`hikaricp.connections.acquire` 的计时包括每次申请连接的耗时。
+## Phase 02.4 五组历史对照
 
-## 汇总
+历史实验报告、完整矩阵、代表性原始数据及执行脚本固定在 `9e8cd68ebcc19b5e51c34f4a72298cae07784cda`。正式采集时的实验套件提交为 `05e51a10484fd4da18a9042a61cd44d1533fd71e`。 [历史实验与可执行命令](https://github.com/kkaaakk/PulseFlow/tree/9e8cd68ebcc19b5e51c34f4a72298cae07784cda/testing/campaign-cache-benchmark) · [历史报告与数据](../../docs/validation/campaign-config-cache-benchmark-phase-02.md)
+
+可用 Git 归档导出固定版本的业务源码与历史套件，继续用同一分支和工作区。历史编排的 `git_head` 字段读取承载目录的 Git HEAD，导出的业务源码版本以 `source-commit.txt` 为准。
 
 ```powershell
-python testing/campaign-cache-benchmark/summarize.py --java "$out/java" `
-  --jmeter "$out/jmeter" --multi "$out/multi" --out "$out/summary"
+$historical = '9e8cd68ebcc19b5e51c34f4a72298cae07784cda'
+$historyRoot = Join-Path $PWD 'testing/reports/campaign-phase-024-reproduction'
+New-Item -ItemType Directory -Path $historyRoot | Out-Null
+git archive --format=zip "--output=$historyRoot/source.zip" $historical pulseflow testing
+Expand-Archive -LiteralPath "$historyRoot/source.zip" -DestinationPath "$historyRoot/source"
+$historical | Set-Content -LiteralPath "$historyRoot/source-commit.txt" -Encoding ascii
+Push-Location "$historyRoot/source"
+try {
+    .\testing\campaign-cache-benchmark\build.ps1 -Output "$historyRoot/build"
+    python -m pip install -r testing/campaign-cache-benchmark/requirements.txt --target "$historyRoot/pydeps"
+    $env:PYTHONPATH = "$historyRoot/pydeps"
+    $driver = 'testing/campaign-cache-benchmark/suite.py'
+    $common = @('--build', "$historyRoot/build", '--image', 'eclipse-temurin:17-jre-jammy')
+    python -u $driver java --project pf-phase24-history-hot --out "$historyRoot/java-hot" --profiles hot --hot-seconds 3 @common
+    python -u $driver java --project pf-phase24-history-ttl --out "$historyRoot/java-ttl" --profiles equal candidate @common
+    python -u $driver jmeter --project pf-phase24-history-jmeter --out "$historyRoot/jmeter" --jmeter-home 'C:/develop/apache-jmeter-5.6.3' @common
+    python -u $driver multi --project pf-phase24-history-multi --out "$historyRoot/multi" --repeats 2 @common
+    python testing/campaign-cache-benchmark/summarize.py --java "$historyRoot/java-hot" "$historyRoot/java-ttl" `
+      --jmeter "$historyRoot/jmeter" --multi "$historyRoot/multi" --out "$historyRoot/summary"
+} finally {
+    Pop-Location
+}
 ```
-
-也可给 `--java` 传入多个包含不同 TTL 组的实验目录。脚本输出逐轮 CSV、按相同条件计算的中位数和范围、百分比收益、分组表、代表性原始数据和带 SHA-256 的本地文件索引。原目录保留全部 JTL、HTML 报告、业务审计及时间采样。JMeter 详细参数见 [JMeter 复现说明](../jmeter/README.md)。

@@ -15,6 +15,19 @@ Event API → Kafka → MySQL 原始行为及小时指标 → EVENT 决策与 DE
 
 指标口径、V12 迁移和 XXL-JOB Admin 配置见 [主业务架构与部署](docs/marketing-core-convergence.md)。
 
+## 营销决策配置缓存
+
+EVENT 通过 MyBatis `LEFT JOIN` 加载活动及启用规则，DELAYED 单独读取活动基础配置。各实例用 Caffeine 做 Cache Aside 和同 Key 加载合并，默认容量 100、TTL 5 秒。活动或规则提交后通过 Spring `AFTER_COMMIT` 清理本地缓存，再经 Redis Pub/Sub 通知其他实例，TTL 为失效兜底。决策事务开始前读取配置，提交并归还数据库连接后再投递 Kafka。 [部署与一致性边界](docs/marketing-core-convergence.md#营销配置缓存)
+
+Phase 02.4 的 100 线程短压中，每组 3 轮，每轮 1,600 个事件。下表为中位数，收益包含 JOIN、缓存与事务边界调整。Kafka 消费 TPS 按监听器实际完成业务处理计量。Java 专项的理想热态吞吐衡量配置读取。 [五组实测与限制](docs/validation/campaign-config-cache-benchmark-phase-02.md)
+
+| 指标 | ORIGINAL | CAFFEINE | 综合收益 |
+| --- | ---: | ---: | ---: |
+| 营销决策 P95 | 17.45 ms | 8.18 ms | 降低 53.1% |
+| Kafka 消费 TPS | 203.43 | 294.15 | 提升 44.6% |
+| 完整业务排空 | 6.633 s | 4.576 s | 缩短 31.0% |
+| 每轮营销配置 SQL | 17,872 | 12 | 减少 99.93% |
+
 ## Agent 接入边界
 
 Python + Pydantic AI Agent Service 已在 Java 服务外建立基础，并通过 [内部业务 Tool API](docs/agent/agent-tool-contract.md) 自主调查、记录 Evidence、Hypothesis、Diagnosis 并持久化 CampaignProposal。[类型化 Campaign Proposal 与人工确认](docs/agent/campaign-proposal-approval.md)由 Java 的登录归属、DSL 校验和草稿服务控制。Agent owns reasoning. Java owns deterministic business writes.

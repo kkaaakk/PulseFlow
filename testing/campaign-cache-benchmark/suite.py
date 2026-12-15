@@ -54,4 +54,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Run the five-mode suite from commit 9e8cd68. For the final Caffeine implementation, use retest.py.")

@@ -1,7 +1,6 @@
 package com.pulseflow.campaign.config;
 
 import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
-import com.pulseflow.campaign.config.CampaignConfigProperties.Mode;
 import com.pulseflow.campaign.decision.DecisionEngine;
 import com.pulseflow.campaign.delay.DelayedTaskManager;
 import com.pulseflow.campaign.delivery.DeliveryService;
@@ -40,16 +39,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.annotation.MapperScan;
 import org.redisson.Redisson;
-import org.redisson.api.RBucket;
 import org.redisson.api.RedissonClient;
 import org.redisson.client.RedisException;
-import org.redisson.client.codec.StringCodec;
 import org.redisson.config.Config;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.util.TestPropertyValues;
@@ -94,10 +88,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
-import java.util.stream.IntStream;
-import java.util.stream.Stream;
-
-import static com.pulseflow.campaign.config.CampaignConfigCache.KEY_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
@@ -121,7 +111,6 @@ class CampaignConfigIT {
     private static final long USER = 1001;
     private static final LocalDateTime EVENT_TIME = LocalDateTime.of(2026, 1, 8, 12, 0);
     private static final String QUEUE = "delay:pending:" + DelayedTaskConstants.CAMPAIGN_TASK_TYPE;
-    private static final String CONFIG_KEY = KEY_PREFIX + "EVENT:ADD_CART";
     private static DriverManagerDataSource dataSource;
     private static JdbcTemplate jdbc;
     private static RedissonClient redis;
@@ -144,14 +133,12 @@ class CampaignConfigIT {
         jdbc.update("DELETE FROM delivery_task");
         jdbc.update("DELETE FROM campaign_rule");
         jdbc.update("DELETE FROM campaign");
-        redis.getKeys().deleteByPattern(KEY_PREFIX + "*");
         redis.getKeys().delete(QUEUE);
     }
 
-    @ParameterizedTest
-    @EnumSource(Mode.class)
-    void sameCandidatesRulesAndTasksAcrossModes(Mode mode) {
-        try (var app = instance(mode)) {
+    @Test
+    void joinedRulesAndCandidatesDriveImmediateAndDelayedTasks() {
+        try (var app = instance()) {
             var writer = app.writer();
             Campaign matching = campaign("matching");
             matching.setEventTypes("CONTENT_VIEW,ADD_CART");
@@ -180,7 +167,10 @@ class CampaignConfigIT {
             save(writer, otherEvent);
             var scheduled = campaign("scheduled");
             scheduled.setTriggerType(TriggerType.SCHEDULED.name());
-            save(writer, scheduled);
+            var scheduledFirst = eventRule("scheduled first", "source", "web", 1, 1);
+            var scheduledLater = eventRule("scheduled later", "category", "books", 20, 1);
+            writer.createCampaign(scheduled, List.of(scheduledLater, scheduledFirst,
+                    eventRule("scheduled disabled", "source", "other", 0, 0)));
             var delayed = campaign("delayed");
             delayed.setTriggerType(TriggerType.DELAYED.name());
             delayed.setDelaySeconds(1800);
@@ -188,10 +178,11 @@ class CampaignConfigIT {
 
             var event = event("same-event");
             app.engine().evaluate(event);
-            assertThat(app.queries("campaigns")).isEqualTo(mode == Mode.ORIGINAL ? 2 : 1);
-            assertThat(app.queries("rules")).isEqualTo(mode == Mode.ORIGINAL ? 4 : 0);
-            assertThat(app.queries("join")).isEqualTo(mode == Mode.ORIGINAL ? 0 : 1);
+            assertThat(app.queries("campaigns")).isEqualTo(1);
+            assertThat(app.queries("join")).isEqualTo(1);
             app.engine().evaluate(event);
+            assertThat(app.queries("campaigns")).isEqualTo(1);
+            assertThat(app.queries("join")).isEqualTo(1);
             assertThat(jdbc.queryForList("SELECT campaign_id FROM delivery_task WHERE trigger_event_id='same-event'",
                     Long.class)).containsExactlyInAnyOrder(matching.getId(), disabledOnly.getId(), noRules.getId());
             assertThat(jdbc.queryForList("SELECT channel FROM delivery_task", String.class)).containsOnly("IN_APP");
@@ -207,13 +198,15 @@ class CampaignConfigIT {
             var config = candidates.stream().filter(row -> row.campaign().getId().equals(matching.getId()))
                     .findFirst().orElseThrow();
             assertThat(config.campaign()).isEqualTo(app.context().getBean(CampaignMapper.class).selectById(matching.getId()));
-            assertThat(app.configs().eventRules(config)).extracting(CampaignRule::getId)
+            assertThat(config.rules()).extracting(CampaignRule::getId)
                     .containsExactly(first.getId(), tied.getId(), later.getId());
-            assertThat(app.configs().eventRules(config)).extracting(CampaignRule::getRuleConfig)
+            assertThat(config.rules()).extracting(CampaignRule::getRuleConfig)
                     .containsExactly(ruleJson(first.getId()), ruleJson(tied.getId()), ruleJson(later.getId()));
             var emptyRules = candidates.stream().filter(row -> row.campaign().getId().equals(disabledOnly.getId()))
                     .findFirst().orElseThrow();
-            assertThat(app.configs().eventRules(emptyRules)).isEmpty();
+            assertThat(emptyRules.rules()).isEmpty();
+            assertThat(app.configs().scheduledRules(scheduled.getId())).extracting(CampaignRule::getId)
+                    .containsExactly(scheduledFirst.getId(), scheduledLater.getId());
             assertThat(app.configs().delayedCandidates("ADD_CART")).singleElement()
                     .satisfies(row -> assertThat(row.rules()).isEmpty());
             assertThat(app.configs().eventCandidates("NO_MATCH")).isEmpty();
@@ -223,19 +216,13 @@ class CampaignConfigIT {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(value = Mode.class, names = {"CAFFEINE", "REDIS", "MULTI_LEVEL"})
-    void cachesEmptyResultsUntilExpiryAndThenReloads(Mode mode) {
-        try (var app = instance(mode, "1500ms", "1500ms", null, null)) {
+    @Test
+    void cachesEmptyResultsUntilExpiryAndThenReloads() {
+        try (var app = instance("1500ms", null, null)) {
             assertThat(app.configs().eventCandidates("ADD_CART")).isEmpty();
             assertThat(app.configs().eventCandidates("ADD_CART")).isEmpty();
             assertThat(app.queries("join")).isEqualTo(1);
-            assertThat(bucket().isExists()).isEqualTo(mode.usesRedisValues());
-            if (mode.usesLocalCache()) assertThat(app.localHits()).isEqualTo(1);
-            if (mode.usesRedisValues()) {
-                assertThat(app.redisReads("miss")).isEqualTo(1);
-                assertThat(app.redisReads("hit")).isEqualTo(mode == Mode.REDIS ? 1 : 0);
-            }
+            assertThat(app.localHits()).isEqualTo(1);
 
             // A direct SQL edit deliberately drops the invalidation notification.
             jdbc.update("INSERT INTO campaign(name,trigger_type,event_types,channel,status) "
@@ -247,29 +234,8 @@ class CampaignConfigIT {
     }
 
     @Test
-    void l2HitWarmsL1OnlyThroughTheOriginalRedisDeadline() {
-        try (var writer = instance(Mode.MULTI_LEVEL, "10s", "2500ms", null, null);
-             var peer = instance(Mode.MULTI_LEVEL, "10s", "2500ms", null, null)) {
-            var campaign = save(writer.writer(), campaign("original"));
-            assertThat(template(writer)).isEqualTo("original");
-            await().pollInterval(Duration.ofMillis(40)).atMost(Duration.ofSeconds(4))
-                    .until(() -> bucket().remainTimeToLive() > 0 && bucket().remainTimeToLive() < 1000);
-            assertThat(template(peer)).isEqualTo("original");
-            assertThat(template(peer)).isEqualTo("original");
-            assertThat(peer.queries("join")).isZero();
-            assertThat(peer.redisReads("hit")).isEqualTo(1);
-            assertThat(peer.localHits()).isEqualTo(1);
-            jdbc.update("UPDATE campaign SET message_template='fresh' WHERE id=?", campaign.getId());
-            await().pollInterval(Duration.ofMillis(40)).atMost(Duration.ofSeconds(3)).until(() -> !bucket().isExists());
-            await().atMost(Duration.ofMillis(700)).untilAsserted(() -> assertThat(template(peer)).isEqualTo("fresh"));
-            assertThat(peer.queries("join")).isEqualTo(1);
-        }
-    }
-
-    @ParameterizedTest
-    @EnumSource(value = Mode.class, names = {"CAFFEINE", "REDIS", "MULTI_LEVEL"})
-    void successfulCampaignAndRuleWritesInvalidateButRollbackKeepsWarmValues(Mode mode) {
-        try (var app = instance(mode)) {
+    void successfulCampaignAndRuleWritesInvalidateButRollbackKeepsWarmValues() {
+        try (var app = instance()) {
             var writer = app.writer();
             assertThat(app.configs().eventCandidates("ADD_CART")).isEmpty();
             var campaign = save(writer, campaign("original"));
@@ -279,6 +245,7 @@ class CampaignConfigIT {
                 writer.setCampaignStatus(campaign.getId(), CampaignStatus.PAUSED);
                 status.setRollbackOnly();
             });
+            assertThat(statusOf(campaign)).isEqualTo("ACTIVE");
             assertThat(template(app)).isEqualTo("original");
             assertThat(app.queries("join")).isEqualTo(queriesBeforeRollback);
 
@@ -307,28 +274,27 @@ class CampaignConfigIT {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(value = Mode.class, names = {"CAFFEINE", "MULTI_LEVEL"})
-    void pubSubInvalidatesIndependentInstancesBeforeTheirLocalTtl(Mode mode) {
-        try (var author = instance(mode); var peer = instance(mode)) {
+    @Test
+    void pubSubInvalidatesIndependentInstancesBeforeTheirLocalTtl() {
+        try (var author = instance(); var peer = instance()) {
             var campaign = save(author.writer(), campaign("old"));
             assertThat(template(author)).isEqualTo("old");
             assertThat(template(peer)).isEqualTo("old");
-            assertThat(bucket().isExists()).isEqualTo(mode == Mode.MULTI_LEVEL);
+            assertThat(author.queries("join")).isEqualTo(1);
+            assertThat(peer.queries("join")).isEqualTo(1);
             campaign.setMessageTemplate("new");
             author.writer().updateCampaign(campaign);
-            assertThat(bucket().isExists()).isFalse();
             assertThat(template(author)).isEqualTo("new");
             await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> assertThat(template(peer)).isEqualTo("new"));
-            if (mode == Mode.CAFFEINE) assertThat(bucket().isExists()).isFalse();
+            assertThat(redis.getKeys().getKeysByPattern("campaign:config:*")).isEmpty();
         }
     }
 
     @Test
     void failedBroadcastKeepsCommitAndLocalInvalidationWhilePeerCanMatchUntilTtl() throws Exception {
         denyCommands("no-publish", "-publish");
-        try (var author = instance(Mode.CAFFEINE, "2s", "10s", "no-publish", null);
-             var peer = instance(Mode.CAFFEINE, "2s", "10s", null, null)) {
+        try (var author = instance("2s", "no-publish", null);
+             var peer = instance("2s", null, null)) {
             var campaign = save(author.writer(), campaign("about to pause"));
             assertThat(template(author)).isEqualTo("about to pause");
             assertThat(template(peer)).isEqualTo("about to pause");
@@ -346,30 +312,12 @@ class CampaignConfigIT {
                     observedStaleAt - pausedAt, System.currentTimeMillis() - pausedAt);
             peer.engine().evaluate(event("after-ttl"));
             assertThat(deliveries("after-ttl")).isZero();
-            assertThat(bucket().isExists()).isFalse();
-        }
-    }
-
-    @Test
-    void failedL2DeletionKeepsTheCommitAndExpiresThroughRedisTtl() throws Exception {
-        denyCommands("no-cache-delete", "-del", "-unlink", "-eval", "-evalsha");
-        try (var app = instance(Mode.MULTI_LEVEL, "5s", "2s", "no-cache-delete", null)) {
-            var campaign = save(app.writer(), campaign("before edit"));
-            assertThat(template(app)).isEqualTo("before edit");
-            campaign.setMessageTemplate("after edit");
-            assertThat(app.writer().updateCampaign(campaign)).isTrue();
-            assertThat(bucket().isExists()).isTrue();
-            assertThat(jdbc.queryForObject("SELECT message_template FROM campaign WHERE id=?",
-                    String.class, campaign.getId())).isEqualTo("after edit");
-            assertThat(template(app)).isEqualTo("before edit");
-            assertThat(app.redisReads("hit")).isEqualTo(1);
-            await().atMost(Duration.ofSeconds(4)).untilAsserted(() -> assertThat(template(app)).isEqualTo("after edit"));
         }
     }
 
     @Test
     void cachedCampaignStillChecksItsNaturalEndTime() {
-        try (var app = instance(Mode.MULTI_LEVEL)) {
+        try (var app = instance()) {
             var campaign = campaign("ends soon");
             campaign.setEndTime(LocalDateTime.now().plusSeconds(3).withNano(0));
             save(app.writer(), campaign);
@@ -384,12 +332,11 @@ class CampaignConfigIT {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(value = Mode.class, names = {"CAFFEINE", "MULTI_LEVEL"})
-    void caffeineCoalescesConcurrentColdReadsAndIsolatesCachedEntities(Mode mode) throws Exception {
+    @Test
+    void caffeineCoalescesConcurrentColdReadsAndIsolatesCachedEntities() throws Exception {
         var hold = new HeldJoin();
         var pool = Executors.newFixedThreadPool(6);
-        try (var app = instance(mode, "10s", "10s", null, hold)) {
+        try (var app = instance("10s", null, hold)) {
             var campaign = campaign("isolated");
             app.writer().createCampaign(campaign, List.of(eventRule("original rule", "source", "web", 1, 1)));
             var reads = new ArrayList<Future<String>>();
@@ -422,7 +369,7 @@ class CampaignConfigIT {
     @Test
     void rejectsAnOuterReadViewAndLoadsTheLatestCommitOutsideIt() {
         var pool = Executors.newSingleThreadExecutor();
-        try (var reader = instance(Mode.REDIS); var author = instance(Mode.REDIS)) {
+        try (var reader = instance(); var author = instance()) {
             var campaign = save(author.writer(), campaign("original"));
             var tx = reader.transaction();
             tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -436,12 +383,11 @@ class CampaignConfigIT {
                 assertThatThrownBy(() -> reader.engine().evaluate(event("ambient-transaction")))
                         .isInstanceOf(IllegalTransactionStateException.class);
                 assertThat(reader.queries("join")).isZero();
-                assertThat(bucket().isExists()).isFalse();
             });
             assertThat(reader.configs().eventCandidates("ADD_CART")).isEmpty();
             assertThat(reader.queries("join")).isEqualTo(1);
             assertThat(author.configs().eventCandidates("ADD_CART")).isEmpty();
-            assertThat(author.redisReads("hit")).isEqualTo(1);
+            assertThat(author.queries("join")).isEqualTo(1);
         } finally {
             pool.shutdownNow();
         }
@@ -450,84 +396,71 @@ class CampaignConfigIT {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void concurrentOldReadUsesOnlyItsOriginalLifetime(boolean holdPastDeadline) throws Exception {
+        denyCommands("no-publish-while-loading", "-publish");
         var hold = new HeldJoin();
         var pool = Executors.newSingleThreadExecutor();
-        long ttl = holdPastDeadline ? 800 : 2500;
-        try (var reader = instance(Mode.REDIS, "5s", ttl + "ms", null, hold);
-             var author = instance(Mode.REDIS, "5s", ttl + "ms", null, null)) {
+        long ttl = holdPastDeadline ? 800 : 3000;
+        try (var reader = instance(ttl + "ms", null, hold);
+             var author = instance(ttl + "ms", "no-publish-while-loading", null)) {
             var campaign = save(author.writer(), campaign("old"));
-            long startedAt = System.currentTimeMillis();
             var oldRead = pool.submit(() -> template(reader));
-            long readAt;
+            long selectedAt;
             long pausedAt;
             try {
                 hold.awaitResult();
-                readAt = System.currentTimeMillis();
+                selectedAt = System.nanoTime();
                 assertThat(author.writer().setCampaignStatus(campaign.getId(), CampaignStatus.PAUSED)).isTrue();
-                pausedAt = System.currentTimeMillis();
-                long releaseAt = readAt + (holdPastDeadline ? ttl + 50 : 750);
+                pausedAt = System.nanoTime();
+                // Lose the peer notification while MySQL's old result is still in flight.
+                long releaseAt = selectedAt + TimeUnit.MILLISECONDS.toNanos(holdPastDeadline ? ttl + 100 : 1200);
                 await().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(4))
-                        .until(() -> System.currentTimeMillis() >= releaseAt);
+                        .until(() -> System.nanoTime() - releaseAt >= 0);
             } finally {
                 hold.release.countDown();
             }
             assertThat(oldRead.get(5, TimeUnit.SECONDS)).isEqualTo("old");
             if (holdPastDeadline) {
-                assertThat(bucket().isExists()).isFalse();
-                assertThat(author.configs().eventCandidates("ADD_CART")).isEmpty();
+                assertThat(reader.configs().eventCandidates("ADD_CART")).isEmpty();
             } else {
-                assertThat(bucket().remainTimeToLive()).isBetween(1L, ttl - 600);
-                assertThat(template(author)).isEqualTo("old");
-                long observedStaleAt = System.currentTimeMillis();
-                await().pollInterval(Duration.ofMillis(40)).atMost(Duration.ofMillis(ttl))
-                        .until(() -> author.configs().eventCandidates("ADD_CART").isEmpty());
-                long observedFreshAt = System.currentTimeMillis();
-                assertThat(observedFreshAt).isLessThanOrEqualTo(readAt + ttl + 500);
-                System.out.printf("Concurrent pause kept the old value at %d ms and read the new value by %d ms (read age %d ms)%n",
-                        observedStaleAt - pausedAt, observedFreshAt - pausedAt, observedFreshAt - startedAt);
+                assertThat(template(reader)).isEqualTo("old");
+                assertThat(reader.queries("join")).isEqualTo(1);
+                long observedStaleAt = System.nanoTime();
+                await().pollInterval(Duration.ofMillis(30)).atMost(Duration.ofMillis(ttl))
+                        .until(() -> reader.configs().eventCandidates("ADD_CART").isEmpty());
+                long observedFreshAt = System.nanoTime();
+                assertThat(TimeUnit.NANOSECONDS.toMillis(observedFreshAt - selectedAt)).isLessThanOrEqualTo(ttl + 500);
+                System.out.printf("Concurrent pause: stale at %d ms, fresh by %d ms (age since SELECT %d ms)%n",
+                        TimeUnit.NANOSECONDS.toMillis(observedStaleAt - pausedAt),
+                        TimeUnit.NANOSECONDS.toMillis(observedFreshAt - pausedAt),
+                        TimeUnit.NANOSECONDS.toMillis(observedFreshAt - selectedAt));
             }
+            assertThat(reader.queries("join")).isEqualTo(2);
         } finally {
             pool.shutdownNow();
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void redisReadOrFillFailureStillReturnsMysqlData(boolean denyGet) throws Exception {
-        denyCommands("cache-io-error", denyGet ? "-get" : "+get", "-set", "-psetex", "-setex");
-        try (var app = instance(Mode.REDIS, "5s", "10s", "cache-io-error", null)) {
-            save(app.writer(), campaign("database result"));
-            assertThat(template(app)).isEqualTo("database result");
-            assertThat(app.queries("join")).isEqualTo(1);
-            assertThat(app.redisReads(denyGet ? "error" : "miss")).isEqualTo(1);
-            assertThat(bucket().isExists()).isFalse();
-            assertThat(template(app)).isEqualTo("database result");
-            assertThat(app.queries("join")).isEqualTo(2);
-        }
-    }
-
-    @ParameterizedTest
-    @EnumSource(Mode.class)
-    void mysqlErrorPropagatesWithoutCachingAnEmptyResult(Mode mode) {
-        try (var app = instance(mode)) {
+    @Test
+    void mysqlErrorPropagatesWithoutCachingAnEmptyResult() {
+        try (var app = instance()) {
             save(app.writer(), campaign("valid"));
             jdbc.execute("RENAME TABLE campaign_rule TO campaign_rule_offline");
             try {
                 assertThatThrownBy(() -> app.engine().evaluate(event("db-error"))).isInstanceOf(BadSqlGrammarException.class);
-                assertThat(bucket().isExists()).isFalse();
+                assertThat(app.queries("join")).isEqualTo(1);
                 assertThat(deliveries("db-error")).isZero();
             } finally {
                 jdbc.execute("RENAME TABLE campaign_rule_offline TO campaign_rule");
             }
             app.engine().evaluate(event("db-error"));
             assertThat(deliveries("db-error")).isEqualTo(1);
+            assertThat(app.queries("join")).isEqualTo(2);
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(Mode.class)
-    void delayedFailureRollsBackAllEventWritesBeforePublishing(Mode mode) {
-        try (var app = instance(mode)) {
+    @Test
+    void delayedFailureRollsBackAllEventWritesBeforePublishing() {
+        try (var app = instance()) {
             save(app.writer(), campaign("first"));
             save(app.writer(), campaign("second"));
             seedDelayed(app);
@@ -549,31 +482,21 @@ class CampaignConfigIT {
         }
     }
 
-    static Stream<Arguments> poolCases() {
-        return IntStream.of(4, 20, 32).boxed()
-                .flatMap(threads -> Stream.of(Mode.values()).map(mode -> Arguments.of(mode, threads)));
-    }
-
     @ParameterizedTest
-    @MethodSource("poolCases")
-    void fullDecisionsUseOneConnectionAtATimeOnColdAndWarmReads(Mode mode, int threads) throws Exception {
-        try (var pool = new DecisionPool(); var app = instance(mode, "20s", "30s", null, null, pool)) {
+    @ValueSource(ints = {4, 20, 32})
+    void fullDecisionsUseOneConnectionAtATimeOnColdAndWarmReads(int threads) throws Exception {
+        try (var pool = new DecisionPool(); var app = instance("20s", null, null, pool)) {
+            assertThat(pool.getMaximumPoolSize()).isEqualTo(20);
             save(app.writer(), campaign("event for pool test"));
             seedDelayed(app);
             runDecisions(app, pool, threads, "cold");
-            double joins = app.queries("join");
-            double campaignQueries = app.queries("campaigns");
-            if (mode.usesLocalCache()) {
-                assertThat(joins).isEqualTo(1);
-                assertThat(campaignQueries).isEqualTo(1);
-            }
-            pool.expectWarmReads = mode.usesLocalCache() || mode.usesRedisValues();
+            assertThat(app.queries("join")).isEqualTo(1);
+            assertThat(app.queries("campaigns")).isEqualTo(1);
+            pool.expectWarmReads = true;
             if (threads > pool.getMaximumPoolSize()) pool.gate = new PoolGate(pool.getMaximumPoolSize());
             runDecisions(app, pool, threads, "warm");
-            if (pool.expectWarmReads) {
-                assertThat(app.queries("join")).isEqualTo(joins);
-                assertThat(app.queries("campaigns")).isEqualTo(campaignQueries);
-            }
+            assertThat(app.queries("join")).isEqualTo(1);
+            assertThat(app.queries("campaigns")).isEqualTo(1);
 
             int expected = 2 * (threads - 1);
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM delivery_task", Integer.class)).isEqualTo(expected);
@@ -584,8 +507,8 @@ class CampaignConfigIT {
             assertThat(pool.timeouts.get()).isZero();
             assertThat(pool.getHikariPoolMXBean().getActiveConnections()).isZero();
             assertThat(pool.getHikariPoolMXBean().getThreadsAwaitingConnection()).isZero();
-            System.out.printf("Decision pool %s with %d threads returned all connections (peak %d, %d tasks)%n",
-                    mode, threads, pool.peakActive.get(), expected);
+            System.out.printf("Decision pool with %d threads returned all connections (peak %d, %d tasks)%n",
+                    threads, pool.peakActive.get(), expected);
         }
     }
 
@@ -670,10 +593,6 @@ class CampaignConfigIT {
         return app.configs().eventCandidates("ADD_CART").get(0).campaign().getMessageTemplate();
     }
 
-    private static RBucket<String> bucket() {
-        return redis.getBucket(CONFIG_KEY, StringCodec.INSTANCE);
-    }
-
     private static RedissonClient newRedis(String username) {
         var config = new Config();
         var server = config.useSingleServer().setAddress("redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379))
@@ -690,19 +609,17 @@ class CampaignConfigIT {
         assertThat(result.getStdout()).contains("OK");
     }
 
-    private static Instance instance(Mode mode) {
-        return instance(mode, "20s", "30s", null, null);
+    private static Instance instance() {
+        return instance("20s", null, null);
     }
 
-    private static Instance instance(Mode mode, String localTtl, String redisTtl, String username, HeldJoin hold) {
-        return instance(mode, localTtl, redisTtl, username, hold, null);
+    private static Instance instance(String localTtl, String username, HeldJoin hold) {
+        return instance(localTtl, username, hold, null);
     }
 
-    private static Instance instance(Mode mode, String localTtl, String redisTtl, String username, HeldJoin hold,
-                                     DecisionPool pool) {
+    private static Instance instance(String localTtl, String username, HeldJoin hold, DecisionPool pool) {
         var context = new AnnotationConfigApplicationContext();
-        TestPropertyValues.of("pulseflow.campaign.config-mode=" + mode, "pulseflow.campaign.local-ttl=" + localTtl,
-                "pulseflow.campaign.redis-ttl=" + redisTtl).applyTo(context);
+        TestPropertyValues.of("pulseflow.campaign.local-ttl=" + localTtl).applyTo(context);
         DataSource instanceDataSource = pool == null ? dataSource : pool;
         context.registerBean(DataSource.class, () -> instanceDataSource, bean -> bean.setDestroyMethodName(""));
         context.registerBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(instanceDataSource));
@@ -714,38 +631,37 @@ class CampaignConfigIT {
         } else {
             context.register(DecisionKafkaConfig.class);
             context.registerBean(DeliveryTaskPublisher.class);
-            context.registerBean(PoolSqlProbe.class, () -> new PoolSqlProbe(mode, pool));
-            context.registerBean(BeanPostProcessor.class, () -> observeCandidateReads(mode, pool));
+            context.registerBean(PoolSqlProbe.class, () -> new PoolSqlProbe(pool));
+            context.registerBean(BeanPostProcessor.class, () -> observeCandidateReads(pool));
         }
         context.register(InstanceConfig.class);
         context.refresh();
         return new Instance(context);
     }
 
-    private static BeanPostProcessor observeCandidateReads(Mode mode, DecisionPool pool) {
+    private static BeanPostProcessor observeCandidateReads(DecisionPool pool) {
         return new BeanPostProcessor() {
             @Override
             public Object postProcessAfterInitialization(Object bean, String beanName) {
                 if (!(bean instanceof CampaignConfigService configs)) return bean;
                 var observed = spy(configs);
-                doAnswer(call -> checkConfigRead(mode, pool, () -> configs.eventCandidates(call.getArgument(0))))
+                doAnswer(call -> checkConfigRead(pool, () -> configs.eventCandidates(call.getArgument(0))))
                         .when(observed).eventCandidates(anyString());
-                doAnswer(call -> checkConfigRead(mode, pool, () -> configs.delayedCandidates(call.getArgument(0))))
+                doAnswer(call -> checkConfigRead(pool, () -> configs.delayedCandidates(call.getArgument(0))))
                         .when(observed).delayedCandidates(anyString());
                 return observed;
             }
         };
     }
 
-    private static List<CampaignConfig> checkConfigRead(Mode mode, DecisionPool pool,
-                                                        Supplier<List<CampaignConfig>> read) {
-        boolean original = mode == Mode.ORIGINAL;
+    private static List<CampaignConfig> checkConfigRead(DecisionPool pool, Supplier<List<CampaignConfig>> read) {
         var loans = pool.threadLoans.get();
         int priorBorrows = loans.total;
-        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isEqualTo(original);
-        assertThat(loans.active).isEqualTo(original ? 1 : 0);
+        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+        assertThat(TransactionSynchronizationManager.isSynchronizationActive()).isFalse();
+        assertThat(loans.active).isZero();
         var result = read.get();
-        assertThat(loans.active).isEqualTo(original ? 1 : 0);
+        assertThat(loans.active).isZero();
         if (pool.expectWarmReads) assertThat(loans.total).isEqualTo(priorBorrows);
         return result;
     }
@@ -771,13 +687,13 @@ class CampaignConfigIT {
                     args = {MappedStatement.class, Object.class, RowBounds.class, ResultHandler.class}),
             @Signature(type = Executor.class, method = "update", args = {MappedStatement.class, Object.class})
     })
-    private record PoolSqlProbe(Mode mode, DecisionPool pool) implements Interceptor {
+    private record PoolSqlProbe(DecisionPool pool) implements Interceptor {
         @Override
         public Object intercept(Invocation invocation) throws Throwable {
             var statement = (MappedStatement) invocation.getArgs()[0];
             if (statement.getSqlCommandType() == SqlCommandType.SELECT
                     && statement.getId().startsWith(CampaignMapper.class.getName() + ".")) {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isEqualTo(mode == Mode.ORIGINAL);
+                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             } else if (statement.getId().equals(DeliveryTaskMapper.class.getName() + ".insert")) {
                 assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
                 var gate = pool.gate;
@@ -861,8 +777,8 @@ class CampaignConfigIT {
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement
     @MapperScan(basePackageClasses = CampaignMapper.class, annotationClass = Mapper.class)
-    @Import({MybatisPlusAutoConfiguration.class, MyMetaObjectHandler.class, CampaignConfigQueries.class,
-            CampaignConfigService.class, CampaignConfigCache.class, CampaignConfigMetrics.class, CampaignConfigWriter.class,
+    @Import({MybatisPlusAutoConfiguration.class, MyMetaObjectHandler.class, CampaignConfigService.class,
+            CampaignConfigCache.class, CampaignConfigMetrics.class, CampaignConfigWriter.class,
             DecisionEngine.class, ProfileService.class, UserPreferenceService.class, DeliveryService.class, DelayedTaskManager.class})
     static class InstanceConfig {}
 
@@ -885,10 +801,6 @@ class CampaignConfigIT {
 
         double localHits() {
             return meters().get("cache.gets").tags("cache", "campaign.config", "result", "hit").functionCounter().count();
-        }
-
-        double redisReads(String result) {
-            return meters().get("pulseflow.campaign.config.redis.reads").tag("result", result).counter().count();
         }
 
         TransactionTemplate transaction() {

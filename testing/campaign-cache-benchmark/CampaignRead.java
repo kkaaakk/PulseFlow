@@ -1,8 +1,7 @@
 package com.pulseflow.campaign.config;
 
 import com.pulseflow.entity.Campaign;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.context.ApplicationContext;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -12,37 +11,22 @@ import java.util.List;
 public final class CampaignRead {
     private final CampaignConfigService service;
     private final CampaignConfigCache cache;
-    private final TransactionTemplate transactions;
 
-    public CampaignRead(CampaignConfigService service, PlatformTransactionManager manager,
-                        org.springframework.context.ApplicationContext context) {
+    public CampaignRead(CampaignConfigService service, ApplicationContext context) {
         this.service = service;
         this.cache = context.getBean(CampaignConfigCache.class);
-        this.transactions = new TransactionTemplate(manager);
     }
 
     public Read read(String eventType) {
-        if (service.usesOriginalQueries()) {
-            return transactions.execute(status -> load(eventType, true));
-        }
-        return load(eventType, false);
-    }
-
-    private Read load(String eventType, boolean original) {
         List<CampaignConfig> events = service.eventCandidates(eventType);
-        List<CampaignConfig> delayed = original ? List.of() : delayed(eventType);
+        List<CampaignConfig> delayed = "ADD_CART".equals(eventType) ? service.delayedCandidates(eventType) : List.of();
         List<CampaignConfig> active = new ArrayList<>(events.size());
         for (var config : events) {
             if (inActiveWindow(config.campaign())) {
-                active.add(new CampaignConfig(config.campaign(), service.eventRules(config)));
+                active.add(new CampaignConfig(config.campaign(), config.rules()));
             }
         }
-        if (original) delayed = delayed(eventType);
         return new Read(events.size(), active, delayed.stream().filter(c -> inActiveWindow(c.campaign())).toList());
-    }
-
-    private List<CampaignConfig> delayed(String eventType) {
-        return "ADD_CART".equals(eventType) ? service.delayedCandidates(eventType) : List.of();
     }
 
     private static boolean inActiveWindow(Campaign campaign) {
