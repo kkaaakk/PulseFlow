@@ -6,11 +6,13 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from pulseflow_agent.domain.campaign_proposal import CampaignProposal
 from pulseflow_agent.domain.contracts import CampaignPerformanceArgs, ToolMetadata
 from pulseflow_agent.domain.investigation import Diagnosis, InvestigationWorkspace
+from pulseflow_agent.workspace.models import proposal as proposal_table
 from pulseflow_agent.workspace.repository import SqlAlchemyInvestigationRepository
 
 
@@ -90,8 +92,17 @@ async def test_agent_schema_migrates_and_persists_on_mysql(
             }
         )
         record = await workspace.add_proposal(proposal, 1024)
+        legacy = proposal.model_dump(mode="json")
+        legacy["target_audience"]["logic"] = "OR"
+        async with engine.begin() as connection:
+            await connection.execute(
+                update(proposal_table)
+                .where(proposal_table.c.id == record.id)
+                .values(proposal_json=legacy)
+            )
         loaded = await repo.load(created.id)
         assert loaded.id == created.id
+        assert loaded.proposals[0].proposal.target_audience.logic == "OR"
         assert loaded.status == "COMPLETED"
         assert loaded.evidence[0].query == {"campaignId": 9}
         assert loaded.hypotheses[0].status == "SUPPORTED"

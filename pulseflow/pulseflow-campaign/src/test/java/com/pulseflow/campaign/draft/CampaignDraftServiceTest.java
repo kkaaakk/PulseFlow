@@ -99,6 +99,11 @@ class CampaignDraftServiceTest {
         });
         when(draftMapper.byRequest(any())).thenAnswer(inv -> draftStore.values().stream()
                 .filter(d -> inv.getArgument(0).equals(d.getRequestId())).findFirst().orElse(null));
+        when(draftMapper.lockRoot(any())).thenAnswer(inv -> {
+            CampaignDraft requested = draftStore.get(inv.getArgument(0));
+            return requested == null ? null : requested.getRootId();
+        });
+        when(draftMapper.savePreview(any())).thenReturn(1);
         when(draftMapper.findLatest(any())).thenAnswer(inv -> draftStore.values().stream()
                 .filter(d -> inv.getArgument(0).equals(d.getRootId()))
                 .max(java.util.Comparator.comparingInt(d -> d.getRevision() == null ? 1 : d.getRevision()))
@@ -289,6 +294,8 @@ class CampaignDraftServiceTest {
         CampaignDraftService.DraftUpdateResult replay =
                 draftService.createRevision(draft.getId(), 1024L, "req-edit-1", changed);
         assertThat(replay.draft().getId()).isEqualTo(edited.draft().getId());
+        assertThatThrownBy(() -> draftService.createDraft("req-edit-1", 1024L, changed))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("request_id_conflict");
 
         // Editing an old revision that was superseded is rejected.
         assertThatThrownBy(() -> draftService.createRevision(draft.getId(), 1024L, null, validDsl()))
@@ -317,5 +324,17 @@ class CampaignDraftServiceTest {
         CampaignDraftService.DraftUpdateResult refreshed = draftService.refreshPreview(draft.getId(), 1024L);
         assertThat(refreshed.draft().getEstimatedAudienceCount()).isEqualTo(9L);
         assertThat(refreshed.draft().getPreviewAt()).isNotNull();
+    }
+
+    @Test
+    void refreshDoesNotOverwriteConfirmationRecordedOnTheLockedRevision() {
+        CampaignDraft requested = persistValidatedDraft(1024L);
+        CampaignDraft locked = CampaignDraft.builder().id(requested.getId()).rootId(requested.getRootId())
+                .revision(1).validationStatus("CONFIRMED").confirmedCampaignId(700L).build();
+        when(draftMapper.lockLatest(requested.getRootId())).thenReturn(locked);
+
+        assertThatThrownBy(() -> draftService.refreshPreview(requested.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("CONFIRMED");
+        verify(draftMapper, never()).savePreview(any());
     }
 }

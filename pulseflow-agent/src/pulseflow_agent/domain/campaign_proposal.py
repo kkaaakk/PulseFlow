@@ -1,12 +1,13 @@
 """Evidence-backed proposals can create Java drafts but cannot execute campaigns."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
 from pydantic import Field, model_validator
 
 from pulseflow_agent.domain.contracts import (
+    AudienceGroup,
     CampaignDsl,
     CampaignSchedule,
     FrequencyCap,
@@ -16,11 +17,11 @@ from pulseflow_agent.domain.contracts import (
 )
 
 
-class CampaignProposal(WireModel):
+class StoredCampaignProposal(WireModel):
     campaign_name: str = Field(min_length=1, max_length=128)
     objective: Literal["CONVERSION", "RETENTION", "ACTIVATION", "BRANDING"]
     rationale: str = Field(min_length=1, max_length=2000)
-    target_audience: RecallAudience
+    target_audience: AudienceGroup | RecallAudience
     channel: Literal["IN_APP", "PUSH", "EMAIL"]
     schedule: CampaignSchedule
     frequency_cap: FrequencyCap
@@ -30,7 +31,7 @@ class CampaignProposal(WireModel):
 
     # 要求 supporting_evidence_ids 全部为合法 UUID 且互不重复；通过后返回当前提案。
     @model_validator(mode="after")
-    def valid_references(self) -> "CampaignProposal":
+    def valid_references(self) -> Self:
         for value in self.supporting_evidence_ids:
             UUID(value)
         if len(set(self.supporting_evidence_ids)) != len(self.supporting_evidence_ids):
@@ -56,7 +57,7 @@ class CampaignProposal(WireModel):
         return CampaignDsl(
             campaign_name=self.campaign_name,
             objective=self.objective,
-            audience=self.target_audience,
+            audience=RecallAudience.model_validate(self.target_audience.model_dump()),
             message_content=self.message_content,
             channel=self.channel,
             schedule=self.schedule,
@@ -65,11 +66,17 @@ class CampaignProposal(WireModel):
         )
 
 
+class CampaignProposal(StoredCampaignProposal):
+    """New proposals use the recall DSL while persisted proposals remain readable."""
+
+    target_audience: RecallAudience
+
+
 class ProposalRecord(WireModel):
     id: str
     investigation_id: str
     owner_id: int | None = Field(default=None, gt=0)
-    proposal: CampaignProposal
+    proposal: StoredCampaignProposal
     status: Literal["GENERATED", "DRAFT_CREATED", "SUPERSEDED", "CANCELLED"]
     draft_id: int | None = None
     scope_version: int

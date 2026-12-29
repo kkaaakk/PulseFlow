@@ -42,6 +42,7 @@ class AgentToolServiceTest {
 
     private static com.pulseflow.boot.web.CampaignAccess adminAccess() {
         var properties = new com.pulseflow.boot.web.LocalAuthProperties();
+        properties.setAdminPassword("agent-tool-test-admin");
         var created = new com.pulseflow.boot.web.CampaignAccess(properties);
         created.bind(properties.getAdminId());
         return created;

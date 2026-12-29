@@ -55,6 +55,7 @@ export interface CampaignListItem {
 }
 
 export interface CampaignView {
+  messageTemplate?: string | null
   id: number
   name: string
   description?: string

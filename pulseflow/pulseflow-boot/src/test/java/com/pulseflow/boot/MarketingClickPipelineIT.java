@@ -82,6 +82,7 @@ import static org.mockito.Mockito.*;
 @SpringBootTest(classes = PulseFlowApplication.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"pulseflow.events.trusted-source-token=" + MarketingClickPipelineIT.SOURCE_TOKEN,
                 "pulseflow.agent.internal-token=" + MarketingClickPipelineIT.AGENT_TOKEN,
+                "pulseflow.auth.admin-password=marketing-pipeline-test-only",
                 "logging.level.com.pulseflow=INFO", "otel.sdk.disabled=true"})
 class MarketingClickPipelineIT {
     static final String SOURCE_TOKEN = "integration-test-event-source-token-32-characters";

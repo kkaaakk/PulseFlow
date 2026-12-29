@@ -16,10 +16,12 @@ export interface Hypothesis {
   id: string; statement: string; status: string; reason: string | null
   supporting_evidence_ids: string[]; contradicting_evidence_ids: string[]; scope_version: number
 }
-export interface PromotionFact { type: string; discount?: number; description?: string }
+export interface PromotionFact { type: string; threshold?: number; discount?: number; description?: string }
+export interface AudienceCondition { field: string; operator: string; value: unknown; valueType?: string }
 export interface CampaignDsl {
+  schemaVersion?: number
   campaignName: string; objective: string; channel: string
-  audience: { logic: string; conditions: { field: string; operator: string; value: unknown }[] }
+  audience: { logic: string; conditions: AudienceCondition[] }
   messageContent?: string | null
   schedule: { type: string; sendAt?: string; timezone?: string }
   frequencyCap: { maxTimes: number; windowHours: number }

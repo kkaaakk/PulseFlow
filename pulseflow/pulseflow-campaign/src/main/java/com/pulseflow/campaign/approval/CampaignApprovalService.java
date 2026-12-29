@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Single-level human approval bound to one immutable draft revision. The reviewer identity,
@@ -36,14 +37,14 @@ public class CampaignApprovalService {
         if (campaignId == null || campaignId <= 0 || revision == null || revision < 1 || approve == null) {
             throw new IllegalArgumentException("invalid_decision_request");
         }
-        String cleanReason = reason == null ? null : reason.trim();
-        if (!approve && (cleanReason == null || cleanReason.isEmpty())) {
+        String cleanReason = normalizeReason(reason);
+        if (!approve && cleanReason == null) {
             throw new IllegalArgumentException("rejection_reason_required");
         }
         if (cleanReason != null && cleanReason.length() > 256) {
             throw new IllegalArgumentException("reason_too_long");
         }
-        Campaign campaign = campaigns.selectById(campaignId);
+        Campaign campaign = campaigns.selectForSummaryUpdate(campaignId);
         if (campaign == null || campaign.getSourceDraftId() == null || campaign.getBusinessVersion() == null) {
             throw new CampaignResourceNotFoundException("Campaign not found: " + campaignId);
         }
@@ -51,7 +52,7 @@ public class CampaignApprovalService {
             throw new CampaignForbiddenException("self_review_forbidden");
         }
         if (campaign.getReviewedBy() != null) {
-            if (replayable(campaign, actor, revision, approve)) {
+            if (replayable(campaign, actor, revision, approve, cleanReason)) {
                 return new DecisionResult(campaignId, campaign.getApprovalStatus(),
                         campaign.getBusinessVersion(), true);
             }
@@ -69,11 +70,6 @@ public class CampaignApprovalService {
         }
         int updated = drafts.decide(campaignId, revision, actor.id(), approve, cleanReason, now);
         if (updated != 1) {
-            Campaign current = campaigns.selectById(campaignId);
-            if (current != null && replayable(current, actor, revision, approve)) {
-                return new DecisionResult(campaignId, current.getApprovalStatus(),
-                        current.getBusinessVersion(), true);
-            }
             throw new CampaignConflictException("stale_approval_request");
         }
         return new DecisionResult(campaignId, approve ? "APPROVED" : "REJECTED", revision, false);
@@ -84,17 +80,19 @@ public class CampaignApprovalService {
      * an approved campaign must still be ACTIVE (not superseded/cancelled), a rejected one DRAFT.
      */
     private boolean replayable(Campaign campaign, CampaignSession.User actor, Integer revision,
-                               boolean approve) {
-        if (!sameDecision(campaign, actor, revision, approve)) return false;
-        return "ACTIVE".equals(campaign.getStatus());
+                               boolean approve, String reason) {
+        return actor.id().equals(campaign.getReviewedBy())
+                && revision.equals(campaign.getBusinessVersion())
+                && Objects.equals(reason, normalizeReason(campaign.getReviewReason()))
+                && (approve
+                    ? "APPROVED".equals(campaign.getApprovalStatus()) && "ACTIVE".equals(campaign.getStatus())
+                        && revision.equals(campaign.getApprovedVersion())
+                    : "REJECTED".equals(campaign.getApprovalStatus()) && "DRAFT".equals(campaign.getStatus())
+                        && campaign.getApprovedVersion() == null)
+                && campaigns.isCurrentConfirmedDraft(campaign);
     }
 
-    private boolean sameDecision(Campaign campaign, CampaignSession.User actor, Integer revision,
-                                 boolean approve) {
-        return actor.id().equals(campaign.getReviewedBy())
-                && campaign.getBusinessVersion() != null
-                && campaign.getBusinessVersion().equals(revision)
-                && (approve ? "APPROVED".equals(campaign.getApprovalStatus())
-                            : "REJECTED".equals(campaign.getApprovalStatus()));
+    private static String normalizeReason(String reason) {
+        return reason == null || reason.trim().isEmpty() ? null : reason.trim();
     }
 }

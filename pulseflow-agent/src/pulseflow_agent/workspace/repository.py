@@ -11,9 +11,9 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from pulseflow_agent.domain.campaign_proposal import (
-    CampaignProposal,
     ProposalRead,
     ProposalRecord,
+    StoredCampaignProposal,
 )
 from pulseflow_agent.domain.investigation import (
     AgentMessage,
@@ -258,7 +258,7 @@ class SqlAlchemyInvestigationRepository:
                     id=item["id"],
                     investigation_id=investigation_id,
                     owner_id=item["owner_id"],
-                    proposal=CampaignProposal.model_validate(item["proposal_json"]),
+                    proposal=StoredCampaignProposal.model_validate(item["proposal_json"]),
                     status=item["status"],
                     draft_id=item["draft_id"],
                     scope_version=item["scope_version"],
@@ -308,7 +308,7 @@ class SqlAlchemyInvestigationRepository:
         record = ProposalRecord(
             id=row["id"], investigation_id=row["investigation_id"],
             owner_id=row["owner_id"],
-            proposal=CampaignProposal.model_validate(row["proposal_json"]),
+            proposal=StoredCampaignProposal.model_validate(row["proposal_json"]),
             status=row["status"], draft_id=row["draft_id"],
             scope_version=row["scope_version"],
             created_at=_utc(row["created_at"]), updated_at=_utc(row["updated_at"]),

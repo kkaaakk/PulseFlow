@@ -27,9 +27,14 @@ class LocalAuthPropertiesTest {
     void describesAdminAndDoesNotExposePassword() {
         LocalAuthProperties properties = new LocalAuthProperties();
 
+        assertThat(properties.describe(1L)).isNull();
+        assertThat(properties.authenticate(1L, "test-only-admin-secret")).isNull();
+        properties.setAdminPassword("test-only-admin-secret");
         assertThat(properties.describe(1L))
                 .extracting(LocalAuthProperties.AuthenticatedOperator::role)
                 .isEqualTo("ADMIN");
-        assertThat(properties.describe(1L).toString()).doesNotContain("pulseflow-admin");
+        assertThat(properties.describe(1L).toString()).doesNotContain("test-only-admin-secret");
+        properties.setAdminPassword(" ");
+        assertThat(properties.describe(1L)).isNull();
     }
 }

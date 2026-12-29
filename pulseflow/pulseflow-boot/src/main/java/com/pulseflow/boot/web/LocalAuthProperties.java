@@ -55,6 +55,7 @@ public class LocalAuthProperties {
             return new AuthenticatedOperator(operatorId, "OPERATOR", operatorName);
         }
         if (loginId.equals(adminId)) {
+            if (!localEnabled || adminPassword == null || adminPassword.isBlank()) return null;
             return new AuthenticatedOperator(adminId, "ADMIN", adminName);
         }
         return new AuthenticatedOperator(loginId, "OPERATOR", "Operator " + loginId);

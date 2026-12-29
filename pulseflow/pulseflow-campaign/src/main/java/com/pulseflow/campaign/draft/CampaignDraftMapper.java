@@ -30,6 +30,16 @@ public interface CampaignDraftMapper extends BaseMapper<CampaignDraft> {
     @Update("UPDATE campaign_ai_draft SET root_id=id WHERE id=#{id} AND root_id IS NULL")
     int initializeRoot(Long id);
 
+    @Update("""
+        UPDATE campaign_ai_draft
+           SET schema_version=#{schemaVersion}, validation_status=#{validationStatus},
+               validation_errors_json=#{validationErrorsJson}, warnings_json=#{warningsJson},
+               estimated_audience_count=#{estimatedAudienceCount}, profile_data_version=#{profileDataVersion},
+               preview_at=#{previewAt}, updated_at=#{updatedAt}
+         WHERE id=#{id} AND confirmed_campaign_id IS NULL AND validation_status<>'CONFIRMED'
+        """)
+    int savePreview(CampaignDraft draft);
+
     @Select("SELECT * FROM campaign_ai_draft WHERE root_id=#{root} ORDER BY revision DESC LIMIT 1")
     CampaignDraft findLatest(Long root);
 
@@ -46,7 +56,7 @@ public interface CampaignDraftMapper extends BaseMapper<CampaignDraft> {
         UPDATE campaign
            SET approval_status=IF(#{approve},'APPROVED','REJECTED'),
                approved_version=IF(#{approve},business_version,NULL),
-               reviewed_by=#{actor}, reviewed_at=CURRENT_TIMESTAMP, review_reason=#{reason},
+               reviewed_by=#{actor}, reviewed_at=#{now}, review_reason=#{reason},
                status=IF(#{approve},'ACTIVE','DRAFT')
          WHERE id=#{id} AND status='DRAFT' AND approval_status='PENDING'
            AND business_version=#{revision} AND reviewed_by IS NULL

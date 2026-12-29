@@ -561,10 +561,10 @@ stateDiagram-v2
 ```
 
 - **不可变版本**：`root_id + revision` 唯一；修改不覆盖旧行。关键修改（人群条件、文案、时间、渠道、目标、频控）一律产生新行，旧 Campaign 立即 `CANCELLED` 使其审批授权失效；已存在 `campaign_execution` 或 `delivery_task` 的活动拒绝修改（需另建方案）。
-- **创建/修改幂等**：`requestId` 唯一；相同 `requestId` + 相同操作员 + 相同 DSL 返回原草稿，不同操作员返回 403，内容不同返回 409。编辑生成新版本时相同 `requestId` 重放返回该新版本，不复建。
+- **创建/修改幂等**：`requestId` 唯一。同操作员、同 DSL、同操作意图复用结果；不同操作员返回 403，内容或原版本不同返回 409。建根稿与生成下一版分别绑定各自的请求键。根稿写入及根 ID 初始化在同一事务完成。
 - **提交审批幂等**：根行 `FOR UPDATE` → 最新版本行锁；`campaign.source_draft_id` 唯一；重复 confirm 返回同一 `campaignId`（`idempotent=true`）。
-- **审批幂等与并发**：审批服务仅允许 `ADMIN` 且禁止审批自己创建的活动；条件更新 `WHERE status='DRAFT' AND approval_status='PENDING' AND business_version=revision AND reviewed_by IS NULL`。相同决定仅在结果仍有效（批准后仍 `ACTIVE`；驳回后仍 `DRAFT`）时幂等返回；相反决定、被取消/被替代的旧活动一律 409。批准同时校验 `start_time > now` 并写入 `approved_version`、`status=ACTIVE`。
-- **审批与修改/调度并发**：编辑先锁根与旧 Campaign 行（`FOR UPDATE`）再检查是否已有执行/任务并写新版本；调度创建实例用 `FOR UPDATE` 锁 Campaign 再复核 `authorizedSchedule`（含当前草稿版本检查）；仍持有 `CampaignConfigChanged` 缓存失效事件。
+- **审批幂等与并发**：审批服务仅允许 `ADMIN` 且禁止自审。活动行锁串行化同一活动的决定，条件更新只接受当前待审批版本。原审批人以相同版本、决定和去除首尾空白的理由重放，且草稿关联仍是当前已确认版本时，返回 `idempotent=true`。批准重放须为 `ACTIVE/APPROVED` 且批准版本相符，驳回重放须为 `DRAFT/REJECTED` 且无批准版本。改判、理由变更、其他审批人、取消和替代均返回 409。批准同时校验执行时间仍在未来。
+- **审批与修改/调度并发**：确认、改稿和刷新预估均按根稿、最新版本顺序加锁，使用锁定版本的状态。确认和改稿使用 Read Committed 读取刚提交的活动及执行事实。刷新只写未确认版本的预估字段，查询失败会清除上次预估的值、数据版本和时间。编辑再锁旧活动，确认没有执行或任务后才替代。调度持活动行锁复核当前授权。
 
 **与 Phase 01 设计的差异**：未增加 `approved_until`、`approved_digest` 独立列——审批绑定不可变草稿版本行与 `business_version`，最终发送文案由 Campaign 行与任务内容一致性校验保证；执行窗口用 `campaign.end_time = 原定执行时间 + 60 分钟`（`pulseflow.campaign.execution-window-minutes`）而非独立授权期限字段。未新增独立操作审计流水表：版本行与 Campaign 审批列保留每次决定；执行/任务表 `last_error` 记录资格拒绝码。该取舍在单级审批与演示域内满足追溯，但跨多次人工操作的系统级审计流水为已知限制，Phase 04 前可评估补充。
 
@@ -582,7 +582,7 @@ stateDiagram-v2
 | 发送成功率 | `DELIVERED / SENT`（`deliveryRate`） |
 
 - **Web**：`WebDtos.CampaignListItem` 下发 `sent/delivered/clicked/converted/deliveryRate/clickRate/conversionRate`，前端不再本地用 `clicked/sent` 计算；详情 `deliverySummary` 同源，`attributionSummary` 分列 `convertedUsers` 与 `attributionRecords`；`AudienceView` 返回来源草稿的 `estimatedCount/dataVersion/previewAt`（无来源草稿为 `null` + `UNKNOWN`）。列表与详情共用 `PerformanceSummaryCalculator.readCurrent`。
-- **总览**：`dashboardSummary` 的发送成功率分母改为今日发送尝试数，点击与归因转化按去重人数，另给出归因记录数；前端移除静态“环比/告警/待处理”假数据，改为口径说明。
+- **总览**：与 Agent 窗口查询统一按首次发送尝试时间划分发送任务。跨日恢复成功的任务计入原尝试日的成功分子。点击和转化分别按点击时间与归因时间去重，归因记录单列。Web 列表及详情按单场累计统计。
 - **Agent**：`/campaigns/{id}/performance` 在原字段外返回 `estimatedAudienceCount、previewAt、executionStatus、approvalStatus、attributedConversions（记录数）、taskCount、status、maturity=PROVISIONAL`；窗口事件查询（metrics/*）与单场累计绩效（performance）语义分开；零分母给 0 并带 `zero_denominator_rate_is_zero` 警告；`compare` 区分百分点差与相对变化（基期 0 时 `relativeDelta=null` + `baseline_zero`）。
 - 保留 Last-Touch 归因与归因窗口规则不变；跨日去重按窗口/活动整体计算，不将每日去重人数相加。
 
@@ -595,19 +595,20 @@ stateDiagram-v2
 
 ### 13.7 调度与最终发送复核
 
+- **定时活动范围**：Phase 02 可执行的 SCHEDULED 仅为单次站内信召回。`DecisionEngine` 在预估与调度都强制执行启用账号、近 7 天活跃至少 2 天、近 30 天成功支付 0 笔的召回基础条件。DSL 的 `orderCount30d` 仅允许 `EQ 0`，即使省略该项，基础条件仍生效。近期付费复购和不限制支付的定时活动无现行执行入口。建任务与消费分别复查成功支付事实，消费无需重跑完整圈选。EVENT 和 DELAYED 不应用召回支付窗口。
 - **调度**（`CampaignSelectionJob` + `DeliveryService.createScheduledPage`）：仅处理 `ACTIVE + SCHEDULED + APPROVED + source_draft_id 非空 + business_version=approved_version`、到点且处于执行窗口内的活动；创建实例与分页前再次用 `DeliveryEligibility.authorizedSchedule` 校验活动状态、批准版本、当前草稿、原定时点、审批人非创建人、渠道与截止时间；`FOR UPDATE` 锁活动、`FOR SHARE` 创建任务，沿用执行批次唯一键、任务去重键与既有恢复。
 - **最终发送复核**（`DeliveryConsumer`，在频道回执恢复之后、频控与渠道副作用之前）：`DeliveryEligibility.rejection` 重新读取 Campaign 与任务，校验活动/版本/草稿/执行归属/内容/渠道/定时点；`SCHEDULED` 任务再查启用状态、最近 30 天支付事实；最后查偏好（免打扰、退订、已转化）。不合格以 `CANCELLED + 拒绝码` 终结且不产生发送尝试；数据库/偏好查询异常向外抛出，走既有 `WAIT_RETRY`/恢复路径，不当作“仍可发送”。已存在渠道回执优先恢复为成功，不重发；保留频控 Lua 原子检查、渠道回执唯一键、EMAIL 未知结果保护与调度补偿。复核与外部渠道副作用之间存在不可避免的并发窗口，不承诺外部渠道严格 Exactly Once。
 
 ### 13.8 身份、权限与只读授权
 
-- **会话与角色**：复用 Sa-Token 与 `LocalAuthProperties`（`OPERATOR` 1024 / `ADMIN` 1）。`application.yml` 移除默认管理员口令（`PULSEFLOW_ADMIN_PASSWORD` 为空即禁用管理员登录），`DevLoginController` 仅允许配置的运营账号且不能指定管理员；测试 compose 显式设置测试专用管理员口令。生产仍需接入企业身份源。
+- **会话与角色**：复用 Sa-Token 与 `LocalAuthProperties`（`OPERATOR` 1024 / `ADMIN` 1）。`PULSEFLOW_ADMIN_PASSWORD` 为空时，既有会话也无法取得审批角色。开发登录仅限配置的运营账号。测试 Compose 使用隔离的测试口令。使用 Redis 会话的存量部署在首次启用审批前应撤销旧管理员会话并由审批人重新登录。正式部署仍需接入企业身份源。
 - **服务端强制**：`CampaignSession` 从登录会话解析角色/操作员；`CampaignAccess` 按请求绑定主体并对 Web 查询与 Agent 查询统一加 `created_by` 范围（管理员为审查范围内的全量）。草稿可见性：运营仅本人草稿；审批人仅已提交审批的草稿。审批接口 `/api/campaigns/{id}/decision` 仅 Web 会话且 `ADMIN`、禁止自审，不属于内部 Agent 工具面。
 - **Agent 只读授权**：`AgentProposalGateway` 在真实登录后为调查调用签发随机 36 位 `X-PulseFlow-Read-Scope`（Redis，3 分钟 TTL），与机器令牌 `X-PulseFlow-Agent-Token` 分离；Python 在服务认证后写入 `ContextVar`（按请求隔离、后台任务创建时继承副本），工具调用原样转发该头；Java `AgentToolController` 用 `AgentReadScope.resolve` 解析主体后绑定 `CampaignAccess`，无/过期/非法 scope 一律 403。该授权只允许聚合读取与预估，不能写草稿、审批或执行；不得由模型传入 operatorId。
 - **接口保护**：`/api/events` 仅 `POST` 公开，其余 `/api/**` 需登录；Agent 内部接口机器令牌缺失即 503、错误/缺失 401。日志与错误响应不回显查询原文、SQL 或凭证。
 
 ### 13.9 统一业务 SOP
 
-- 唯一源：`pulseflow-agent/src/pulseflow_agent/sop/marketing.md`，版本 `2026-12-29.1`，包含 `marketing-analysis`、`campaign-planning`、`campaign-review` 三模块（指标口径、百分点/相对变化、事实与推测、禁止无证据因果、圈选 DSL 能力、预估失败/截断、IN_APP/Asia/Shanghai、两条核准无优惠文案、禁止编造权益、建稿与审批边界、复盘漏斗与归因非增量等）。
+- 唯一源：`pulseflow-agent/src/pulseflow_agent/sop/marketing.md`，版本 `2026-12-29.2`，覆盖营销分析、策划和复盘。服务向模型提供上海业务时间供相对日期解析。用户假设数字可用于情景计算，业务事实以 Java 聚合证据为准。
 - `agent/instructions.py` 只保留运行时安全规则，正文通过 `importlib.resources` 加载 SOP 拼接；`SOP_DIGEST`（SHA-256 前 12 位）写入调查 trace 的 `agent.sop.digest` 属性；Hatchling 打包整个包目录，Docker 构建复制 `src` 时保留 SOP 文件。Phase 03 可由同源生成 WorkBuddy Skill，不在 Python 端重复维护业务规则；未引入 RAG/向量库。
 
 ### 13.10 Java API 契约（实际实现）
@@ -656,16 +657,24 @@ stateDiagram-v2
 |---|---|---|
 | A/B 单元与模拟接口 | Java：`mvn -o test` 全通过（含草稿版本/幂等、审批权限/幂等/冲突/自审、执行资格复核、指标口径、Web 数据范围、Agent 工具、迁移前 SQL 行为）；Python：`uv run ruff check .`、`mypy src tests`、`uv run pytest -q` 全通过（含契约窗口版本、SOP 加载/摘要、lookup、预估计数边界、授权上下文隔离、22 条离线评测）；前端：`npm run typecheck`、`npm run lint`、`npm run test`、`npm run build` 全通过 | 模型均为 TestModel/FunctionModel/MockTransport；未调用真实模型 |
 | C 数据库集成 | `PULSEFLOW_TEST_DOCKER=true mvn -o verify`：MySQL 8 Testcontainers 上 `CampaignApprovalMigrationIT`（空库 V1→V14、V13→V14 升级与历史兼容、唯一键）、`AgentMetricQueryIT`、`DeliveryTaskMigrationIT`、`BusinessRuntimeBootstrapIT` 等；`CampaignApprovalFlowIT` 使用真实 Spring Boot + MySQL + Redis + Kafka：HTTP 创建草稿→修改新版本→提交→无权限 403→过期版本 409→批准→改稿使旧活动 CANCELLED 且旧审批不可复用→重新提交与批准→运行 `CampaignSelectionJob`→Kafka `DeliveryConsumer`→模拟站内信 3 条→Agent 绩效（PROVISIONAL）与 Web 列表一致；驳回版本到点不执行且不可再批准 | 测试部署在单机 Docker；未在真实多实例并发负载下验证 |
-| D 跨服务真实 Java↔Python | 仅通过契约单元测试（Python MockTransport 模拟 Java，Java 真实 HTTP/DB 测试）；未启动真实 Java + Python 双进程联调 | 跨进程真实联调、`testing/agent_smoke.py` 的 compose 冒烟未在本次环境重跑 |
+| D 跨服务真实 Java↔Python | Java 容器、Python Uvicorn、隔离 MySQL、Redis 和 Kafka 独立运行。通过 Java 会话网关进入 Python，Pydantic AI 工具以真实 HTTP 回调 Java。7 个工具通过，含 2 人与 0 人预估，Python 解析真实 `window-20261229-1323`，错误机器凭据返回 401 | 使用 FunctionModel 驱动工具调用。真实业务服务和数据库提供查询数据 |
 | E 异步营销链路 | `MarketingClickPipelineIT` 53 项全通过（真实 HTTP/Kafka/MySQL/Redis：事件→决策→任务→发送→点击→归因→绩效；含已批准草稿夹具的定时调度、频控、重试、回执恢复）；其中 `CampaignApprovalFlowIT` 覆盖真实草稿审批后的定时投递 | 真实外部渠道不接入；仅模拟 IN_APP/EMAIL；未做生产级性能/长稳测试 |
-| F 真实模型 | **未验证**（本环境未配置且不得擅自使用外部模型凭证） | 所有“模型”结论仅限离线 TestModel/FunctionModel |
-| G 浏览器交互 | `npm run test:e2e`（Playwright + Chromium，演示模式 5 项全通过）：活动列表/详情口径、运营草稿修改、审批入口对运营不可见、待审批详情展示；另以 Vitest + @vue/test-utils 验证管理员批准/驳回（含重复点击保护）与 409 冲突刷新 | 未在真实后端上运行浏览器 E2E（`e2e/integration/real-backend.spec.ts` 未执行） |
+| F 真实模型 | 项目现有 DeepSeek `deepseek-flash` 的最小预检返回 HTTP 402 `insufficient_balance_error`。真实业务冒烟完成 0 条 | 恢复现有 Provider 配额后补验查询、预估、提案及复盘。此项阻塞 Phase 02 正式合并 |
+| G 浏览器交互 | Playwright 使用已安装的 Chrome，通过真实 Java/Python 后端完成查询、预估、提案生成、创建草稿、双账号驳回、修改成新版本、再次提交、批准激活及刷新验证。运营审批返回 403，已替代版本重放返回 409。现有真实后端页面测试通过 | 提案由 FunctionModel 驱动。真实定时调度与 Kafka 发送消费由 Java 集成测试验证，浏览器查看的活动尚未到执行时间 |
 | 丙样例（100→80→70→60→12→3） | 指标口径与测试按公式验证：发送成功率 60/70=85.71%、点击率 12/60=20%、转化率 3/12=25%；阈值为 Java 单测/契约与真实调度小样本（3 人全链路）验证 | **未**以 1000 合成用户完整跑出丙的全部排除数（新增支付 10/拒收 10/频控 10/失败 10）的实际链路；相关排除与失败场景由单测、资格复核单测及故障注入类既有 IT 覆盖，属分项验证而非丙整体实测 |
+
+独立合成夹具的标准答案来自固定任务、点击、归因及窗口数据。当前窗成功任务 2，上期 1，去重点击 1，CTR 为 0.5。单场累计创建 5、尝试 4、成功 3、去重点击 1、去重归因转化 1、有效归因记录 2。Python 工具证据与标准答案一致。审批和执行状态字段另由批准后实际跑完的 Java 调度集成用例验证。
+
+已保存的历史提案继续按原始 DSL 结构读取。新提案写入采用召回字段白名单，历史提案转草稿时仍由 Java 检查当前 DSL。提案建稿在调查归属行锁等待后重新读取数据库中的草稿，重复请求复用已提交结果。
+
+收尾回归执行 `PULSEFLOW_TEST_DOCKER=true mvn -o verify`。首轮完整集成回归的 53 项营销异步测试通过，审批并发一次失败，另有两次 Windows 本地套接字错误。修正事务后，最终 Java 单测 191 项和定向集成 21 项通过，涵盖审批、V14 初始化与升级、活动配置和定时支付复核。Python `ruff check .`、`mypy src tests` 与带独立 MySQL 的 `pytest -q -rs` 通过 368 项，真实模型评测按开关跳过 1 项。前端 typecheck、lint、Vitest 14 项、build、演示浏览器 5 项和真实浏览器原有用例及双账号流程通过。离线评测和营销链路专项是对应套件的子集。
 
 ### 13.13 部署与升级注意事项
 
 - 迁移：`V14__campaign_revision_approval.sql` 在应用启动时由 Flyway 执行；会修改 `campaign.status` 枚举并新增唯一索引。上线前需核对 `source_draft_id` 无重复、`campaign_ai_draft.request_id` 唯一（原有约束已保证），MySQL 版本需支持 `ENUM` 修改与 `ADD COLUMN`。不执行生产迁移由发布窗口负责；回退需先停止新流程写入，再按备份恢复（新增列可保留，旧代码不识别 `CANCELLED` 状态，回退前应将 `CANCELLED/审批中` 活动离线）。
 - 配置：`PULSEFLOW_ADMIN_PASSWORD` 必须显式设置才能启用管理员审批账号；`pulseflow.campaign.draft-ttl-hours`（默认 24）、`preview-max-age-minutes`（默认 15）、`execution-window-minutes`（默认 60）；`PULSEFLOW_AGENT_INTERNAL_TOKEN` 为 Agent 工具机器密钥，不替代业务身份。
+- Java 主程序启动时统一使用 `Asia/Shanghai`，使 UTC 容器的审批、执行和窗口计算采用相同业务日历。审批时间以应用业务时钟写入。日期区间与带偏移的 Java/Python 接口约定沿用 13.5–13.7。
+- 迁移前盘点旧定时活动及待处理消息。查看 `trigger_type='SCHEDULED'` 的 `next_trigger_at`，以及关联的 `campaign_execution` 待运行/运行批次和 `delivery_task` 非终态任务。V14 后重点检查这些活动是否没有 `source_draft_id` 或有效批准版本。旧活动的未发送任务在消费资格复核后取消，已落库成功回执照常恢复。运营应以新草稿重新核对受众、时间、渠道和文案，然后提交人工审批。历史审批记录保持原样。
 - 本地启动：`cd pulseflow && PULSEFLOW_ADMIN_PASSWORD=<admin>` 后启动 Boot；前端 `npm run dev`；Agent 需 `PULSEFLOW_AGENT_DATABASE_URL`、`PULSEFLOW_JAVA_BASE_URL`、`PULSEFLOW_AGENT_MODEL=test`（真实模型需另配 key 与 Azure PII）。
 
 ## 附录　关键源码与测试证据索引

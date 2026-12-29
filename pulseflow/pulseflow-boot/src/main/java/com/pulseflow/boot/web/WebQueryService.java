@@ -91,7 +91,8 @@ public class WebQueryService {
         long todayAttempts = count("SELECT COUNT(*) FROM delivery_task "
                 + "WHERE first_send_attempt_at >= ? AND first_send_attempt_at < ?", start, end);
         long todayDelivered = count("SELECT COUNT(*) FROM delivery_task "
-                + "WHERE status = 'SENT' AND sent_at IS NOT NULL AND sent_at >= ? AND sent_at < ?", start, end);
+                + "WHERE status = 'SENT' AND sent_at IS NOT NULL "
+                + "AND first_send_attempt_at >= ? AND first_send_attempt_at < ?", start, end);
         long todayClicks = count("SELECT COUNT(DISTINCT c.user_id)" + ClickEventMapper.VALID_FROM
                 + "WHERE" + ClickEventMapper.VALID_WHERE + "AND c.click_time >= ? AND c.click_time < ?", start, end);
         long todayConversions = count("SELECT COUNT(DISTINCT a.user_id)" + AttributionRecordMapper.VALID_FROM
@@ -124,8 +125,9 @@ public class WebQueryService {
                 hourStart,
                 24);
         List<WebDtos.TrendPoint> deliveries = dailyTrend(
-                "SELECT DATE_FORMAT(sent_at, '%Y-%m-%d') AS bucket, COUNT(*) AS value "
-                        + "FROM delivery_task WHERE status = 'SENT' AND sent_at >= ? GROUP BY bucket ORDER BY bucket",
+                "SELECT DATE_FORMAT(first_send_attempt_at, '%Y-%m-%d') AS bucket, COUNT(*) AS value "
+                        + "FROM delivery_task WHERE status = 'SENT' AND sent_at IS NOT NULL "
+                        + "AND first_send_attempt_at >= ? GROUP BY bucket ORDER BY bucket",
                 dayStart.atStartOfDay(),
                 safeDays);
         List<WebDtos.TrendPoint> conversions = dailyTrend(
@@ -461,7 +463,8 @@ public class WebQueryService {
                 campaign.getNextTriggerAt(), campaign.getLastTriggerAt(), campaign.getCreatedAt(),
                 campaign.getUpdatedAt(), campaign.getCreatedBy(), campaign.getSourceDraftId(),
                 campaign.getBusinessVersion(), campaign.getApprovalStatus(), campaign.getApprovedVersion(),
-                campaign.getReviewedBy(), campaign.getReviewedAt(), campaign.getReviewReason());
+                campaign.getReviewedBy(), campaign.getReviewedAt(), campaign.getReviewReason(),
+                campaign.getMessageTemplate());
     }
 
     /**

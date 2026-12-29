@@ -34,6 +34,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,6 +49,7 @@ import static org.awaitility.Awaitility.await;
 @Testcontainers
 @DirtiesContext
 @SpringBootTest(classes = PulseFlowApplication.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        useMainMethod = SpringBootTest.UseMainMethod.ALWAYS,
         properties = {"pulseflow.agent.internal-token=" + CampaignApprovalFlowIT.AGENT_TOKEN,
                 "pulseflow.auth.admin-password=" + CampaignApprovalFlowIT.ADMIN_PASSWORD,
                 "logging.level.com.pulseflow=INFO", "otel.sdk.disabled=true"})
@@ -58,8 +61,8 @@ class CampaignApprovalFlowIT {
     static final AtomicLong IDS = new AtomicLong(700_000);
 
     static {
-        // Business code compares server-local LocalDateTime values; pin the host zone for stable +08:00 checks.
-        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+        // Verify application startup aligns a UTC host with the Shanghai schedule and windows.
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
     }
 
     @Container static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.0")
@@ -175,11 +178,16 @@ class CampaignApprovalFlowIT {
 
     @Test
     void fullApprovalRevisionSupersessionAndScheduledDeliveryFlow() throws Exception {
+        assertThat(ZoneId.systemDefault()).isEqualTo(ZoneId.of("Asia/Shanghai"));
         seedUser(2, 0, 1);
         seedUser(2, 0, 1);
         seedUser(3, 0, 1);
         seedUser(5, 1, 1);  // has paid order -> excluded from preview and task creation
         seedUser(5, 0, 0);  // disabled -> excluded
+        long newlyPaid = seedUser(5, 0, 1);
+        LocalDateTime paidAt = LocalDateTime.now().minusMinutes(1).withNano(0);
+        jdbc.update("INSERT INTO user_event(event_id,user_id,event_type,event_time,received_at,effective_event_time) "
+                        + "VALUES (?,?,'ORDER_PAID',?,?,?)", newRequestId(), newlyPaid, paidAt, paidAt, paidAt);
 
         String operator = login(1024L, OPERATOR_PASSWORD);
         String admin = login(1L, ADMIN_PASSWORD);
@@ -218,12 +226,14 @@ class CampaignApprovalFlowIT {
                 .path("current").asBoolean()).isFalse();
 
         // 3. Submitting the same revision twice is idempotent.
-        long campaign1 = okData(call(HttpMethod.POST, "/api/campaign-drafts/" + draft2 + "/confirm", operator, null),
-                HttpStatus.OK).path("campaignId").asLong();
-        JsonNode replaySubmit = okData(call(HttpMethod.POST, "/api/campaign-drafts/" + draft2 + "/confirm", operator, null),
-                HttpStatus.OK);
+        String submitPath = "/api/campaign-drafts/" + draft2 + "/confirm";
+        var concurrentSubmit = CompletableFuture.supplyAsync(
+                () -> okData(call(HttpMethod.POST, submitPath, operator, null), HttpStatus.OK));
+        JsonNode submit = okData(call(HttpMethod.POST, submitPath, operator, null), HttpStatus.OK);
+        JsonNode replaySubmit = concurrentSubmit.get(10, TimeUnit.SECONDS);
+        long campaign1 = submit.path("campaignId").asLong();
         assertThat(replaySubmit.path("campaignId").asLong()).isEqualTo(campaign1);
-        assertThat(replaySubmit.path("idempotent").asBoolean()).isTrue();
+        assertThat(replaySubmit.path("idempotent").asBoolean()).isNotEqualTo(submit.path("idempotent").asBoolean());
         assertThat(jdbc.queryForObject("SELECT status FROM campaign WHERE id=?", String.class, campaign1))
                 .isEqualTo("DRAFT");
         assertThat(jdbc.queryForObject("SELECT approval_status FROM campaign WHERE id=?", String.class, campaign1))
@@ -316,6 +326,16 @@ class CampaignApprovalFlowIT {
         assertThat(performance.path("approvalStatus").asText()).isEqualTo("APPROVED");
         assertThat(performance.path("executionStatus").asText()).isEqualTo("DONE");
         assertThat(performance.path("maturity").asText()).isEqualTo("PROVISIONAL");
+        ResponseEntity<JsonNode> recent = http.exchange("/internal/v1/agent-tools/campaigns/lookup?recent=true",
+                HttpMethod.GET, new HttpEntity<>(agentHeaders), JsonNode.class);
+        assertThat(recent.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(recent.getBody().path("candidates")).anyMatch(item -> item.path("campaignId").asLong() == campaign2)
+                .noneMatch(item -> item.path("campaignId").asLong() == campaign1);
+        ResponseEntity<JsonNode> differentCase = http.exchange(
+                "/internal/v1/agent-tools/campaigns/lookup?name={name}", HttpMethod.GET,
+                new HttpEntity<>(agentHeaders), JsonNode.class, "澄露护肤定时召回 V3");
+        assertThat(differentCase.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(differentCase.getBody().path("candidates").size()).isZero();
 
         // 9. Operator web query sees own campaign metrics from the same calculator.
         JsonNode page = okData(call(HttpMethod.GET, "/api/campaigns?page=1&pageSize=20", operator, null), HttpStatus.OK);
@@ -343,8 +363,13 @@ class CampaignApprovalFlowIT {
         long campaignId = okData(call(HttpMethod.POST, "/api/campaign-drafts/" + draft.path("draftId").asLong()
                 + "/confirm", operator, null), HttpStatus.OK).path("campaignId").asLong();
 
-        okData(call(HttpMethod.POST, "/api/campaigns/" + campaignId + "/decision", admin,
-                Map.of("revision", 1, "approve", false, "reason", "人群范围需要重新核对")), HttpStatus.OK);
+        String decisionPath = "/api/campaigns/" + campaignId + "/decision";
+        var rejection = Map.of("revision", 1, "approve", false, "reason", "人群范围需要重新核对");
+        var concurrentReject = CompletableFuture.supplyAsync(
+                () -> okData(call(HttpMethod.POST, decisionPath, admin, rejection), HttpStatus.OK));
+        JsonNode decision = okData(call(HttpMethod.POST, decisionPath, admin, rejection), HttpStatus.OK);
+        assertThat(concurrentReject.get(10, TimeUnit.SECONDS).path("idempotent").asBoolean())
+                .isNotEqualTo(decision.path("idempotent").asBoolean());
         assertThat(jdbc.queryForObject("SELECT status FROM campaign WHERE id=?", String.class, campaignId))
                 .isEqualTo("DRAFT");
         assertThat(jdbc.queryForObject("SELECT approval_status FROM campaign WHERE id=?", String.class, campaignId))

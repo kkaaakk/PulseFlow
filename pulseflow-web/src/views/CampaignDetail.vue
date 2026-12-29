@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Calendar, DataAnalysis, Message, Promotion, User } from '@element-plus/icons-vue'
@@ -30,46 +30,36 @@ const canDecide = computed(() => isReviewer.value && campaign.value?.status === 
  * 并行加载路由中 Campaign 的详情与触达趋势，统一处理错误与加载状态。
  */
 const load = async () => {
+  const id = campaignId.value
   loading.value = true
+  detail.value = undefined
   try {
-    const [campaignResult, trendResult] = await Promise.all([getCampaign(campaignId.value), getCampaignDeliveryTrend(campaignId.value)])
+    const [campaignResult, trendResult] = await Promise.all([getCampaign(id), getCampaignDeliveryTrend(id)])
+    if (id !== campaignId.value) return
     detail.value = campaignResult
     deliveryTrend.value = trendResult
   } catch (error) {
+    if (id !== campaignId.value) return
     const status = (error as { response?: { status?: number } })?.response?.status
     ElMessage.error(status === 404 ? '活动不存在或无权访问。' : '活动详情加载失败，请稍后重试。')
   } finally {
-    loading.value = false
+    if (id === campaignId.value) loading.value = false
   }
 }
 
 /**
  * 按规则名称寻找配置并序列化为 JSON；规则或配置不可用时返回缺失占位符。
  */
-const configValue = (key: string) => {
-  const config = detail.value?.rules.find((rule) => rule.name === key)?.config
+const configValue = (config: unknown) => {
   return typeof config === 'object' && config !== null ? JSON.stringify(config) : '—'
 }
-
-/**
- * 从规则配置中读取阈值，用于展示可读的人群条件；缺失时回退到默认召回条件。
- */
-const ruleThreshold = (name: string): number | null => {
-  const config = detail.value?.rules.find((rule) => rule.name === name)?.config
-  if (typeof config !== 'object' || config === null) return null
-  const raw = (config as Record<string, unknown>).threshold
-  return typeof raw === 'number' ? raw : null
-}
-const audienceRuleText = computed(() => {
-  const activeDays = ruleThreshold('activeDays7d') ?? 2
-  return `账号启用 · 近 7 天活跃至少 ${activeDays} 天 · 近 30 天支付订单为 0`
-})
 
 /**
  * 审批人对当前待审业务版本批准或驳回；409 表示版本已变化，提示刷新。
  */
 const decide = async (approve: boolean) => {
-  if (!campaign.value || campaign.value.businessVersion == null || deciding.value) return
+  const shown = campaign.value
+  if (!shown || shown.businessVersion == null || deciding.value) return
   let reason = ''
   if (approve) {
     try {
@@ -85,9 +75,10 @@ const decide = async (approve: boolean) => {
       reason = result.value.trim()
     } catch { return }
   }
+  if (shown !== campaign.value || deciding.value) return
   deciding.value = true
   try {
-    const result = await decideCampaign(campaign.value.id, campaign.value.businessVersion, approve, approve ? '核对通过' : reason)
+    const result = await decideCampaign(shown.id, shown.businessVersion, approve, approve ? '核对通过' : reason)
     ElMessage.success(result.approvalStatus === 'APPROVED' ? '已批准并激活。' : '已驳回当前版本。')
     await load()
   } catch (error) {
@@ -101,7 +92,7 @@ const decide = async (approve: boolean) => {
   }
 }
 
-onMounted(load)
+watch(campaignId, load, { immediate: true })
 </script>
 
 <template>
@@ -156,11 +147,11 @@ onMounted(load)
         <section class="panel">
           <div class="panel-header"><h2 class="panel-title">人群规则</h2><span class="panel-subtitle">{{ detail.audience.calculationMode || 'AUTHORITATIVE' }}</span></div>
           <div class="panel-body">
-            <p v-if="campaign.triggerType === 'SCHEDULED'" class="panel-subtitle">{{ audienceRuleText }}</p>
+            <p v-if="campaign.triggerType === 'SCHEDULED'" class="panel-subtitle">定时召回基础条件：账号启用 · 近 7 天活跃至少 2 天 · 近 30 天支付订单为 0。另需满足下列启用规则。</p>
             <p v-if="campaign.triggerType === 'DELAYED'" class="panel-subtitle">加购后等待 {{ campaign.delaySeconds ?? '—' }} 秒，到期时商品仍在购物车才触达。</p>
             <div v-if="detail.rules.length" class="rule-list">
               <div v-for="rule in detail.rules" :key="rule.id" class="rule-row">
-                <div><div class="rule-code">{{ rule.name }}</div><div class="rule-type">{{ rule.type }} · {{ configValue(rule.name) }}</div></div>
+                <div><div class="rule-code">{{ rule.name }}</div><div class="rule-type">{{ rule.type }} · {{ configValue(rule.config) }}</div></div>
                 <StatusTag :status="rule.enabled ? 'VALIDATED' : 'PAUSED'" :label="rule.enabled ? '启用' : '停用'" />
               </div>
             </div>
@@ -184,6 +175,7 @@ onMounted(load)
           <div class="panel-body">
             <div class="setting-row"><span class="field-label"><el-icon><Calendar /></el-icon> 触发</span><strong>{{ campaign.triggerType }}</strong></div>
             <div class="setting-row"><span class="field-label"><el-icon><Message /></el-icon> 渠道</span><strong>{{ campaign.channel }}</strong></div>
+            <div class="setting-row"><span class="field-label">触达文案</span><strong>{{ campaign.messageTemplate || '—' }}</strong></div>
             <div class="setting-row"><span class="field-label"><el-icon><User /></el-icon> 日频控</span><strong>{{ campaign.userDailyLimit ?? '—' }} 次 / 用户</strong></div>
             <div class="setting-row"><span class="field-label"><el-icon><Promotion /></el-icon> 周频控</span><strong>{{ campaign.campaignWeeklyLimit ?? '—' }} 次 / 活动</strong></div>
             <div class="setting-row"><span class="field-label"><el-icon><DataAnalysis /></el-icon> 预估数据版本</span><strong>{{ detail.audience.dataVersion || '—' }}</strong></div>

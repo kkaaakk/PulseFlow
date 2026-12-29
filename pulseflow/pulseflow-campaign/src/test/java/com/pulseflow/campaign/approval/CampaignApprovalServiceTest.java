@@ -8,6 +8,8 @@ import com.pulseflow.entity.Campaign;
 import com.pulseflow.mapper.CampaignMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,7 +37,7 @@ class CampaignApprovalServiceTest {
         campaign = Campaign.builder().id(500L).name("召回").status("DRAFT").triggerType("SCHEDULED")
                 .channel("IN_APP").approvalStatus("PENDING").businessVersion(2).sourceDraftId(88L)
                 .createdBy(1024L).startTime(java.time.LocalDateTime.now().plusHours(1)).build();
-        when(campaigns.selectById(500L)).thenReturn(campaign);
+        when(campaigns.selectForSummaryUpdate(500L)).thenReturn(campaign);
         when(campaigns.isCurrentConfirmedDraft(any())).thenReturn(true);
     }
 
@@ -47,6 +49,7 @@ class CampaignApprovalServiceTest {
             campaign.setApprovalStatus("APPROVED");
             campaign.setApprovedVersion(2);
             campaign.setReviewedBy(1L);
+            campaign.setReviewReason("核对通过");
             return 1;
         });
         CampaignApprovalService.DecisionResult result = service.decide(500L, 2, true, "核对通过");
@@ -57,6 +60,8 @@ class CampaignApprovalServiceTest {
 
         CampaignApprovalService.DecisionResult replay = service.decide(500L, 2, true, "核对通过");
         assertThat(replay.idempotent()).isTrue();
+        assertThatThrownBy(() -> service.decide(500L, 2, false, "核对通过"))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("decision_already_recorded");
         verify(drafts, times(1)).decide(any(), any(), any(), anyBoolean(), any(), any());
     }
 
@@ -83,11 +88,13 @@ class CampaignApprovalServiceTest {
         when(drafts.decide(eq(500L), eq(2), eq(1L), eq(false), eq("人群过窄"), any())).thenAnswer(inv -> {
             campaign.setApprovalStatus("REJECTED");
             campaign.setReviewedBy(1L);
+            campaign.setReviewReason("人群过窄");
             return 1;
         });
         CampaignApprovalService.DecisionResult result = service.decide(500L, 2, false, " 人群过窄 ");
         assertThat(result.approvalStatus()).isEqualTo("REJECTED");
         assertThat(campaign.getStatus()).isEqualTo("DRAFT");
+        assertThat(service.decide(500L, 2, false, "人群过窄").idempotent()).isTrue();
         verify(drafts).decide(eq(500L), eq(2), eq(1L), eq(false), eq("人群过窄"), any());
     }
 
@@ -102,34 +109,37 @@ class CampaignApprovalServiceTest {
         verify(drafts, never()).decide(any(), any(), any(), anyBoolean(), any(), any());
     }
 
-    @Test
-    void supersededApprovedCampaignCannotReplayOldAuthorization() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void cancelledOrSupersededVersionCannotReplayEvenAnExactDecision(boolean approve) {
         when(session.current()).thenReturn(reviewer);
         campaign.setReviewedBy(1L);
-        campaign.setApprovalStatus("APPROVED");
-        campaign.setApprovedVersion(2);
+        campaign.setReviewReason("原决定");
+        campaign.setApprovalStatus(approve ? "APPROVED" : "REJECTED");
+        campaign.setApprovedVersion(approve ? 2 : null);
         campaign.setStatus("CANCELLED");
-        assertThatThrownBy(() -> service.decide(500L, 2, true, "复用旧批准"))
+        assertThatThrownBy(() -> service.decide(500L, 2, approve, "原决定"))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("decision_already_recorded");
+        campaign.setStatus(approve ? "ACTIVE" : "DRAFT");
+        when(campaigns.isCurrentConfirmedDraft(campaign)).thenReturn(false);
+        assertThatThrownBy(() -> service.decide(500L, 2, approve, "原决定"))
                 .isInstanceOf(CampaignConflictException.class).hasMessageContaining("decision_already_recorded");
         verify(drafts, never()).decide(any(), any(), any(), anyBoolean(), any(), any());
     }
 
     @Test
-    void oppositeDecisionConflictsAndConcurrentSecondApproverIsRejected() {
+    void oppositeDecisionChangedReasonAndDifferentReviewerConflict() {
         when(session.current()).thenReturn(reviewer);
         campaign.setReviewedBy(1L);
+        campaign.setReviewReason("原决定");
         campaign.setApprovalStatus("REJECTED");
-        assertThatThrownBy(() -> service.decide(500L, 2, true, "改判"))
+        assertThatThrownBy(() -> service.decide(500L, 2, true, "原决定"))
                 .isInstanceOf(CampaignConflictException.class).hasMessageContaining("decision_already_recorded");
-
-        Campaign other = Campaign.builder().id(501L).status("DRAFT").approvalStatus("PENDING")
-                .businessVersion(1).sourceDraftId(89L).createdBy(1024L).startTime(java.time.LocalDateTime.now().plusHours(1)).build();
-        when(campaigns.selectById(501L)).thenReturn(other);
+        assertThatThrownBy(() -> service.decide(500L, 2, false, "修改理由"))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("decision_already_recorded");
         when(session.current()).thenReturn(new CampaignSession.User(2L, true));
-        when(drafts.decide(eq(501L), eq(1), eq(2L), eq(true), any(), any())).thenReturn(0);
-        other.setReviewedBy(1L);
-        other.setApprovalStatus("APPROVED");
-        assertThatThrownBy(() -> service.decide(501L, 1, true, "并发"))
+        assertThatThrownBy(() -> service.decide(500L, 2, false, "原决定"))
                 .isInstanceOf(CampaignConflictException.class).hasMessageContaining("decision_already_recorded");
+        verify(drafts, never()).decide(any(), any(), any(), anyBoolean(), any(), any());
     }
 }

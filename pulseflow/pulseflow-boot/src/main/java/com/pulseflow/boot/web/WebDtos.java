@@ -116,7 +116,8 @@ public final class WebDtos {
             Integer approvedVersion,
             Long reviewedBy,
             LocalDateTime reviewedAt,
-            String reviewReason
+            String reviewReason,
+            String messageTemplate
     ) {
     }
 

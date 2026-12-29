@@ -24,10 +24,12 @@ vi.mock('vue-router', () => ({
 }))
 
 const baseDsl = {
+  schemaVersion: 1,
   campaignName: '澄露护肤定时召回', objective: 'RETENTION', channel: 'IN_APP',
   audience: { logic: 'AND' as const, conditions: [
-    { field: 'activeDays7d', operator: 'GTE', value: 2 },
-    { field: 'orderCount30d', operator: 'EQ', value: 0 },
+    { field: 'activeDays7d', operator: 'GTE', value: 2, valueType: 'INTEGER' },
+    { field: 'activeDays7d', operator: 'LTE', value: 5, valueType: 'INTEGER' },
+    { field: 'orderCount30d', operator: 'EQ', value: 0, valueType: 'INTEGER' },
   ] },
   messageContent: '澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。',
   schedule: { type: 'ONCE', sendAt: '2026-12-30T10:00:00+08:00', timezone: 'Asia/Shanghai' },
@@ -157,13 +159,11 @@ describe('Campaigns workbench', () => {
     expect(id).toBe(12)
     expect(requestId).toMatch(/^[0-9a-f-]{36}$/)
     expect(dsl.campaignName).toBe('澄露护肤定时召回第二版')
+    expect(dsl.schemaVersion).toBe(1)
     expect(dsl.channel).toBe('IN_APP')
     expect(dsl.messageContent).toBe(baseDsl.messageContent)
     expect(dsl.schedule.sendAt).toBe('2027-01-02T10:00:00+08:00')
-    expect(dsl.audience.conditions).toEqual([
-      { field: 'activeDays7d', operator: 'GTE', value: 2 },
-      { field: 'orderCount30d', operator: 'EQ', value: 0 },
-    ])
+    expect(dsl.audience.conditions).toEqual(baseDsl.audience.conditions)
     expect(dsl.promotionFacts).toEqual([])
   })
 

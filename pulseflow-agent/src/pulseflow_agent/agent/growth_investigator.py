@@ -2,6 +2,7 @@
 
 from asyncio import CancelledError, shield
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from opentelemetry import trace
@@ -163,7 +164,9 @@ class GrowthInvestigator:
             # Inspect the same visible values before adding labels such as
             # "Investigation goal:"; a safe complete concept question stays intact.
             await ctx.deps.guardrail.check(ctx.deps.workspace.context_payload())
-            context = ctx.deps.workspace.context_text()
+            business_now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="minutes")
+            context = f"Current business time (Asia/Shanghai): {business_now}\n"
+            context += ctx.deps.workspace.context_text()
             if ctx.deps.proposal_context is not None:
                 await ctx.deps.guardrail.check(ctx.deps.proposal_context.promotion_facts)
                 context += "\nOperator-authorized promotion facts (do not add or replace): " + str(
@@ -234,7 +237,7 @@ class GrowthInvestigator:
         async def get_campaign_performance(
             ctx: RunContext[AgentDependencies], campaign_id: int
         ) -> ToolObservation:
-            """Read a precomputed campaign summary, without triggering a write."""
+            """Read cumulative campaign performance from current facts without writing."""
             await ctx.deps.workspace.record_tool("get_campaign_performance")
             try:
                 response: PerformanceResponse = await ctx.deps.pulseflow.get_campaign_performance(

@@ -22,7 +22,9 @@ public class CampaignAccess {
     /** Null is reserved for an authenticated supervisor in this single-brand deployment. */
     public Long ownerFilter() {
         if (operator == null) throw new CampaignForbiddenException("missing_scope");
-        return "ADMIN".equals(auth.describe(operator).role()) ? null : operator;
+        var identity = auth.describe(operator);
+        if (identity == null) throw new CampaignForbiddenException("invalid_scope");
+        return "ADMIN".equals(identity.role()) ? null : operator;
     }
 
     public void check(Long creator) {

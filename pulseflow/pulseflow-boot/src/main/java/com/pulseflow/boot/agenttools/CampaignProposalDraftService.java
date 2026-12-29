@@ -1,6 +1,5 @@
 package com.pulseflow.boot.agenttools;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.pulseflow.campaign.draft.CampaignDraft;
 import com.pulseflow.campaign.draft.CampaignDraftMapper;
@@ -14,6 +13,7 @@ import com.pulseflow.campaign.validation.CampaignDslValidator;
 import com.pulseflow.common.util.JsonUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.HashSet;
@@ -39,13 +39,13 @@ public class CampaignProposalDraftService {
     /**
      * 校验提案、调查归属、证据引用与 DSL，在归属行锁保护下幂等生成草稿。人群预估失败则拒绝创建，整个 Java 写入过程由事务保护。
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public CampaignDraft create(String proposalId, Long operatorId) {
         AgentInvestigationOwnership.validId(proposalId);
         if (operatorId == null || operatorId <= 0) throw new CampaignForbiddenException("authentication_required");
 
         // The Java draft is authoritative after commit, even if Agent status repair is unavailable.
-        CampaignDraft existing = find(proposalId);
+        CampaignDraft existing = draftMapper.byRequest(proposalId);
         if (existing != null) return ownedDraft(existing, operatorId);
 
         JsonNode snapshot = proposals.read(proposalId);
@@ -58,7 +58,7 @@ public class CampaignProposalDraftService {
             throw new CampaignForbiddenException("proposal_forbidden");
 
         // Recheck under the owner-row lock, serializing concurrent requests for this investigation.
-        existing = find(proposalId);
+        existing = draftMapper.byRequest(proposalId);
         if (existing != null) return ownedDraft(existing, operatorId);
         if (!"GENERATED".equals(record.path("status").asText()))
             throw new CampaignConflictException("proposal_not_generated");
@@ -98,14 +98,6 @@ public class CampaignProposalDraftService {
         if (draftMapper.updateById(draft) != 1)
             throw new IllegalStateException("draft_investigation_link_failed");
         return draft;
-    }
-
-    /**
-     * 用提案 ID 作为 requestId 查询既有草稿，为重复请求提供幂等命中依据。
-     */
-    private CampaignDraft find(String proposalId) {
-        return draftMapper.selectOne(new LambdaQueryWrapper<CampaignDraft>()
-                .eq(CampaignDraft::getRequestId, proposalId));
     }
 
     /**

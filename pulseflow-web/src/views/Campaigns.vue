@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, toRaw } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
@@ -15,6 +15,7 @@ import StatusTag from '@/components/StatusTag.vue'
 import { useAuthStore } from '@/stores/auth'
 import type { CampaignListItem, PageResponse } from '@/types/api'
 import type { CampaignDraft, CampaignDsl } from '@/types/investigation'
+import { conditionText } from '@/utils/audience'
 import { formatDateTime, formatNumber, formatPercent } from '@/utils/format'
 import { approvalTone, draftStatusLabel } from '@/utils/status'
 
@@ -48,6 +49,13 @@ const editForm = reactive({
   messageContent: REMINDERS[0],
   sendAt: '',
 })
+const editableMinimum = computed(() => {
+  const conditions = editTarget.value?.dsl.audience.conditions.filter(
+    condition => condition.field === 'activeDays7d' && condition.operator === 'GTE'
+  )
+  return conditions?.length === 1 ? conditions[0] : undefined
+})
+const hasPromotion = computed(() => Boolean(editTarget.value?.dsl.promotionFacts.length))
 
 /**
  * 把接口状态映射为固定中文提示，不直接暴露后端内部异常文本。
@@ -117,14 +125,7 @@ const openCampaignRow = (row: CampaignListItem) => openCampaign(row.id)
 /**
  * 将 DSL 条件转换为运营可读的业务描述。
  */
-const audienceText = (dsl: CampaignDsl) => {
-  const parts = dsl.audience.conditions.map((condition) => {
-    if (condition.field === 'activeDays7d') return `近 7 天活跃至少 ${condition.value} 天`
-    if (condition.field === 'orderCount30d') return '近 30 天支付订单为 0'
-    return `${condition.field} ${condition.operator} ${String(condition.value)}`
-  })
-  return ['账号启用', ...parts].join(' · ')
-}
+const audienceText = (dsl: CampaignDsl) => ['账号启用', ...dsl.audience.conditions.map(conditionText)].join(' · ')
 
 /**
  * 把 datetime-local 输入按 Asia/Shanghai（+08:00）转换为带偏移的时间文本。
@@ -135,8 +136,8 @@ const toSendAt = (value: string) => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(valu
  */
 const toLocalInput = (value?: string) => {
   if (!value) return ''
-  const match = value.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/)
-  return match ? `${match[1]}T${match[2]}` : ''
+  const instant = Date.parse(value)
+  return Number.isFinite(instant) ? new Date(instant + 8 * 60 * 60 * 1000).toISOString().slice(0, 16) : ''
 }
 
 /**
@@ -145,7 +146,7 @@ const toLocalInput = (value?: string) => {
 const openEdit = (item: CampaignDraft) => {
   editTarget.value = item
   editRequestId.value = globalThis.crypto.randomUUID()
-  const activeDays = item.dsl.audience.conditions.find(condition => condition.field === 'activeDays7d')?.value
+  const activeDays = editableMinimum.value?.value
   editForm.campaignName = item.dsl.campaignName
   editForm.activeDays = typeof activeDays === 'number' ? activeDays : 2
   editForm.messageContent = item.dsl.messageContent || REMINDERS[0]
@@ -161,29 +162,29 @@ const saveEdit = async () => {
     ElMessage.warning('请填写方案名称与执行时间。')
     return
   }
-  if (!REMINDERS.includes(editForm.messageContent)) {
+  if (!hasPromotion.value && !REMINDERS.includes(editForm.messageContent)) {
     ElMessage.warning('触达文案只能从已核准的无优惠提醒中选择。')
     return
   }
-  const activeDays = Math.min(7, Math.max(1, Math.round(Number(editForm.activeDays) || 1)))
+  const original = toRaw(editTarget.value.dsl)
+  const minimum = toRaw(editableMinimum.value)
+  const activeDays = Math.min(7, Math.max(0, Math.round(Number(editForm.activeDays) || 0)))
   const dsl: CampaignDsl = {
+    ...original,
     campaignName: editForm.campaignName.trim(),
-    objective: editTarget.value.dsl.objective,
-    channel: 'IN_APP',
     audience: {
-      logic: 'AND',
-      conditions: [
-        { field: 'activeDays7d', operator: 'GTE', value: activeDays },
-        { field: 'orderCount30d', operator: 'EQ', value: 0 },
-      ],
+      ...original.audience,
+      conditions: original.audience.conditions.map(condition => condition === minimum
+        ? { ...condition, value: activeDays }
+        : condition),
     },
-    messageContent: editForm.messageContent,
-    schedule: { type: 'ONCE', sendAt: toSendAt(editForm.sendAt), timezone: 'Asia/Shanghai' },
-    frequencyCap: {
-      maxTimes: editTarget.value.dsl.frequencyCap?.maxTimes ?? 1,
-      windowHours: editTarget.value.dsl.frequencyCap?.windowHours ?? 24,
+    messageContent: hasPromotion.value ? original.messageContent : editForm.messageContent,
+    schedule: {
+      ...original.schedule,
+      sendAt: editForm.sendAt === toLocalInput(original.schedule.sendAt)
+        ? original.schedule.sendAt
+        : toSendAt(editForm.sendAt),
     },
-    promotionFacts: [],
   }
   busyDraftId.value = editTarget.value.draftId
   try {
@@ -363,7 +364,8 @@ onMounted(() => { void loadCampaigns() })
           </el-table-column>
           <el-table-column label="预估时间" width="130"><template #default="scope">{{ formatDateTime(scope.row.previewAt) }}</template></el-table-column>
           <el-table-column label="计划执行时间" width="165"><template #default="scope">{{ scope.row.dsl.schedule.sendAt || '—' }}</template></el-table-column>
-          <el-table-column label="触达文案" min-width="200"><template #default="scope">{{ scope.row.dsl.messageContent || '未填写' }}</template></el-table-column>
+          <el-table-column label="渠道" width="90"><template #default="scope">{{ scope.row.dsl.channel }}</template></el-table-column>
+          <el-table-column label="触达文案" min-width="200"><template #default="scope">{{ scope.row.dsl.messageContent || (scope.row.campaignId ? '见活动详情' : '未填写') }}</template></el-table-column>
           <el-table-column v-if="isReviewer" label="审批说明" min-width="150"><template #default="scope">{{ scope.row.reviewReason || '—' }}</template></el-table-column>
           <el-table-column label="操作" width="260" fixed="right">
             <template #default="scope">
@@ -392,13 +394,17 @@ onMounted(() => { void loadCampaigns() })
     <form @submit.prevent="saveEdit">
       <label for="draft-name">方案名称</label>
       <input id="draft-name" v-model="editForm.campaignName" maxlength="128" placeholder="例如：澄露护肤定时召回" />
-      <label for="draft-active-days">近 7 天最少活跃天数（1-7）</label>
-      <input id="draft-active-days" v-model.number="editForm.activeDays" type="number" min="1" max="7" step="1" />
-      <p class="muted">人群条件：账号启用 · 近 7 天活跃至少 {{ editForm.activeDays || 1 }} 天 · 近 30 天支付订单为 0；渠道固定为站内信（IN_APP）。</p>
-      <label for="draft-message">触达文案（仅限已核准的无优惠提醒）</label>
-      <select id="draft-message" v-model="editForm.messageContent">
-        <option v-for="text in REMINDERS" :key="text" :value="text">{{ text }}</option>
-      </select>
+      <template v-if="editableMinimum">
+        <label for="draft-active-days">近 7 天最少活跃天数（0-7）</label>
+        <input id="draft-active-days" v-model.number="editForm.activeDays" type="number" min="0" max="7" step="1" />
+      </template>
+      <p v-if="editTarget" class="muted">原人群条件 {{ audienceText(editTarget.dsl) }} · 渠道 {{ editTarget.dsl.channel }}</p>
+      <template v-if="!hasPromotion">
+        <label for="draft-message">触达文案（仅限已核准的无优惠提醒）</label>
+        <select id="draft-message" v-model="editForm.messageContent">
+          <option v-for="text in REMINDERS" :key="text" :value="text">{{ text }}</option>
+        </select>
+      </template>
       <label for="draft-send-at">计划执行时间（Asia/Shanghai）</label>
       <input id="draft-send-at" v-model="editForm.sendAt" type="datetime-local" />
       <p class="muted">修改后将重新校验并预估人群，原版本审批授权立即失效，需要重新提交审批。</p>

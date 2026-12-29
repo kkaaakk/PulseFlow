@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { cancelInvestigation, confirmDraft, createDraft, followUpInvestigation, getDraft, getInvestigation, proposeCampaign, refreshDraft, startInvestigation, watchInvestigation } from '@/api/investigations'
 import { isDemoMode } from '@/api/demo'
 import type { CampaignDraft, Investigation, PromotionFact } from '@/types/investigation'
+import { conditionText } from '@/utils/audience'
 
 const route = useRoute()
 const router = useRouter()
@@ -26,12 +27,6 @@ let generation = 0
 const running = computed(() => investigation.value?.status === 'RUNNING')
 const diagnosis = computed(() => investigation.value?.final_diagnosis)
 const canPropose = computed(() => !isDemoMode && investigation.value?.status === 'COMPLETED' && !busy.value && diagnosis.value?.status === 'DIAGNOSED' && investigation.value?.evidence.some(e => e.scope_version === investigation.value?.scope_version))
-/** 将限制在召回字段内的人群条件转换为运营可读表达，未知字段保留原样。 */
-const conditionText = (condition: { field: string; operator: string; value: unknown }) => {
-  if (condition.field === 'activeDays7d') return `近 7 天活跃至少 ${String(condition.value)} 天`
-  if (condition.field === 'orderCount30d') return `近 30 天支付订单为 ${String(condition.value)}`
-  return `${condition.field} ${condition.operator} ${String(condition.value)}`
-}
 const statusLabels: Record<string, string> = { RUNNING: '调查中', COMPLETED: '调查完成', INSUFFICIENT_EVIDENCE: '证据不足', BUDGET_EXHAUSTED: '预算已用尽', FAILED: '调查中断', CANCELLED: '已取消', OPEN: '待验证', SUPPORTED: '证据支持', WEAKENED: '证据削弱', REJECTED: '已排除' }
 /**
  * 把证据 UUID 转换为当前列表的一基序号标签，未找到时得到 E0。
@@ -245,7 +240,7 @@ async function confirm() {
       <template v-else><p v-if="running" class="muted">上一轮诊断，当前追问尚未完成。</p><p class="diagnosis-summary">{{ diagnosis.summary }}</p><article v-for="finding in diagnosis.findings" :key="finding.claim" class="finding"><p>{{ finding.claim }}</p><a v-for="id in finding.evidence_ids" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></article><p v-if="diagnosis.recommended_next_action"><strong>建议下一步：</strong>{{ diagnosis.recommended_next_action }}</p></template>
       <div class="form-actions"><el-button :disabled="!diagnosis || running || busy" @click="improve">生成改进方案</el-button><el-button type="primary" :disabled="!canPropose" @click="proposalDialog = true">生成 Campaign Proposal</el-button></div>
       <p v-if="!canPropose" class="muted">形成有当前范围证据支持的诊断后，可生成活动方案。</p>
-      <div v-if="investigation?.proposals.length" class="proposal-list"><h3>Campaign Proposals</h3><article v-for="item in investigation.proposals" :key="item.id"><h3>{{ item.proposal.campaignName }}</h3><p>{{ item.proposal.rationale }}</p><p>目标 {{ item.proposal.objective }} · 渠道 {{ item.proposal.channel }} · 状态 {{ item.status }}</p><p>计划 {{ item.proposal.schedule.sendAt }} · 每 {{ item.proposal.frequencyCap.windowHours }} 小时最多 {{ item.proposal.frequencyCap.maxTimes }} 次</p><p>目标人群（近期活跃未支付用户）：{{ item.proposal.targetAudience.conditions.map(c => c.field === 'activeDays7d' ? `近 7 天活跃至少 ${c.value} 天` : c.field === 'orderCount30d' ? `近 30 天支付订单为 ${c.value}` : `${c.field} ${c.operator} ${c.value}`).join('、') }}</p><p>触达文案：{{ item.proposal.messageContent || '未填写' }}</p><p>优惠事实：{{ item.proposal.promotionFacts.length ? item.proposal.promotionFacts.map(f => f.description || f.type).join('、') : '无（不编造优惠权益）' }}</p><div><a v-for="id in item.proposal.supportingEvidenceIds" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div><span v-if="item.scopeVersion !== investigation.scope_version" class="muted">历史范围方案</span><el-button v-if="item.status === 'GENERATED'" :disabled="busy" type="primary" @click="generateDraft(item.id)">创建草稿</el-button><el-button v-if="item.draftId" :disabled="busy" @click="review(item.draftId)">查看草稿 #{{ item.draftId }}</el-button></article></div>
+      <div v-if="investigation?.proposals.length" class="proposal-list"><h3>Campaign Proposals</h3><article v-for="item in investigation.proposals" :key="item.id"><h3>{{ item.proposal.campaignName }}</h3><p>{{ item.proposal.rationale }}</p><p>目标 {{ item.proposal.objective }} · 渠道 {{ item.proposal.channel }} · 状态 {{ item.status }}</p><p>计划 {{ item.proposal.schedule.sendAt }} · 每 {{ item.proposal.frequencyCap.windowHours }} 小时最多 {{ item.proposal.frequencyCap.maxTimes }} 次</p><p>目标人群（近期活跃未支付用户）：{{ item.proposal.targetAudience.conditions.map(conditionText).join('、') }}</p><p>触达文案：{{ item.proposal.messageContent || '未填写' }}</p><p>优惠事实：{{ item.proposal.promotionFacts.length ? item.proposal.promotionFacts.map(f => f.description || f.type).join('、') : '无（不编造优惠权益）' }}</p><div><a v-for="id in item.proposal.supportingEvidenceIds" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div><span v-if="item.scopeVersion !== investigation.scope_version" class="muted">历史范围方案</span><el-button v-if="item.status === 'GENERATED'" :disabled="busy" type="primary" @click="generateDraft(item.id)">创建草稿</el-button><el-button v-if="item.draftId" :disabled="busy" @click="review(item.draftId)">查看草稿 #{{ item.draftId }}</el-button></article></div>
     </section>
     <section v-if="draft" class="workspace-card draft-card" aria-label="草稿审核">
       <div class="card-heading"><h2>方案草稿 · #{{ draft.draftId }}<small v-if="draft.revision"> · v{{ draft.revision }}</small></h2><el-tag>{{ draft.approvalStatus === 'PENDING' ? '待审批' : draft.approvalStatus === 'APPROVED' ? '已批准' : draft.approvalStatus === 'REJECTED' ? '已驳回' : draft.status === 'CONFIRMED' ? '已提交审核' : '待提交审批' }}</el-tag></div>

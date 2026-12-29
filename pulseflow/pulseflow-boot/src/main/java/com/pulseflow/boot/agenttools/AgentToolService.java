@@ -125,7 +125,7 @@ public class AgentToolService {
             candidates.add(fromCampaign(campaign));
         } else if (name != null) {
             if (name.isBlank() || name.length() > 128) throw new IllegalArgumentException("invalid_lookup_selector");
-            String sql = "SELECT c.id FROM campaign c WHERE c.name = ?"
+            String sql = "SELECT c.id FROM campaign c WHERE CAST(c.name AS BINARY) = CAST(? AS BINARY)"
                     + (owner == null ? "" : " AND c.created_by = ?")
                     + " ORDER BY c.id DESC LIMIT 5";
             Object[] args = owner == null ? new Object[]{name} : new Object[]{name, owner};
@@ -133,7 +133,8 @@ public class AgentToolService {
                 candidates.add(fromCampaign(campaigns.selectById(((Number) row.get("id")).longValue())));
             }
         } else {
-            String sql = "SELECT c.id FROM campaign c WHERE c.trigger_type = 'SCHEDULED' AND c.status <> 'DRAFT'"
+            String sql = "SELECT c.id FROM campaign c WHERE c.trigger_type = 'SCHEDULED'"
+                    + " AND c.status NOT IN ('DRAFT', 'CANCELLED')"
                     + (owner == null ? "" : " AND c.created_by = ?")
                     + " ORDER BY COALESCE(c.last_trigger_at, c.start_time, c.created_at) DESC, c.id DESC LIMIT 5";
             Object[] args = owner == null ? new Object[]{} : new Object[]{owner};

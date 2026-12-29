@@ -6,6 +6,8 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
+import java.util.TimeZone;
+
 @SpringBootApplication(scanBasePackages = {
         "com.pulseflow.boot",
         "com.pulseflow.campaign",
@@ -24,6 +26,8 @@ public class PulseFlowApplication {
      * 以传入的命令行参数启动 Spring Boot，装配事件、画像、Campaign 与 Web 服务。
      */
     public static void main(String[] args) {
+        // Stored business times, window metrics and scheduling use Shanghai wall time.
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(PulseFlowApplication.class, args);
     }
 }

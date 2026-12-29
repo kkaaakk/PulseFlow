@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
-from pydantic_ai import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from pulseflow_agent.agent.growth_investigator import GrowthInvestigator
@@ -19,7 +19,7 @@ from pulseflow_agent.clients.pulseflow_api import (
     read_scope,
 )
 from pulseflow_agent.config import AgentSettings
-from pulseflow_agent.domain.campaign_proposal import CampaignProposal
+from pulseflow_agent.domain.campaign_proposal import CampaignProposal, StoredCampaignProposal
 from pulseflow_agent.domain.contracts import (
     CampaignLookupResponse,
     ToolMetadata,
@@ -165,6 +165,14 @@ def test_proposal_maps_message_content_into_dsl() -> None:
     assert dsl.message_content == "澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。"
     assert dsl.audience.conditions[1].value == 0
     assert proposal.promotion_facts == []
+    legacy = proposal.model_dump()
+    legacy["target_audience"]["logic"] = "OR"
+    historical = StoredCampaignProposal.model_validate(legacy)
+    assert historical.target_audience.logic == "OR"
+    with pytest.raises(ValidationError):
+        historical.to_dsl()
+    with pytest.raises(ValidationError):
+        CampaignProposal.model_validate(legacy)
 
 
 async def test_lookup_and_review_tools_expose_bounded_candidates_and_fields() -> None:
@@ -212,6 +220,13 @@ async def test_lookup_and_review_tools_expose_bounded_candidates_and_fields() ->
             if isinstance(part, ToolReturnPart)
         ]
         if len(results) == 0:
+            request = next(message for message in messages if isinstance(message, ModelRequest))
+            assert request.instructions is not None
+            clock_line = next(
+                line for line in request.instructions.splitlines()
+                if line.startswith("Current business time (Asia/Shanghai): ")
+            )
+            assert clock_line.endswith("+08:00")
             return ModelResponse(parts=[ToolCallPart("lookup_campaign", {"request": {
                 "name": "澄露护肤定时召回"}})])
         if len(results) == 1:

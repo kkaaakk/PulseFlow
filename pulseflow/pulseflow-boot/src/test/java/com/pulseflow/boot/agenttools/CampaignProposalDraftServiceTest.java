@@ -132,7 +132,7 @@ class CampaignProposalDraftServiceTest {
     @Test void existingDraftSurvivesAgentOutageAndIsIdempotent() {
         CampaignDraft existing = CampaignDraft.builder().id(77L).requestId(proposalId)
                 .investigationId(investigationId).operatorId(1024L).build();
-        when(mapper.selectOne(any())).thenReturn(existing);
+        when(mapper.byRequest(any())).thenReturn(existing);
         when(drafts.loadDraft(77L, 1024L)).thenReturn(existing);
         assertThat(service.create(proposalId, 1024L).getId()).isEqualTo(77L);
         assertThat(service.create(proposalId, 1024L).getId()).isEqualTo(77L);
@@ -146,10 +146,25 @@ class CampaignProposalDraftServiceTest {
     @Test void existingDraftNeverLeaksToAnotherUserDuringAgentOutage() {
         CampaignDraft existing = CampaignDraft.builder().id(77L).requestId(proposalId)
                 .investigationId(investigationId).operatorId(1024L).build();
-        when(mapper.selectOne(any())).thenReturn(existing);
+        when(mapper.byRequest(any())).thenReturn(existing);
         assertThatThrownBy(() -> service.create(proposalId, 2048L))
                 .isInstanceOf(CampaignForbiddenException.class);
         verifyNoInteractions(proposals);
+    }
+
+    @Test void recheckAfterOwnershipLockReusesConcurrentlyCreatedDraft() {
+        CampaignDraft existing = CampaignDraft.builder().id(77L).requestId(proposalId)
+                .investigationId(investigationId).operatorId(1024L).build();
+        when(proposals.read(proposalId)).thenReturn(snapshot("GENERATED", 1024, evidenceId, evidenceId));
+        when(mapper.byRequest(proposalId)).thenReturn(null, existing);
+        when(drafts.loadDraft(77L, 1024L)).thenReturn(existing);
+
+        assertThat(service.create(proposalId, 1024L)).isSameAs(existing);
+        var order = inOrder(mapper, ownership);
+        order.verify(mapper).byRequest(proposalId);
+        order.verify(ownership).lockOwner(investigationId, 1024L);
+        order.verify(mapper).byRequest(proposalId);
+        verify(drafts, never()).createDraft(anyString(), anyLong(), anyString(), any(), any(), any());
     }
 
     /**

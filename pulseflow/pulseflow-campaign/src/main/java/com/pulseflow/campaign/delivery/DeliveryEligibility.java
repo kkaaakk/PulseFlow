@@ -66,6 +66,8 @@ public class DeliveryEligibility {
         if (!authorizedTask(c, task, now)) return "CAMPAIGN_NOT_AUTHORIZED";
         Long user = task.getUserId();
         if ("SCHEDULED".equals(c.getTriggerType())) {
+            // Managed schedules are recall campaigns. Use current payment facts in
+            // case the user's payment arrived after selection and task creation.
             if (!profiles.isEnabled(user)) return "USER_DISABLED";
             BehaviorWindow window = new BehaviorWindow(now.toLocalDate());
             if (!events.selectPaidUsers(List.of(user), window.purchaseStart(), window.endExclusive()).isEmpty()) {

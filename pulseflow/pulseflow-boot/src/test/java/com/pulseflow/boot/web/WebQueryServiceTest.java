@@ -182,8 +182,11 @@ class WebQueryServiceTest {
                     String sql = invocation.getArgument(0);
                     if (sql.contains("event_type IN")) return 50L;
                     if (sql.contains("FROM user_event WHERE")) return 1000L;
+                    if (sql.contains("status = 'SENT'")) {
+                        assertThat(sql).contains("sent_at IS NOT NULL", "first_send_attempt_at >= ? AND first_send_attempt_at < ?");
+                        return 170L;
+                    }
                     if (sql.contains("first_send_attempt_at")) return 200L;
-                    if (sql.contains("status = 'SENT'")) return 170L;
                     if (sql.contains("DISTINCT c.user_id")) return 40L;
                     if (sql.contains("DISTINCT a.user_id")) return 6L;
                     return 8L;
