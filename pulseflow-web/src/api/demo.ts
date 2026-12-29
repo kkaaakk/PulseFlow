@@ -1,3 +1,4 @@
+import type { CampaignDraft } from '@/types/investigation'
 import type {
   AttributionView,
   CampaignDetail,
@@ -29,9 +30,9 @@ export const demoResolve = <T>(value: T | (() => T)): Promise<T> =>
   Promise.resolve(structuredClone(typeof value === 'function' ? (value as () => T)() : value))
 
 const campaignRows: CampaignListItem[] = [
-  { id: 2001, name: '高活跃未购买用户召回', status: 'ACTIVE', triggerType: 'SCHEDULED', channel: 'IN_APP', audience: 128430, sent: 42800, clicked: 5393, converted: 1268, createdAt: at(85), createdBy: 1024 },
-  { id: 2002, name: '购物车 24 小时挽回', status: 'ACTIVE', triggerType: 'DELAYED', channel: 'PUSH', audience: 89420, sent: 31890, clicked: 2841, converted: 902, createdAt: at(260), createdBy: 1024 },
-  { id: 2003, name: '商品浏览实时促销', status: 'ACTIVE', triggerType: 'EVENT', channel: 'IN_APP', audience: 52400, sent: 22400, clicked: 2200, converted: 680, createdAt: at(520), createdBy: 1 },
+  { id: 2001, name: '高活跃未购买用户召回', status: 'ACTIVE', triggerType: 'SCHEDULED', channel: 'IN_APP', audience: 128430, sent: 42800, delivered: 42500, clicked: 5393, converted: 1268, deliveryRate: 0.993, clickRate: 0.1269, conversionRate: 0.2351, createdAt: at(85), createdBy: 1024 },
+  { id: 2002, name: '购物车 24 小时挽回', status: 'ACTIVE', triggerType: 'DELAYED', channel: 'PUSH', audience: 89420, sent: 31890, delivered: 31600, clicked: 2841, converted: 902, deliveryRate: 0.9909, clickRate: 0.0899, conversionRate: 0.3175, createdAt: at(260), createdBy: 1024 },
+  { id: 2003, name: '商品浏览实时促销', status: 'DRAFT', triggerType: 'SCHEDULED', channel: 'IN_APP', audience: 52400, sent: 22400, delivered: 22100, clicked: 2200, converted: 680, deliveryRate: 0.9866, clickRate: 0.0995, conversionRate: 0.3091, createdAt: at(520), createdBy: 1024 },
 ]
 
 /**
@@ -58,6 +59,13 @@ const detailFor = (campaign: CampaignListItem): CampaignDetail => ({
     createdAt: campaign.createdAt,
     updatedAt: at(12),
     createdBy: campaign.createdBy,
+    sourceDraftId: campaign.id === 2003 ? 501 : null,
+    businessVersion: campaign.id === 2003 ? 2 : null,
+    approvalStatus: campaign.id === 2003 ? 'PENDING' : null,
+    approvedVersion: null,
+    reviewedBy: null,
+    reviewedAt: null,
+    reviewReason: null,
   },
   rules: campaign.triggerType === 'SCHEDULED' ? [
     { id: 1, name: 'activeDays7d', type: 'PROFILE', config: { metricType: 'active_days_7d', operator: 'GTE', threshold: 2 }, priority: 0, enabled: true },
@@ -65,9 +73,9 @@ const detailFor = (campaign: CampaignListItem): CampaignDetail => ({
   ] : campaign.triggerType === 'EVENT' ? [
     { id: 3, name: '浏览商品分类', type: 'EVENT', config: { propertyKey: 'category', propertyValue: 'AI' }, priority: 0, enabled: true },
   ] : [],
-  audience: { estimatedCount: campaign.audience, dataVersion: 'profile-20260830-1030', calculationMode: 'SNAPSHOT', warnings: [] },
-  deliverySummary: { sent: campaign.sent, delivered: Math.round(campaign.sent * 0.992), clicked: campaign.clicked, converted: campaign.converted, deliveryRate: 0.992, clickRate: campaign.sent ? campaign.clicked / campaign.sent : 0, conversionRate: campaign.sent ? campaign.converted / campaign.sent : 0 },
-  attributionSummary: { attributedConversions: campaign.converted, model: 'CLICK_LAST_TOUCH', windowHours: 24 },
+  audience: { estimatedCount: campaign.audience, dataVersion: 'window-20260830-1030', previewAt: at(60), calculationMode: 'ESTIMATE', warnings: [] },
+  deliverySummary: { sent: campaign.sent, delivered: campaign.delivered, clicked: campaign.clicked, converted: campaign.converted, deliveryRate: campaign.deliveryRate, clickRate: campaign.clickRate, conversionRate: campaign.conversionRate },
+  attributionSummary: { convertedUsers: campaign.converted, attributionRecords: campaign.converted + 12, model: 'CLICK_LAST_TOUCH', windowHours: 24 },
 
 })
 
@@ -139,7 +147,7 @@ export const demoData = {
    */
   performance: (campaignId: number) => {
     const detail = detailFor(campaignRows.find((row) => row.id === campaignId) ?? campaignRows[0])
-    return { campaignId, targetAudienceCount: detail.audience.estimatedCount, sentCount: detail.deliverySummary.sent, deliveredCount: detail.deliverySummary.delivered, clickedCount: detail.deliverySummary.clicked, convertedCount: detail.deliverySummary.converted, unsubscribeCount: 0, deliveryRate: detail.deliverySummary.deliveryRate, clickRate: detail.deliverySummary.clickRate, conversionRate: detail.deliverySummary.conversionRate, unsubscribeRate: 0, calculatedAt: at(8) }
+    return { campaignId, targetAudienceCount: detail.deliverySummary.sent, sentCount: detail.deliverySummary.sent, deliveredCount: detail.deliverySummary.delivered, clickedCount: detail.deliverySummary.clicked, convertedCount: detail.deliverySummary.converted, unsubscribeCount: 0, attributedRecordCount: detail.attributionSummary.attributionRecords, estimatedAudienceCount: detail.audience.estimatedCount, previewAt: detail.audience.previewAt, approvalStatus: 'APPROVED' as const, deliveryRate: detail.deliverySummary.deliveryRate, clickRate: detail.deliverySummary.clickRate, conversionRate: detail.deliverySummary.conversionRate, unsubscribeRate: 0, calculatedAt: at(8) }
   },
   /**
    * 以演示 Campaign 的发送量乘以固定比例生成七点趋势；未知 ID 的发送基数为零。
@@ -183,6 +191,43 @@ export const demoData = {
    * 按主键查找演示归因，未命中时回退为第一条样例。
    */
   attribution: (id: number) => attributionRows.find((row) => row.id === id) ?? attributionRows[0],
+  /**
+   * 返回演示用草稿列表（含一个待审批方案），不代表真实持久化结果。
+   */
+  drafts: (): CampaignDraft[] => [
+    {
+      draftId: 501, rootId: 501, revision: 2, status: 'CONFIRMED',
+      dsl: {
+        campaignName: '澄露护肤定时召回', objective: 'RETENTION', channel: 'IN_APP',
+        audience: { logic: 'AND', conditions: [
+          { field: 'activeDays7d', operator: 'GTE', value: 2 },
+          { field: 'orderCount30d', operator: 'EQ', value: 0 },
+        ] },
+        messageContent: '澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。',
+        schedule: { type: 'ONCE', sendAt: '2026-12-30T10:00:00+08:00', timezone: 'Asia/Shanghai' },
+        frequencyCap: { maxTimes: 1, windowHours: 24 }, promotionFacts: [],
+      },
+      errors: [], warnings: [], estimatedAudienceCount: 100, dataVersion: 'window-20261229-0800',
+      previewAt: at(20), approvalStatus: 'PENDING', campaignId: 2003, campaignStatus: 'DRAFT',
+      reviewReason: null, current: true, own: true, expiresAt: at(-1200),
+    },
+    {
+      draftId: 502, rootId: 502, revision: 1, status: 'VALIDATED',
+      dsl: {
+        campaignName: '近期活跃未支付用户召回（草稿）', objective: 'RETENTION', channel: 'IN_APP',
+        audience: { logic: 'AND', conditions: [
+          { field: 'activeDays7d', operator: 'GTE', value: 2 },
+          { field: 'orderCount30d', operator: 'EQ', value: 0 },
+        ] },
+        messageContent: '欢迎回到澄露护肤，探索适合你的日常护理方案。',
+        schedule: { type: 'ONCE', sendAt: '2026-12-31T10:00:00+08:00', timezone: 'Asia/Shanghai' },
+        frequencyCap: { maxTimes: 1, windowHours: 24 }, promotionFacts: [],
+      },
+      errors: [], warnings: [], estimatedAudienceCount: 100, dataVersion: 'window-20261229-0800',
+      previewAt: at(10), approvalStatus: null, campaignId: null, campaignStatus: null,
+      reviewReason: null, current: true, own: true, expiresAt: at(-1200),
+    },
+  ],
   /**
    * 返回演示用固定 UP 状态，不执行真实服务健康检查。
    */

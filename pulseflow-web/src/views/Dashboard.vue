@@ -21,14 +21,16 @@ const campaigns = ref<CampaignListItem[]>([])
 const kpis = computed(() => {
   if (!summary.value) return []
   return [
-    { label: '今日事件', value: formatNumber(summary.value.todayEvents), icon: Lightning, foot: '18.6%', positive: true },
-    { label: '活跃用户', value: formatNumber(summary.value.activeUsers), icon: User, foot: '12.4%', positive: true },
-    { label: '运行中 Campaign', value: formatNumber(summary.value.runningCampaigns), icon: Promotion, foot: '4', positive: true },
-    { label: '今日触达', value: formatNumber(summary.value.todayDeliveries), icon: Message, foot: '15.2%', positive: true },
-    { label: '点击', value: formatNumber(summary.value.todayClicks), icon: TrendCharts, foot: '11.3%', positive: true },
-    { label: '转化', value: formatNumber(summary.value.todayConversions), icon: DataAnalysis, foot: '9.8%', positive: true },
+    { label: '今日事件', value: formatNumber(summary.value.todayEvents), icon: Lightning },
+    { label: '今日活跃用户', value: formatNumber(summary.value.activeUsers), icon: User },
+    { label: '运行中活动', value: formatNumber(summary.value.runningCampaigns), icon: Promotion },
+    { label: '今日成功发送', value: formatNumber(summary.value.todayDeliveries), icon: Message },
+    { label: '今日有效点击人数', value: formatNumber(summary.value.todayClicks), icon: TrendCharts },
+    { label: '今日归因转化人数', value: formatNumber(summary.value.todayConversions), icon: DataAnalysis },
   ]
 })
+/** 今日发送成功率 = 今日成功发送任务 / 今日发送尝试任务，直接使用服务端计算值。 */
+const deliveryRateText = computed(() => formatPercent(summary.value?.deliverySuccessRate))
 
 /**
  * 并行获取运营汇总、趋势和前五条 Campaign，成功后统一更新页面状态，失败显示提示并结束加载。
@@ -86,16 +88,17 @@ onMounted(load)
         </div>
         <div class="table-scroll">
           <table class="metric-table">
-            <thead><tr><th>Campaign</th><th>状态</th><th>触达</th><th>点击率</th><th>转化率</th></tr></thead>
+            <thead><tr><th>活动</th><th>状态</th><th>发送尝试</th><th>成功发送</th><th>点击率</th><th>点击后归因转化率</th></tr></thead>
             <tbody>
               <tr v-for="campaign in campaigns" :key="campaign.id" @click="router.push(`/campaigns/${campaign.id}`)">
                 <td>{{ campaign.name }}</td>
                 <td><StatusTag :status="campaign.status" /></td>
                 <td>{{ formatNumber(campaign.sent) }}</td>
-                <td>{{ campaign.sent ? formatPercent(campaign.clicked / campaign.sent) : '—' }}</td>
-                <td>{{ campaign.sent ? formatPercent(campaign.converted / campaign.sent) : '—' }}</td>
+                <td>{{ formatNumber(campaign.delivered) }}</td>
+                <td>{{ formatPercent(campaign.clickRate) }}</td>
+                <td>{{ formatPercent(campaign.conversionRate) }}</td>
               </tr>
-              <tr v-if="!campaigns.length"><td colspan="5"><div class="empty-state">暂无 Campaign 数据</div></td></tr>
+              <tr v-if="!campaigns.length"><td colspan="6"><div class="empty-state">暂无活动数据</div></td></tr>
             </tbody>
           </table>
         </div>
@@ -108,16 +111,17 @@ onMounted(load)
         <div class="chart-wrap small"><TrendChart :points="trends.deliveries" /></div>
       </section>
       <section class="panel">
-        <div class="panel-header"><h2 class="panel-title">转化趋势</h2><span class="chart-legend">转化率</span></div>
-        <div class="chart-wrap small"><TrendChart :points="trends.conversions" :percent="true" /></div>
+        <div class="panel-header"><h2 class="panel-title">归因记录趋势</h2><span class="chart-legend">归因记录数</span></div>
+        <div class="chart-wrap small"><TrendChart :points="trends.conversions" /></div>
       </section>
       <section class="panel">
-        <div class="panel-header"><h2 class="panel-title">需要关注</h2><button class="text-button" @click="router.push('/campaigns')">查看全部</button></div>
-        <div class="attention-list">
-          <div class="attention-item"><el-icon class="attention-icon"><Message /></el-icon><span class="attention-title">购物车召回 点击率下降</span><span class="status-tag warning">待处理</span><el-icon class="attention-arrow"><TrendCharts /></el-icon></div>
-          <div class="attention-item"><el-icon class="attention-icon"><Promotion /></el-icon><span class="attention-title">沉睡用户唤醒 转化偏低</span><span class="status-tag warning">待处理</span><el-icon class="attention-arrow"><TrendCharts /></el-icon></div>
-          <div class="attention-item"><el-icon class="attention-icon"><DataAnalysis /></el-icon><span class="attention-title">会员日促活 触达波动异常</span><span class="status-tag danger">告警</span><el-icon class="attention-arrow"><TrendCharts /></el-icon></div>
-          <div class="attention-item"><el-icon class="attention-icon"><User /></el-icon><span class="attention-title">新客欢迎系列 频次过高</span><span class="status-tag warning">待处理</span><el-icon class="attention-arrow"><TrendCharts /></el-icon></div>
+        <div class="panel-header"><h2 class="panel-title">指标口径</h2><span class="panel-subtitle">统一口径</span></div>
+        <div class="panel-body" style="display:grid;gap:8px;font-size:12px;color:var(--pf-muted)">
+          <span>发送尝试：有首次发送尝试时间的任务数（含失败）。</span>
+          <span>成功发送：状态为 SENT 且已记录发送时间的任务数，不代表用户已阅读。</span>
+          <span>点击率 = 有效点击去重人数 / 成功发送任务数；点击后归因转化率 = 归因转化人数 / 有效点击人数。</span>
+          <span>今日发送成功率：{{ deliveryRateText }}（今日成功发送 / 今日发送尝试）。</span>
+          <span>归因结果采用 Last-Touch 口径，不代表营销带来的真实增量收益。</span>
         </div>
       </section>
     </div>
