@@ -659,7 +659,7 @@ stateDiagram-v2
 | C 数据库集成 | `PULSEFLOW_TEST_DOCKER=true mvn -o verify`：MySQL 8 Testcontainers 上 `CampaignApprovalMigrationIT`（空库 V1→V14、V13→V14 升级与历史兼容、唯一键）、`AgentMetricQueryIT`、`DeliveryTaskMigrationIT`、`BusinessRuntimeBootstrapIT` 等；`CampaignApprovalFlowIT` 使用真实 Spring Boot + MySQL + Redis + Kafka：HTTP 创建草稿→修改新版本→提交→无权限 403→过期版本 409→批准→改稿使旧活动 CANCELLED 且旧审批不可复用→重新提交与批准→运行 `CampaignSelectionJob`→Kafka `DeliveryConsumer`→模拟站内信 3 条→Agent 绩效（PROVISIONAL）与 Web 列表一致；驳回版本到点不执行且不可再批准 | 测试部署在单机 Docker；未在真实多实例并发负载下验证 |
 | D 跨服务真实 Java↔Python | Java 容器、Python Uvicorn、隔离 MySQL、Redis 和 Kafka 独立运行。通过 Java 会话网关进入 Python，Pydantic AI 工具以真实 HTTP 回调 Java。7 个工具通过，含 2 人与 0 人预估，Python 解析真实 `window-20261229-1323`，错误机器凭据返回 401 | 使用 FunctionModel 驱动工具调用。真实业务服务和数据库提供查询数据 |
 | E 异步营销链路 | `MarketingClickPipelineIT` 53 项全通过（真实 HTTP/Kafka/MySQL/Redis：事件→决策→任务→发送→点击→归因→绩效；含已批准草稿夹具的定时调度、频控、重试、回执恢复）；其中 `CampaignApprovalFlowIT` 覆盖真实草稿审批后的定时投递 | 真实外部渠道不接入；仅模拟 IN_APP/EMAIL；未做生产级性能/长稳测试 |
-| F 真实模型 | 项目现有 DeepSeek `deepseek-flash` 的最小预检返回 HTTP 402 `insufficient_balance_error`。真实业务冒烟完成 0 条 | 恢复现有 Provider 配额后补验查询、预估、提案及复盘。此项阻塞 Phase 02 正式合并 |
+| F 真实模型 | 上一轮 DeepSeek `deepseek-flash` 预检返回 402。本轮 `/models` 与 `/user/balance` 均返回 200，账户额度可用。生成预检仍未收到输出，真实工作台指标请求在 Azure PII 检查处返回 422 | 真实业务冒烟完成 0 条。当前待恢复模型生成响应和 Azure PII HTTPS 连通性，Phase 02 仍未正式合并 |
 | G 浏览器交互 | Playwright 使用已安装的 Chrome，通过真实 Java/Python 后端完成查询、预估、提案生成、创建草稿、双账号驳回、修改成新版本、再次提交、批准激活及刷新验证。运营审批返回 403，已替代版本重放返回 409。现有真实后端页面测试通过 | 提案由 FunctionModel 驱动。真实定时调度与 Kafka 发送消费由 Java 集成测试验证，浏览器查看的活动尚未到执行时间 |
 | 丙样例（100→80→70→60→12→3） | 指标口径与测试按公式验证：发送成功率 60/70=85.71%、点击率 12/60=20%、转化率 3/12=25%；阈值为 Java 单测/契约与真实调度小样本（3 人全链路）验证 | **未**以 1000 合成用户完整跑出丙的全部排除数（新增支付 10/拒收 10/频控 10/失败 10）的实际链路；相关排除与失败场景由单测、资格复核单测及故障注入类既有 IT 覆盖，属分项验证而非丙整体实测 |
 
@@ -668,6 +668,17 @@ stateDiagram-v2
 已保存的历史提案继续按原始 DSL 结构读取。新提案写入采用召回字段白名单，历史提案转草稿时仍由 Java 检查当前 DSL。提案建稿在调查归属行锁等待后重新读取数据库中的草稿，重复请求复用已提交结果。
 
 收尾回归执行 `PULSEFLOW_TEST_DOCKER=true mvn -o verify`。首轮完整集成回归的 53 项营销异步测试通过，审批并发一次失败，另有两次 Windows 本地套接字错误。修正事务后，最终 Java 单测 191 项和定向集成 21 项通过，涵盖审批、V14 初始化与升级、活动配置和定时支付复核。Python `ruff check .`、`mypy src tests` 与带独立 MySQL 的 `pytest -q -rs` 通过 368 项，真实模型评测按开关跳过 1 项。前端 typecheck、lint、Vitest 14 项、build、演示浏览器 5 项和真实浏览器原有用例及双账号流程通过。离线评测和营销链路专项是对应套件的子集。
+
+**真实模型接续复验。** 已审查的业务代码保持在 `465c8958789eaf48245beedda7e3a65c42ae5f3d`。复用隔离 Java、Python、MySQL、Redis 和 Kafka，独立核对两个合成活动的任务、点击、归因事实及 2 人预估标准答案。以下记录来自真实服务请求。
+
+| 验证项 | 实际结果 | 耗时 |
+|---|---|---:|
+| DeepSeek `deepseek-flash` 模型列表及额度 | 两接口 HTTP 200，额度状态可用 | 1.4 秒、1.1 秒 |
+| DeepSeek 生成预检 | 常规请求读取超时。关闭思考模式及直连的诊断请求也超时。流式请求取得 HTTP 200，停止前未收到生成数据 | 常规请求 21.4 秒、56.4 秒。流式响应头约 1.2 秒 |
+| Azure PII 连通性 | 系统代理连接的 TLS 阶段失败。直连及 Windows 原生 HTTPS 客户端复查同样未建立可用连接 | 代理 POST 约 6.2 秒 |
+| 工作台自然语言查询营销指标 | Java、Python 实际处理请求，工作台在 Azure PII 检查处返回 HTTP 422。单独运行同一防护得到 `pii_provider_unavailable`。业务工具调用 0 次 | 约 5.2 秒 |
+
+首轮 9 项业务冒烟中，1 项到达工作台并在模型调用前被拦截，8 项未启动，完成和通过均为 0。MySQL 核对确认失败请求未创建调查，合成活动审批状态及任务数与复验前一致。恢复依赖后需接续完成指标、活动比较、圈选、提案及修改、复盘、发布拒绝、个人明细拒绝和数据不足用例。上一轮 FunctionModel 联调仍只作为真实业务服务与契约证据。
 
 ### 13.13 部署与升级注意事项
 
