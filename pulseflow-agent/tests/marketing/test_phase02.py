@@ -299,6 +299,6 @@ async def test_read_scope_context_is_isolated_between_concurrent_tasks() -> None
         finally:
             read_scope.reset(token)
 
-    results = await asyncio.gather(worker("scope-a", 0.03), worker("scope-b", 0.01))
-    assert results == ("scope-a", "scope-b")
+    results = list(await asyncio.gather(worker("scope-a", 0.03), worker("scope-b", 0.01)))
+    assert results == ["scope-a", "scope-b"]
     assert read_scope.get() is None
