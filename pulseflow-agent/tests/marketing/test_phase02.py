@@ -26,7 +26,7 @@ from pulseflow_agent.domain.contracts import (
     UnsafeToolValueError,
 )
 from pulseflow_agent.domain.investigation import ToolObservation
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail
+from pulseflow_agent.security.pii_guardrail import PiiGuardrail
 from pulseflow_agent.sop import (
     SOP_VERSION,
     declared_sop_version,
@@ -249,7 +249,7 @@ async def test_lookup_and_review_tools_expose_bounded_candidates_and_fields() ->
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(java)) as http:
         result = await GrowthInvestigator(
-            cfg, AzurePiiGuardrail(cfg, http), PulseFlowApiClient(cfg, http),
+            cfg, PiiGuardrail(), PulseFlowApiClient(cfg, http),
             model=FunctionModel(model),
         ).run("刚才那次召回活动表现怎么样？")
 

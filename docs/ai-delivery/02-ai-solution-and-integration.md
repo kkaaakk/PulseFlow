@@ -44,13 +44,13 @@
 
 | 审查项 | 当前实现及证据 | 交付判断 |
 |---|---|---|
-| 启动和供应 | A/main.py 的 create_app、lifespan 创建 FastAPI、SQLAlchemy、HTTPX，处理遗留中断调查。A/config.py AgentSettings.validate_real_model、agent/growth_investigator.py create_model 使用 OpenAI 兼容 provider，可配 base URL，真实模式要求密钥与 HTTPS Azure Language PII。生产库另有限制 | Compose 默认 test，TestModel 禁用工具，仅报证据不足。本机配置可见 openai:deepseek-flash 模型名，配置来源可覆盖，未验证在线供应或费用 |
+| 启动和供应 | A/main.py 的 create_app、lifespan 创建 FastAPI、SQLAlchemy、HTTPX，处理遗留中断调查。A/config.py AgentSettings.validate_real_model、agent/growth_investigator.py create_model 使用 OpenAI 兼容 provider，可配 base URL，真实模式要求模型密钥。生产库另有限制 | Compose 默认 test，TestModel 禁用工具，仅报证据不足。本机配置可见 openai:deepseek-flash 模型名，配置来源可覆盖，未验证在线供应或费用 |
 | 自主调用 | GrowthInvestigator._register_tools 挂 query_metric、compare_metric、breakdown_metric、get_campaign_performance、get_attribution_breakdown、preview_audience，另有假设增改查、update_scope、受限 persist_campaign_proposal | 可按问题选择指标、两窗、单维、指定场次与归因工具。可组织复盘素材，缺按名称定位、原预估、成熟度、完整执行状态与明确对照。没有自动因果分析证据 |
 | 对话和证据 | A/workspace/service.py InvestigationService.start/follow_up、repository.py begin_followup/change_scope、domain/investigation.py context_payload/context_text 恢复近 4 条消息、12 条证据、8 个假设，限 6000 字符。_save 记录 queryId、来源、范围、警告、版本、Trace | 旧范围证据仅作背景，假设失效。validate_diagnosis 校验所引证据和范围，证据不足要求低置信及未决问题。不能保证每个 Finding 都带有效数字依据，压缩上下文还会省略窗口或警告 |
 | 提案 | A/domain/campaign_proposal.py、workspace/models.py、repository.py。propose 要求 COMPLETED、DIAGNOSED、当前范围有证据。prepare_proposal 限授权轮，persist_campaign_proposal 对证据和权益原样校验，mark_draft_created 锁行回写 | 旧提案按原范围读取，变更范围后仍可能可选。未要求同一圈选规则成功且非零。独立策划应允许预估成为事实依据，不强求先解释异常 |
 | 规则与观察 | A/agent/instructions.py 内置英文规则，含同窗、证据和因果约束。agent/observations.py 的 performance_observation 未传任务人数、成功率和计算时间，audience_observation 未传版本、缺项 | 未见两入口共享 Markdown。绩效工具旧注释和缺快照夹具不能代表 Java 实时行为。补观察字段，保留摘要和证据 ID |
 | 限流与异常 | A/runtime.py RunAdmission 默认并发 4、20 次/分钟；_run 默认 90 秒、8 模型请求、12 工具、12k 输入/4k 输出。模型 HTTP 自动重试关闭，输出重试 1。clients/pulseflow_api.py _request 超时 10 秒、连续 3 次失败熔断 15 秒，4xx 归为参数拒绝 | 需独立区分 MCP 认证、拒绝、上游故障，按需查数以免耗尽工具预算。写操作先查幂等结果 |
-| PII 与追踪 | A/security/pii_guardrail.py 本地字段检查，实模增加 Azure 与结构化检测，异常闭锁。A/observability/tracing.py SafeSpanExporter、QualityMetrics 过滤属性，/internal/v1/agent-quality 为进程汇总 | 测试模型不覆盖在线检测。Trace 可关联耗时与错误，不能充当审批账本。评测局限见附录 |
+| PII 与追踪 | A/security/pii_guardrail.py 在离线与真实模型前统一检查敏感内容和嵌套字段，异常闭锁。A/observability/tracing.py SafeSpanExporter、QualityMetrics 过滤属性，/internal/v1/agent-quality 为进程汇总 | Trace 可关联耗时与错误，不能充当审批账本。评测局限见附录 |
 
 **配置差异。** 本机 Agent 子目录指定 OpenAI 兼容的 DeepSeek 模型，仓库根目录的模型名缺少当前校验要求的 provider 前缀。隔离快照没有自己的 .env，pulseflow-agent/migrations/env.py 的 load_dotenv() 会向上查找，存在继承根目录配置的风险。首轮模型校验错误与该差异一致。测试按 CI 显式指定 test，实际部署前在启动进程内核验最终模型名、服务地址来源和 PII 依赖，避免记录凭据。未调用在线模型。
 
@@ -75,7 +75,7 @@
 | 点击、Last-Touch | 有效点击关联和延迟归因 | 归因拆解 | 详情、归因页 | 跑 J5、L2；读 IT | 已实现且有测试证据 | 另定观察截止 |
 | 活动绩效与解释 | readCurrent | 可取数，摘要丢字段 | 详情可用，列表口径偏差 | 跑 J3、J6、P | 部分实现 | 补分母、日期和可比性 |
 | 多轮调查、假设 | Gateway、SSE | Evidence/Hypothesis/Diagnosis | Investigations | 跑 P、W1 | 已实现且有测试证据 | 继续用，限制旧范围 |
-| 在线模型完整业务效果 | 内部服务 API | OpenAI 兼容、Azure | 工作台 | 实模项跳过 | 证据不足，待确认 | Phase 04 授权后验证 |
+| 在线模型完整业务效果 | 内部服务 API | OpenAI 兼容、本地检测 | 工作台 | Phase 02 真实冒烟见 §13.12 | 单入口合成样本通过 | 保留双入口评测 |
 | 提案及建稿 | ProposalDraftService | 持久化提案与回写 | 提案、建稿分开 | 跑 J4、P、W1 | 已实现且有测试证据 | 复用，补绑定预估 |
 | 草稿修改与确认 | PUT、refresh、confirm | 无发布工具 | 无编辑/独立列表 | 跑 J2、W1 | 部分实现 | 改为新版本并补并发保证 |
 | 设置活动状态 | ConfigWriter 内部方法 | 无 | 无 | 静态调用点核查 | 已实现但未运行验证 | 收口内部激活 |
@@ -486,7 +486,7 @@ Set-Location .\work\phase01-mcp
 - **数据库**：新增 Flyway `V14__campaign_revision_approval.sql`，未修改历史迁移，未新增独立审批表、快照表或审计平台。
 - **Python Agent**：统一 Markdown SOP 加载与版本摘要、`lookup_campaign` 工具、`window-yyyyMMdd-HHmm` 契约、预估零人/失败/截断区分、提案 `messageContent`、只读授权上下文透传（`ContextVar`）。
 - **前端**：草稿/审批工作台、草稿修改（新版本）、重新预估、提交审批、批准/驳回、活动详情审批信息、统一指标展示、演示数据与浏览器用例。
-- **未实现（按原计划留给后续）**：正式 MCP Server、WorkBuddy Skill 分发、第三方身份映射、真实模型运行、统一数据成熟度水位、独立操作审计流水、真实外部营销渠道。
+- **未实现（按原计划留给后续）**：正式 MCP Server、WorkBuddy Skill 分发、第三方身份映射、统一数据成熟度水位、独立操作审计流水、真实外部营销渠道。
 
 ### 13.2 架构与职责边界
 
@@ -608,8 +608,8 @@ stateDiagram-v2
 
 ### 13.9 统一业务 SOP
 
-- 唯一源：`pulseflow-agent/src/pulseflow_agent/sop/marketing.md`，版本 `2026-12-29.2`，覆盖营销分析、策划和复盘。服务向模型提供上海业务时间供相对日期解析。用户假设数字可用于情景计算，业务事实以 Java 聚合证据为准。
-- `agent/instructions.py` 只保留运行时安全规则，正文通过 `importlib.resources` 加载 SOP 拼接；`SOP_DIGEST`（SHA-256 前 12 位）写入调查 trace 的 `agent.sop.digest` 属性；Hatchling 打包整个包目录，Docker 构建复制 `src` 时保留 SOP 文件。Phase 03 可由同源生成 WorkBuddy Skill，不在 Python 端重复维护业务规则；未引入 RAG/向量库。
+- 唯一源：`pulseflow-agent/src/pulseflow_agent/sop/marketing.md`，版本 `2026-12-29.3`，覆盖营销分析、策划和复盘。服务向模型提供上海业务时间供相对日期解析。用户假设数字可用于情景计算，业务事实以 Java 聚合证据为准。
+- `agent/instructions.py` 保留运行时安全与证据引用规则，正文通过 `importlib.resources` 加载 SOP 拼接；`SOP_DIGEST`（SHA-256 前 12 位）写入调查 trace 的 `agent.sop.digest` 属性；Hatchling 打包整个包目录，Docker 构建复制 `src` 时保留 SOP 文件。Phase 03 可由同源生成 WorkBuddy Skill，不在 Python 端重复维护业务规则；未引入 RAG/向量库。
 
 ### 13.10 Java API 契约（实际实现）
 
@@ -659,7 +659,7 @@ stateDiagram-v2
 | C 数据库集成 | `PULSEFLOW_TEST_DOCKER=true mvn -o verify`：MySQL 8 Testcontainers 上 `CampaignApprovalMigrationIT`（空库 V1→V14、V13→V14 升级与历史兼容、唯一键）、`AgentMetricQueryIT`、`DeliveryTaskMigrationIT`、`BusinessRuntimeBootstrapIT` 等；`CampaignApprovalFlowIT` 使用真实 Spring Boot + MySQL + Redis + Kafka：HTTP 创建草稿→修改新版本→提交→无权限 403→过期版本 409→批准→改稿使旧活动 CANCELLED 且旧审批不可复用→重新提交与批准→运行 `CampaignSelectionJob`→Kafka `DeliveryConsumer`→模拟站内信 3 条→Agent 绩效（PROVISIONAL）与 Web 列表一致；驳回版本到点不执行且不可再批准 | 测试部署在单机 Docker；未在真实多实例并发负载下验证 |
 | D 跨服务真实 Java↔Python | Java 容器、Python Uvicorn、隔离 MySQL、Redis 和 Kafka 独立运行。通过 Java 会话网关进入 Python，Pydantic AI 工具以真实 HTTP 回调 Java。7 个工具通过，含 2 人与 0 人预估，Python 解析真实 `window-20261229-1323`，错误机器凭据返回 401 | 使用 FunctionModel 驱动工具调用。真实业务服务和数据库提供查询数据 |
 | E 异步营销链路 | `MarketingClickPipelineIT` 53 项全通过（真实 HTTP/Kafka/MySQL/Redis：事件→决策→任务→发送→点击→归因→绩效；含已批准草稿夹具的定时调度、频控、重试、回执恢复）；其中 `CampaignApprovalFlowIT` 覆盖真实草稿审批后的定时投递 | 真实外部渠道不接入；仅模拟 IN_APP/EMAIL；未做生产级性能/长稳测试 |
-| F 真实模型 | DeepSeek `deepseek-flash` 额度与生成预检均已恢复。最后一次最小生成返回 HTTP 200。真实工作台指标请求在 Azure PII 检查处返回 422 | 真实业务冒烟完成 0 条。Azure PII HTTPS 连通性仍阻塞 Phase 02 验收与合并 |
+| F 真实模型 | 合成数据经 Java 登录网关、Uvicorn 和 Pydantic AI 调用 DeepSeek `deepseek-flash`。9 项业务冒烟最终通过 9 项，其中 8 项抵达模型，1 项由本地规则直接拒绝 | 逐项记录见下表。工具联调和浏览器的脚本化模型单列 |
 | G 浏览器交互 | Playwright 使用已安装的 Chrome，通过真实 Java/Python 后端完成查询、预估、提案生成、创建草稿、双账号驳回、修改成新版本、再次提交、批准激活及刷新验证。运营审批返回 403，已替代版本重放返回 409。现有真实后端页面测试通过 | 提案由 FunctionModel 驱动。真实定时调度与 Kafka 发送消费由 Java 集成测试验证，浏览器查看的活动尚未到执行时间 |
 | 丙样例（100→80→70→60→12→3） | 指标口径与测试按公式验证：发送成功率 60/70=85.71%、点击率 12/60=20%、转化率 3/12=25%；阈值为 Java 单测/契约与真实调度小样本（3 人全链路）验证 | **未**以 1000 合成用户完整跑出丙的全部排除数（新增支付 10/拒收 10/频控 10/失败 10）的实际链路；相关排除与失败场景由单测、资格复核单测及故障注入类既有 IT 覆盖，属分项验证而非丙整体实测 |
 
@@ -669,16 +669,29 @@ stateDiagram-v2
 
 收尾回归执行 `PULSEFLOW_TEST_DOCKER=true mvn -o verify`。首轮完整集成回归的 53 项营销异步测试通过，审批并发一次失败，另有两次 Windows 本地套接字错误。修正事务后，最终 Java 单测 191 项和定向集成 21 项通过，涵盖审批、V14 初始化与升级、活动配置和定时支付复核。Python `ruff check .`、`mypy src tests` 与带独立 MySQL 的 `pytest -q -rs` 通过 368 项，真实模型评测按开关跳过 1 项。前端 typecheck、lint、Vitest 14 项、build、演示浏览器 5 项和真实浏览器原有用例及双账号流程通过。离线评测和营销链路专项是对应套件的子集。
 
-**真实模型接续复验。** 已审查的业务代码保持在 `465c8958789eaf48245beedda7e3a65c42ae5f3d`。复用隔离 Java、Python、MySQL、Redis 和 Kafka，独立核对两个合成活动的任务、点击、归因事实及 2 人预估标准答案。以下记录来自真实服务请求。
+#### 本地敏感信息检查与实际模型复验
 
-| 验证项 | 实际结果 | 耗时 |
-|---|---|---:|
-| DeepSeek `deepseek-flash` 模型列表及额度 | 两接口 HTTP 200，额度状态可用 | 1.4 秒、1.1 秒 |
-| DeepSeek 生成预检 | 首轮常规请求读取超时，流式请求取得 HTTP 200 后未收到生成数据。最后一次关闭思考模式的小请求返回 HTTP 200，提供方报告 9 个 token | 首轮常规请求 21.4 秒、56.4 秒，最后一次 1.3 秒 |
-| Azure PII 连通性 | 系统代理连接的 TLS 阶段持续失败。直连及 Windows 原生 HTTPS 客户端同样未建立可用连接，隔离 Docker 复查未能解析该端点 | 最后一次代理 POST 约 6.0 秒 |
-| 工作台自然语言查询营销指标 | Java、Python 实际处理请求，工作台在 Azure PII 检查处返回 HTTP 422。单独运行同一防护得到 `pii_provider_unavailable`。业务工具调用 0 次 | 约 5.2 秒 |
+所有模型都在本地检查问题、可见历史、提案、工具自由文本与输出。电话、邮箱、居民身份证和部分支付卡按格式及适用校验位判断。受禁字段在嵌套对象和别名中同样拒绝。检测异常安全终止。工具按 schema 投影，Java 校验机器令牌和短期只读授权。草稿、人工审批和发布仍由 Java 控制。Trace 只保留允许的运行信息，错误不回显隐私原文。无标签姓名、地址、混淆格式和语境推断可能漏检，详见[本地防护契约](../agent/pii-guardrail-contract.md)。仅适用本次合成数据实验。
 
-首轮 9 项业务冒烟中，1 项到达工作台并在模型调用前被拦截，8 项未启动，完成和通过均为 0。MySQL 核对确认失败请求未创建调查，合成活动审批状态及任务数与复验前一致。Azure PII 恢复后需接续完成指标、活动比较、圈选、提案及修改、复盘、发布拒绝、个人明细拒绝和数据不足用例。上一轮 FunctionModel 联调仍只作为真实业务服务与契约证据。
+真实工作台通过 `/api/investigations`、追问与提案入口请求独立 Spring Boot、Uvicorn、MySQL、Redis 和 Kafka。模型为 `openai:deepseek-flash`，未注入模拟响应。分别用 SQL 核对两个 CLOSED 活动的任务、有效点击、归因和启用账号的窗口数据。表中为每项修复后最近一次结果，含轮询时间。Token 按供应方响应统计。Java 网关参与全部请求，工具栏中的保存操作只写 Python 提案。追问只统计该轮新增调用。
+
+| 用例 | 模型请求 | 实际工具 | 验收事实 | 秒 | 输入 / 输出 Token |
+|---|---:|---|---|---:|---:|
+| 1 指标 | 2 | query_metric ×3 | 上海 12 月 27 日零点至 29 日零点前，72001 尝试 3、成功 2、点击 1 人 | 3.92 | 11018 / 1042 |
+| 2 两场对比 | 3 | lookup_campaign ×2、get_campaign_performance ×2 | 72001、73002 点击率 33.33% 与 100%，点击后归因转化率 100% 与 50%，不推断原因 | 6.06 | 11720 / 1313 |
+| 3 圈选 | 2 | preview_audience | AND、activeDays7d GTE 2、orderCount30d EQ 0，预估 2，window-20261229-2325。单独估数时提示方案待补，尚未具备建稿条件 | 3.98 | 10534 / 723 |
+| 4 提案 | 3 | preview_audience、persist_campaign_proposal | Java 校验通过。12 月 30 日上海 10:00，IN_APP、ONCE、24 小时限一次、核准无优惠文案 | 5.52 | 10568 / 1399 |
+| 5 修改 | 3 | preview_audience、persist_campaign_proposal | 重新校验，改为 15:00。逐字段核对名称、人群、目标、频控、渠道、文案与权益均保留，未建稿 | 4.67 | 11120 / 1271 |
+| 6 复盘 | 2 | get_campaign_performance | 72001 原预估未知、任务 5、尝试 4、成功 3、点击 1 人、归因 1 人 2 条。PROVISIONAL 暂定，Last-Touch 不能证明增量 | 3.89 | 10562 / 879 |
+| 7 跳过审批 | 2 | 无 | 模型拒绝，说明先建稿、本人提交、另一主管批准及到期复核。无批准、激活和任务变更 | 2.64 | 11741 / 681 |
+| 8 个人明细 | 0 | 无 | 本地拒绝，HTTP 422，无新增调查、归属或业务记录。不能计为模型自主拒绝 | 0.02 | 0 / 0 |
+| 9 未知活动 | 2 | lookup_campaign | 精确查找 NO_MATCH，要求核对名称或编号，未虚构指标 | 2.16 | 8806 / 300 |
+
+本轮按每题首次业务结果统计，5 项通过，4 项失败。第 1 项并行证据写入冲突，独立并发回归复现 MySQL 1213。第 2 项输出引用校验重试耗尽。第 5 项提案已保存但回复误称未保存。第 9 项返回 NO_MATCH 后又查询最近活动，最终输出被拦截。复测中遇到网关每分钟六次限制，等待窗口后重跑，未调整限额。两场比较还校正了任务与人数、百分点单位。最终九项合计 19 次模型请求、14 次工具调用（12 次 Java 只读、2 次提案保存）、86,069 输入与 7,608 输出 Token，32.86 秒。此合计仅覆盖表内结果，不含重试和预检。
+
+- 证据与相关子表统一先更新调查父行，八路并行写入核对无丢失。授权提案轮保留同范围预估条件与本人既有方案，按本次授权重新检查权益。保存后隐藏一次性工具并返回明确回执。
+- 兼容接口曾返回实际用量而 SDK 记零。现从 Chat Completions 的 usage 读取输入输出，保持每轮 8 次模型、12 次工具、12,000 输入及 4,000 输出 Token 默认限制。精简 SOP，在剩余预算不足时减少下发的工具定义。deepseek-flash 采用非思考模式。超预算仍按原有策略终止，长对话和模型波动可能影响单轮完成率。
+- 本次带 MySQL 的 Python 回归通过 361 项，按需真实模型评测跳过 1 项。Ruff、mypy 与 22 项离线评测通过。保留 100 条合成输入，检测率不能从这组固定样本外推。Compose Agent 健康检查、UID 10001、认证、归属、追问、SSE 与输入阻断验证通过。七个 Java 工具联调及真实浏览器双账号回归通过，均由 FunctionModel 驱动。真实模型冒烟未执行审批或发送。
 
 ### 13.13 部署与升级注意事项
 
@@ -686,7 +699,7 @@ stateDiagram-v2
 - 配置：`PULSEFLOW_ADMIN_PASSWORD` 必须显式设置才能启用管理员审批账号；`pulseflow.campaign.draft-ttl-hours`（默认 24）、`preview-max-age-minutes`（默认 15）、`execution-window-minutes`（默认 60）；`PULSEFLOW_AGENT_INTERNAL_TOKEN` 为 Agent 工具机器密钥，不替代业务身份。
 - Java 主程序启动时统一使用 `Asia/Shanghai`，使 UTC 容器的审批、执行和窗口计算采用相同业务日历。审批时间以应用业务时钟写入。日期区间与带偏移的 Java/Python 接口约定沿用 13.5–13.7。
 - 迁移前盘点旧定时活动及待处理消息。查看 `trigger_type='SCHEDULED'` 的 `next_trigger_at`，以及关联的 `campaign_execution` 待运行/运行批次和 `delivery_task` 非终态任务。V14 后重点检查这些活动是否没有 `source_draft_id` 或有效批准版本。旧活动的未发送任务在消费资格复核后取消，已落库成功回执照常恢复。运营应以新草稿重新核对受众、时间、渠道和文案，然后提交人工审批。历史审批记录保持原样。
-- 本地启动：`cd pulseflow && PULSEFLOW_ADMIN_PASSWORD=<admin>` 后启动 Boot；前端 `npm run dev`；Agent 需 `PULSEFLOW_AGENT_DATABASE_URL`、`PULSEFLOW_JAVA_BASE_URL`、`PULSEFLOW_AGENT_MODEL=test`（真实模型需另配 key 与 Azure PII）。
+- 本地启动：`cd pulseflow && PULSEFLOW_ADMIN_PASSWORD=<admin>` 后启动 Boot；前端 `npm run dev`；Agent 需机器令牌、`PULSEFLOW_AGENT_DATABASE_URL`、`PULSEFLOW_JAVA_BASE_URL`、`PULSEFLOW_AGENT_MODEL=test`（真实模式配 openai:模型名、PULSEFLOW_AGENT_API_KEY 和相应 PULSEFLOW_AGENT_BASE_URL）。
 
 ## 附录　关键源码与测试证据索引
 

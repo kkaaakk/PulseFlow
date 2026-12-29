@@ -38,20 +38,6 @@ class StoredCampaignProposal(WireModel):
             raise ValueError("duplicate supporting evidence")
         return self
 
-    # 提取提案名称、理由、人群条件文本与促销描述，供调用方集中执行 PII 检查。
-    def free_text(self) -> list[str]:
-        values = [self.campaign_name, self.rationale]
-        if self.message_content:
-            values.append(self.message_content)
-        for condition in self.target_audience.conditions:
-            values.append(condition.field)
-            if isinstance(condition.value, str):
-                values.append(condition.value)
-        for fact in self.promotion_facts:
-            if fact.description:
-                values.append(fact.description)
-        return values
-
     # 将提案中的确定性业务字段映射为 CampaignDsl；不包含推理说明和证据引用，也不创建 Java 草稿。
     def to_dsl(self) -> CampaignDsl:
         return CampaignDsl(

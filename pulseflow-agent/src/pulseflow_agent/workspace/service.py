@@ -14,7 +14,7 @@ from pulseflow_agent.domain.investigation import (
     InvestigationWorkspace,
 )
 from pulseflow_agent.runtime import RunAdmission
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail
+from pulseflow_agent.security.pii_guardrail import PiiGuardrail
 from pulseflow_agent.workspace.repository import InvestigationConflictError, InvestigationRepository
 
 
@@ -24,7 +24,7 @@ class InvestigationService:
         self,
         repository: InvestigationRepository,
         investigator: GrowthInvestigator,
-        guardrail: AzurePiiGuardrail,
+        guardrail: PiiGuardrail,
     ) -> None:
         self._repository = repository
         self._investigator = investigator
@@ -61,9 +61,9 @@ class InvestigationService:
     ) -> Investigation:
         await self.admission.acquire()
         try:
-            await self._guardrail.check(question)
+            self._guardrail.check(question)
             if scope is not None:
-                await self._guardrail.check(scope)
+                self._guardrail.check(scope)
             item = (
                 await self._repository.create(question)
                 if investigation_id is None
@@ -185,7 +185,7 @@ class InvestigationService:
         self, investigation_id: str, question: str, scope: str | None = None
     ) -> Investigation:
         if scope is not None:
-            await self._guardrail.check(scope)
+            self._guardrail.check(scope)
 
         # 抢占调查后续轮次并加载历史工作区；指定新范围时先更新范围版本。
         async def factory(_clean_question: str) -> InvestigationWorkspace:
@@ -211,7 +211,7 @@ class InvestigationService:
         promotion_facts: list[PromotionFact] | None = None,
     ) -> Investigation:
         facts = list(promotion_facts or [])
-        await self._guardrail.check([fact.model_dump(mode="json") for fact in facts])
+        self._guardrail.check([fact.model_dump(mode="json") for fact in facts])
         existing = await self._repository.load(investigation_id)
         if (
             existing.status != "COMPLETED"

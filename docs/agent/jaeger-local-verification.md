@@ -19,7 +19,7 @@ Docker Desktop 4.73.0 / Engine 29.4.3 / Compose v5.1.3，Jaeger 2.17.0。两套 
 | Jaeger 返回内容的敏感哨兵、Token、Header、events 检查 | PASS |
 | ERROR 状态及被拒请求的 HTTP 401 | PASS |
 | stop / down / 重启后验收，4 个原数据卷全部保留 | PASS |
-| 真实模型 + Azure PII 端到端 | NOT_RUN，环境未配置凭据 |
+| 真实模型 端到端 | NOT_RUN，环境未配置凭据 |
 
 ## 可查询的脱敏样例
 

@@ -27,7 +27,7 @@ from pulseflow_agent.domain.contracts import PromotionFact
 from pulseflow_agent.domain.investigation import Investigation
 from pulseflow_agent.observability.tracing import Telemetry
 from pulseflow_agent.runtime import AdmissionRejected
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail, PiiBlockedError
+from pulseflow_agent.security.pii_guardrail import PiiBlockedError, PiiGuardrail
 from pulseflow_agent.workspace.repository import (
     InvestigationConflictError,
     InvestigationNotFoundError,
@@ -117,7 +117,7 @@ def create_app(
                 HTTPXClientInstrumentor.instrument_client(
                     client, tracer_provider=telemetry.provider
                 )
-                guardrail = AzurePiiGuardrail(configured, client)
+                guardrail = PiiGuardrail()
                 investigator = GrowthInvestigator(
                     configured,
                     guardrail,

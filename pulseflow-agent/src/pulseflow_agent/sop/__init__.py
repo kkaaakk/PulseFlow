@@ -4,7 +4,7 @@ from functools import lru_cache
 from hashlib import sha256
 from importlib.resources import files
 
-SOP_VERSION = "2026-12-29.2"
+SOP_VERSION = "2026-12-29.3"
 
 
 @lru_cache(maxsize=1)

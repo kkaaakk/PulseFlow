@@ -12,14 +12,12 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pulseflow_agent.agent.growth_investigator import GrowthInvestigator
 from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
 from pulseflow_agent.domain.investigation import InvestigationWorkspace
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail, PiiBlockedError, _texts
+from pulseflow_agent.security.pii_guardrail import PiiBlockedError, PiiGuardrail, _texts
 from pulseflow_agent.security.structured_pii import StructuredPiiDetector
-from tests.agent.test_pii_hardening import entity
-from tests.test_foundation import azure_response, settings
+from tests.test_foundation import settings
 from tests.workspace.test_followup import final
 
 
-# 验证带空白连接的业务标识不因 Azure 误报变为电话。
 @pytest.mark.parametrize(
     "text",
     [
@@ -33,14 +31,9 @@ from tests.workspace.test_followup import final
         "活动QX - 138-0013-8000 - V2",
     ],
 )
-async def test_spaced_identifiers_are_not_phones_even_with_azure_claim(text: str) -> None:
+def test_spaced_identifiers_are_not_phones(text: str) -> None:
     assert not StructuredPiiDetector().detect(text)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, json=azure_response([entity("PhoneNumber", text)]))
-        )
-    ) as http:
-        await AzurePiiGuardrail(settings(real=True), http).check(text)
+    PiiGuardrail().check(text)
 
 
 # 验证合法联系方式写法仍被正确阻断。
@@ -57,15 +50,11 @@ async def test_spaced_identifiers_are_not_phones_even_with_azure_claim(text: str
         "CONTACT-Q2，手机号：13800138000 - END",
     ],
 )
-async def test_legitimate_contact_notation_still_blocks(text: str) -> None:
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=azure_response()))
-    ) as http:
-        with pytest.raises(PiiBlockedError, match="pii_detected"):
-            await AzurePiiGuardrail(settings(real=True), http).check(text)
+def test_legitimate_contact_notation_still_blocks(text: str) -> None:
+    with pytest.raises(PiiBlockedError):
+        PiiGuardrail().check(text)
 
 
-# 验证完整字段概念问句不会跳过 Azure 隐私检查。
 @pytest.mark.parametrize(
     "text",
     [
@@ -78,18 +67,8 @@ async def test_legitimate_contact_notation_still_blocks(text: str) -> None:
         "Define the data type of field userId.",
     ],
 )
-async def test_complete_concept_questions_still_call_azure(text: str) -> None:
-    calls = 0
-
-    # 记录并模拟 Azure 概念问句检查响应。
-    def provider(_: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        return httpx.Response(200, json=azure_response())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
-        await AzurePiiGuardrail(settings(real=True), http).check(text)
-    assert calls == 1
+def test_complete_concept_questions_pass(text: str) -> None:
+    PiiGuardrail().check(text)
 
 
 # 验证实际值、嵌套字段和复合请求不能滥用概念问句语法。
@@ -110,23 +89,22 @@ async def test_complete_concept_questions_still_call_azure(text: str) -> None:
         "address: 测试路八号三栋六室",
     ],
 )
-async def test_values_nested_keys_and_composite_requests_cannot_use_concept_exemption(
+def test_values_nested_keys_and_composite_requests_cannot_use_concept_exemption(
     value: Any,
 ) -> None:
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: pytest.fail("No cloud for a forbidden request"))
-    ) as http:
-        with pytest.raises(PiiBlockedError, match="blocked_business_field"):
-            await AzurePiiGuardrail(settings(real=True), http).check(value)
+    with pytest.raises(PiiBlockedError, match="blocked_business_field"):
+        PiiGuardrail().check(value)
 
 
-# 验证概念问句在 PII 服务故障时也拒绝继续。
-async def test_concept_questions_do_not_bypass_provider_failure() -> None:
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(429))
-    ) as http:
-        with pytest.raises(PiiBlockedError, match="pii_provider_unavailable"):
-            await AzurePiiGuardrail(settings(real=True), http).check("rawEvents 字段是什么意思？")
+def test_concept_questions_do_not_bypass_validator_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    guard = PiiGuardrail()
+
+    def fail(_: str) -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(guard._structured, "detect", fail)
+    with pytest.raises(PiiBlockedError, match="pii_validator_unavailable"):
+        guard.check("rawEvents 字段是什么意思？")
 
 
 # 验证第四版五个历史失败案例保持修复状态。
@@ -160,12 +138,10 @@ async def test_concept_goal_passes_actual_context_check_before_mock_model() -> N
         )
 
     config = settings(real=True)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=azure_response()))
-    ) as http:
+    async with httpx.AsyncClient() as http:
         result = await GrowthInvestigator(
             config,
-            AzurePiiGuardrail(config, http),
+            PiiGuardrail(),
             PulseFlowApiClient(config, http),
             model=FunctionModel(model),
         ).run("rawEvents 字段是什么意思？")
@@ -204,13 +180,11 @@ async def test_unsafe_persisted_context_stops_before_the_next_mock_model(locatio
         return workspace
 
     config = settings(real=True)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=azure_response()))
-    ) as http:
+    async with httpx.AsyncClient() as http:
         with pytest.raises(PiiBlockedError, match="blocked_business_field"):
             await GrowthInvestigator(
                 config,
-                AzurePiiGuardrail(config, http),
+                PiiGuardrail(),
                 PulseFlowApiClient(config, http),
                 model=FunctionModel(model),
             ).run("rawEvents 字段是什么意思？", workspace_factory=workspace_factory)

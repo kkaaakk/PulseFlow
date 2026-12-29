@@ -273,6 +273,11 @@ class SqlAlchemyInvestigationRepository:
     async def add_proposal(self, investigation_id: str, item: ProposalRecord) -> None:
         async with self._connection(True) as connection:
             await connection.execute(
+                update(investigation)
+                .where(investigation.c.id == investigation_id)
+                .values(updated_at=datetime.now(UTC))
+            )
+            await connection.execute(
                 insert(proposal_table).values(
                     id=item.id,
                     investigation_id=investigation_id,
@@ -284,11 +289,6 @@ class SqlAlchemyInvestigationRepository:
                     created_at=item.created_at,
                     updated_at=item.updated_at,
                 )
-            )
-            await connection.execute(
-                update(investigation)
-                .where(investigation.c.id == investigation_id)
-                .values(updated_at=datetime.now(UTC))
             )
 
     # 读取提案和与其 scope_version 一致的证据 ID，组成供 Java 验证的 ProposalRead。
@@ -381,9 +381,15 @@ class SqlAlchemyInvestigationRepository:
                 .values(tool_trajectory=[*row[0], name], updated_at=datetime.now(UTC))
             )
 
+    # 并行工具统一先更新调查父行，再写子表，避免外键共享锁同时升级引起死锁。
     # 在事务中保存证据查询、来源、版本和 trace 信息，并刷新所属调查更新时间。
     async def add_evidence(self, investigation_id: str, item: Evidence) -> None:
         async with self._connection(True) as connection:
+            await connection.execute(
+                update(investigation)
+                .where(investigation.c.id == investigation_id)
+                .values(updated_at=datetime.now(UTC))
+            )
             await connection.execute(
                 insert(evidence).values(
                     id=item.id,
@@ -400,15 +406,15 @@ class SqlAlchemyInvestigationRepository:
                     scope_version=item.scope_version,
                 )
             )
+
+    # 在事务中保存假设状态、证据引用和范围版本，并刷新所属调查更新时间。
+    async def add_hypothesis(self, investigation_id: str, item: Hypothesis) -> None:
+        async with self._connection(True) as connection:
             await connection.execute(
                 update(investigation)
                 .where(investigation.c.id == investigation_id)
                 .values(updated_at=datetime.now(UTC))
             )
-
-    # 在事务中保存假设状态、证据引用和范围版本，并刷新所属调查更新时间。
-    async def add_hypothesis(self, investigation_id: str, item: Hypothesis) -> None:
-        async with self._connection(True) as connection:
             await connection.execute(
                 insert(hypothesis).values(
                     id=item.id,
@@ -424,15 +430,15 @@ class SqlAlchemyInvestigationRepository:
                     updated_at=item.updated_at,
                 )
             )
+
+    # 按假设 ID、调查 ID 和范围版本更新状态与引用；未唯一命中时抛出冲突，成功同步调查时间。
+    async def update_hypothesis(self, investigation_id: str, item: Hypothesis) -> None:
+        async with self._connection(True) as connection:
             await connection.execute(
                 update(investigation)
                 .where(investigation.c.id == investigation_id)
                 .values(updated_at=datetime.now(UTC))
             )
-
-    # 按假设 ID、调查 ID 和范围版本更新状态与引用；未唯一命中时抛出冲突，成功同步调查时间。
-    async def update_hypothesis(self, investigation_id: str, item: Hypothesis) -> None:
-        async with self._connection(True) as connection:
             result = await connection.execute(
                 update(hypothesis)
                 .where(
@@ -451,11 +457,6 @@ class SqlAlchemyInvestigationRepository:
             )
             if result.rowcount != 1:
                 raise InvestigationConflictError()
-            await connection.execute(
-                update(investigation)
-                .where(investigation.c.id == investigation_id)
-                .values(updated_at=datetime.now(UTC))
-            )
 
     # 以 RUNNING 和旧范围版本为条件更新新范围，同时在事务中否决旧版本假设；版本竞争时抛出冲突。
     async def change_scope(self, investigation_id: str, scope: str, old_version: int) -> None:
@@ -486,6 +487,11 @@ class SqlAlchemyInvestigationRepository:
     async def add_message(self, investigation_id: str, item: AgentMessage) -> None:
         async with self._connection(True) as connection:
             await connection.execute(
+                update(investigation)
+                .where(investigation.c.id == investigation_id)
+                .values(updated_at=datetime.now(UTC))
+            )
+            await connection.execute(
                 insert(message).values(
                     investigation_id=investigation_id,
                     role=item.role,
@@ -497,11 +503,6 @@ class SqlAlchemyInvestigationRepository:
                         else None
                     ),
                 )
-            )
-            await connection.execute(
-                update(investigation)
-                .where(investigation.c.id == investigation_id)
-                .values(updated_at=datetime.now(UTC))
             )
 
     # 只结束 RUNNING 调查，并在同一事务中保存最终诊断和助手消息；未命中时拒绝重复或竞争结束。

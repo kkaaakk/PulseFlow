@@ -33,6 +33,30 @@ async def test_agent_schema_migrates_and_persists_on_mysql(
     try:
         repo = SqlAlchemyInvestigationRepository(engine)
         await repo.check_ready()
+        # A single model response may issue parallel Java queries for the same investigation.
+        parallel = await repo.create("parallel aggregate metrics")
+        shared = InvestigationWorkspace(goal=parallel.goal, id=parallel.id, repository=repo)
+        items = await asyncio.gather(
+            *(
+                shared.add_evidence(
+                    "get_campaign_performance",
+                    ToolMetadata.model_validate(
+                        {
+                            "queryId": str(uuid4()),
+                            "generatedAt": "2026-09-25T00:00:00Z",
+                            "source": "campaign-summary",
+                            "warnings": [],
+                            "dataVersion": None,
+                        }
+                    ),
+                    f"CAMPAIGN={i} sent=10",
+                    CampaignPerformanceArgs(campaign_id=i),
+                )
+                for i in range(1, 9)
+            )
+        )
+        saved = await repo.load(parallel.id)
+        assert {e.id for e in saved.evidence} == {e.id for e in items}
         created = await repo.create("MySQL schema smoke test")
         workspace = InvestigationWorkspace(goal=created.goal, id=created.id, repository=repo)
         await workspace.add_message("USER", created.goal)

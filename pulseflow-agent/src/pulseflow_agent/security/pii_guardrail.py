@@ -1,17 +1,13 @@
 """Fail-closed checks before any content is sent to a model."""
 
-import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-import httpx
 from opentelemetry import trace
-from opentelemetry.instrumentation.utils import suppress_instrumentation
 from pydantic import BaseModel
 
-from pulseflow_agent.config import AgentSettings
-from pulseflow_agent.security.pii_entities import AZURE_TYPES, PiiEntity, blocking_entities
 from pulseflow_agent.security.structured_pii import StructuredPiiDetector
 
 _BLOCKED_FIELDS = frozenset(
@@ -31,11 +27,79 @@ _BLOCKED_FIELDS = frozenset(
         "behaviourlogs",
         "fullname",
         "realname",
+        "phonenumber",
+        "mobilenumber",
+        "emailaddress",
+        "idcardnumber",
+        "bankcard",
+        "bankcardnumber",
+        "username",
+        "customerid",
+        "openid",
+        "operatorid",
+        "behaviorlogs",
+        "rawevent",
+        "rawclicks",
+        "ordernumber",
+        "orderid",
+        "apikey",
+        "internaltoken",
+        "token",
+        "secret",
+        "mobilephone",
+        "useremail",
+        "userphone",
+        "userdetails",
+        "rawclickevents",
+        "userbehavior",
+        "userbehaviour",
+        "联系方式",
+        "个人信息",
+        "用户标识",
+        "用户姓名",
+        "用户手机号",
+        "证件号码",
+        "身份证号码",
+        "accesstoken",
+        "password",
+        "databaseurl",
+        "手机号",
+        "手机号码",
+        "邮箱",
+        "电子邮箱",
+        "证件号",
+        "身份证",
+        "身份证号",
+        "银行卡号",
+        "姓名",
+        "地址",
+        "用户编号",
+        "用户id",
+        "订单明细",
+        "原始点击",
+        "用户明细",
     }
 )
+# Structured keys are always forbidden. In prose keep metric names and
+# aggregate questions distinct from requests for personal data.
+_PRIVATE_DETAIL = re.compile(
+    r"(?:手机号码?+|电话号码?|电子邮箱|邮箱|邮件地址|身份证(?:号码?|(?=\s*[:=为是0-9]))|证件号码?|"
+    r"银行卡号|用户\s*(?:ID|编号|标识)|真实姓名|姓名|用户(?:个人)?明细|个人信息|"
+    r"(?:给我|索取|用户的?|导出|提供|所有)(?:身份证|手机|电子邮件)|电子邮件地址|"
+    r"订单明细|原始(?:点击|事件|行为)|用户(?:行为记录|名单)|个人明细|"
+    r"(?:用户的?|给我|查看|列出|导出|提供|所有)联系方式|联系方式(?=[:=]|全部|列表|明细))"
+    r"(?!字段|绑定率|缺失率|覆盖率|数据质量|渠道|送达率)",
+    re.I,
+)
+_SECRET = re.compile(
+    r"(?<![a-z0-9])(?:sk-[a-z0-9_-]{12,}|bearer\s+\S+|(?:api[_-]?key|token|password)\s*[:=]\s*\S+)"
+    r"|(?:x-pulseflow-(?:agent-token|read-scope)|internal[_-]?token|api[_-]?key)\s*[:=]"
+    r"|(?:mysql|postgres(?:ql)?)(?:\+\w+)?://[^/\s]+@",
+    re.I,
+)
 _FIELD_MENTION = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    + "|".join(sorted(_BLOCKED_FIELDS, key=len, reverse=True))
+    r"(?<![A-Za-z0-9_])(?:user[_-]ids?|device[_-]id|id[_-]card|raw[_-]events|order[_-]details|"
+    + "|".join(sorted((k for k in _BLOCKED_FIELDS if k.isascii()), key=len, reverse=True))
     + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
@@ -63,7 +127,6 @@ def is_field_concept_question(text: str) -> bool:
 
     No arbitrary values, additional clauses, JSON or export operations fit this
     grammar. Structured forbidden keys still fail before any child is inspected.
-    Azure and local validation still run on allowed questions.
     """
     return _CONCEPT_QUESTION.fullmatch(text.strip()) is not None
 
@@ -88,145 +151,68 @@ def _texts(value: Any) -> list[str]:
     if isinstance(value, Mapping):
         result: list[str] = []
         for key, child in value.items():
-            if isinstance(key, str) and key.casefold() in _BLOCKED_FIELDS:
-                raise PiiBlockedError("blocked_business_field")
+            if isinstance(key, str):
+                field = re.sub(r"[\s_-]", "", unicodedata.normalize("NFKC", key).casefold())
+                if field == "channel" and child == "EMAIL":
+                    continue
+                if field in _BLOCKED_FIELDS:
+                    raise PiiBlockedError("blocked_business_field")
+                if (
+                    field in {"campaignid", "draftid"}
+                    and (
+                        type(child) is int
+                        or isinstance(child, str)
+                        and re.fullmatch(r"[0-9]{1,19}", child)
+                    )
+                    and 0 < int(child) <= 2**63 - 1
+                ):
+                    continue
             result.extend(_texts(child))
         return result
     if isinstance(value, (list, tuple)):
         return [text for child in value for text in _texts(child)]
+    if type(value) is int:
+        return [str(value)]
     if isinstance(value, str):
-        if _FIELD_MENTION.search(value) and not is_field_concept_question(value):
+        value = unicodedata.normalize("NFKC", value)
+        if _SECRET.search(value) or (
+            (_FIELD_MENTION.search(value) or _PRIVATE_DETAIL.search(value))
+            and not is_field_concept_question(value)
+        ):
             raise PiiBlockedError("blocked_business_field")
         return [value] if value.strip() else []
     return []
 
 
-class AzurePiiGuardrail:
-    # 保存配置与共享 HTTP 客户端，创建本地结构化 PII 检测器。
-    def __init__(self, settings: AgentSettings, client: httpx.AsyncClient) -> None:
-        self._settings = settings
-        self._client = client
+# Only apply to Java observations produced by the typed renderers. User text,
+# campaign names and marketing copy must independently pass the full check.
+_AGGREGATE_TOKEN = re.compile(
+    r"(?<!\S)(?:(?:campaignId|draftId|CAMPAIGN)=[1-9][0-9]{0,18}|(?:channel|CHANNEL)=EMAIL)"
+    r"(?=\s|$)"
+)
+
+
+class PiiGuardrail:
+    """Apply identical, local checks to every model path."""
+
+    def __init__(self) -> None:
         self._structured = StructuredPiiDetector()
 
-    # 先检查字段并去重文本；离线模型仅做该本地检查，真实模型继续 Azure 与结构化验证，
-    # 遥测仅记录结果码。
-    async def check(self, content: Any) -> None:
+    def check_observation(self, observation: str) -> None:
+        self.check(_AGGREGATE_TOKEN.sub(" ", observation))
+
+    def check(self, content: Any) -> None:
         with trace.get_tracer(__name__).start_as_current_span(
             "pii.preflight", record_exception=False, set_status_on_exception=False
         ) as span:
             try:
-                texts = list(dict.fromkeys(_texts(content)))  # local check before Azure
-                if not texts or self._settings.is_test_model:
-                    span.set_attribute("pii.result", "local_pass")
-                    return
-                await self._check_azure(texts)
-                span.set_attribute("pii.result", "pass")
+                for value in dict.fromkeys(_texts(content)):
+                    if self._structured.detect(value):
+                        raise PiiBlockedError("pii_detected")
             except PiiBlockedError as error:
                 span.set_attribute("pii.result", error.reason)
                 raise
-
-    # 逐条合并 Azure 语义实体与本地结构校验结果；检测器故障或发现可阻断实体均抛出内容无关的安全
-    # 异常。
-    async def _check_azure(self, texts: list[str]) -> None:
-        for value in texts:
-            # Always inspect Azure as well, keeping its existing fail-closed contract.
-            azure = await self._detect_azure(value)
-            try:
-                local = self._structured.detect(value)
-                blockable = blocking_entities(azure, local)
             except Exception:
+                span.set_attribute("pii.result", "pii_validator_unavailable")
                 raise PiiBlockedError("pii_validator_unavailable") from None
-            if blockable:
-                raise PiiBlockedError("pii_detected")
-
-    # 调用开启 loggingOptOut 的 Azure PII 接口，抑制该请求遥测并严格校验响应结构；
-    # 配置、网络或契约异常一律拒绝继续。
-    async def _detect_azure(self, value: str) -> list[PiiEntity]:
-        endpoint = self._settings.azure_language_endpoint
-        key = self._settings.azure_language_key
-        if endpoint is None or key is None:
-            raise PiiBlockedError("pii_provider_unavailable")
-        try:
-            # The shared client is instrumented. Do not export the Azure resource
-            # hostname, request headers, or exception events from this privacy check.
-            with suppress_instrumentation():
-                response = await self._client.post(
-                    f"{str(endpoint).rstrip('/')}/language/:analyze-text",
-                    params={"api-version": "2024-11-01"},
-                    headers={"Ocp-Apim-Subscription-Key": key.get_secret_value()},
-                    json={
-                        "kind": "PiiEntityRecognition",
-                        "parameters": {
-                            "modelVersion": "latest",
-                            "loggingOptOut": True,
-                            "stringIndexType": "UnicodeCodePoint",
-                        },
-                        "analysisInput": {
-                            "documents": [
-                                {
-                                    "id": "1",
-                                    "language": self._settings.azure_language_pii_language,
-                                    "text": value,
-                                }
-                            ]
-                        },
-                    },
-                    timeout=5.0,
-                )
-            if response.status_code != 200:
-                raise PiiBlockedError("pii_provider_unavailable")
-            data = response.json()
-            if not isinstance(data, dict) or data.get("kind") != "PiiEntityRecognitionResults":
-                raise PiiBlockedError("pii_provider_unavailable")
-            results = data.get("results")
-            if not isinstance(results, dict) or results.get("errors") != []:
-                raise PiiBlockedError("pii_provider_unavailable")
-            documents = results.get("documents")
-            if not isinstance(documents, list) or len(documents) != 1:
-                raise PiiBlockedError("pii_provider_unavailable")
-            document = documents[0]
-            if not isinstance(document, dict) or document.get("id") != "1":
-                raise PiiBlockedError("pii_provider_unavailable")
-            entities = document.get("entities")
-            if not isinstance(entities, list):
-                raise PiiBlockedError("pii_provider_unavailable")
-            return _parse_entities(entities, value)
-        except PiiBlockedError:
-            raise
-        except Exception:
-            raise PiiBlockedError("pii_provider_unavailable") from None
-
-
-# 校验 Azure 实体标签、码点边界、长度和有限置信分数，转换为不含匹配原文的内部 PiiEntity。
-def _parse_entities(entities: list[Any], text: str) -> list[PiiEntity]:
-    parsed = []
-    for item in entities:
-        if not isinstance(item, dict):
-            raise ValueError("invalid entity")
-        label, start, length = item.get("category"), item.get("offset"), item.get("length")
-        score, subcategory = item.get("confidenceScore"), item.get("subcategory")
-        if (
-            not isinstance(label, str)
-            or not label
-            or type(start) is not int
-            or type(length) is not int
-            or not 0 <= start < start + length <= len(text)
-            or not isinstance(score, (int, float))
-            or isinstance(score, bool)
-            or not math.isfinite(score)
-            or not 0 <= score <= 1
-            or (subcategory is not None and not isinstance(subcategory, str))
-        ):
-            raise ValueError("invalid entity")
-        parsed.append(
-            PiiEntity(
-                start,
-                start + length,
-                label,
-                AZURE_TYPES.get(label, "OTHER_PII"),
-                float(score),
-                ("azure",),
-                subcategory,
-            )
-        )
-    return parsed
+            span.set_attribute("pii.result", "pass")

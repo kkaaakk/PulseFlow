@@ -7,7 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class AgentSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     pulseflow_agent_env: Literal["development", "test", "production"] = "development"
     pulseflow_agent_host: str = "127.0.0.1"
@@ -29,17 +29,12 @@ class AgentSettings(BaseSettings):
     pulseflow_agent_http_connections: int = Field(default=16, ge=1, le=100)
     pulseflow_agent_db_pool_size: int = Field(default=5, ge=1, le=30)
     pulseflow_agent_max_cost_usd: float = Field(default=0.5, gt=0)
-    azure_language_endpoint: HttpUrl | None = None
-    azure_language_key: SecretStr | None = None
-    azure_language_pii_language: str = "zh-hans"
 
     # 将可选环境配置中的空字符串归一为 None，便于后续 URL 和 SecretStr 校验。
     @field_validator(
         "pulseflow_agent_api_key",
         "pulseflow_agent_base_url",
         "pulseflow_agent_otel_endpoint",
-        "azure_language_endpoint",
-        "azure_language_key",
         mode="before",
     )
     @classmethod
@@ -52,7 +47,7 @@ class AgentSettings(BaseSettings):
         return self.pulseflow_agent_model == "test"
 
     # 要求配置独立 Agent 数据库；生产环境限制 MySQL schema、用户和真实模型，
-    # 并校验模型凭据、HTTPS PII 服务及内部令牌。
+    # 并校验模型凭据及内部令牌。
     @model_validator(mode="after")
     def validate_real_model(self) -> "AgentSettings":
         database_url = (
@@ -81,14 +76,11 @@ class AgentSettings(BaseSettings):
             return self
         if not self.pulseflow_agent_model.startswith("openai:"):
             raise ValueError("unsupported model provider")
-        if not self.pulseflow_agent_api_key or not self.pulseflow_agent_api_key.get_secret_value():
+        if (
+            not self.pulseflow_agent_api_key
+            or not self.pulseflow_agent_api_key.get_secret_value().strip()
+        ):
             raise ValueError("real model API key is required")
-        if not self.azure_language_endpoint or not self.azure_language_key:
-            raise ValueError("real model requires Azure PII configuration")
-        if not self.azure_language_key.get_secret_value():
-            raise ValueError("real model requires Azure PII configuration")
-        if self.azure_language_endpoint.scheme != "https":
-            raise ValueError("Azure PII endpoint requires HTTPS")
         if self.pulseflow_agent_env == "production" and (
             not self.pulseflow_agent_internal_token
             or not self.pulseflow_agent_internal_token.get_secret_value()

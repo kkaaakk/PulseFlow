@@ -94,7 +94,7 @@ Login
 - Operator `1` 尝试读取 Operator `1024` 创建的 campaign `5` review：HTTP `403`。
 - operatorId 继续来自 Sa-Token context，不信任 request body。
 - DSL Validator、promotion facts 和 campaign ownership 仍由后端决定。
-- 前端未包含 AI key、Azure key、数据库配置或密码。
+- 前端未包含 AI key、数据库配置或密码。
 
 ## 10. Redis Fallback
 

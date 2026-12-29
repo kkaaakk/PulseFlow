@@ -7,13 +7,22 @@ import unicodedata
 import phonenumbers
 import regex
 from presidio_analyzer.predefined_recognizers import CreditCardRecognizer
+from stdnum import luhn
 from stdnum.cn import ric
 from stdnum.util import clean
 
 from pulseflow_agent.security.pii_entities import PiiEntity, overlaps
 
 # Candidate extraction only. stdnum owns length, date, region and checksum validation.
-_NUMERIC_TOKEN = re.compile(r"[0-9Xx](?:[0-9Xx]|[ \t-](?=[0-9Xx]))*")
+# Match separately when the library groups adjacent contacts as one long number.
+_MOBILE = re.compile(r"(?<!\d)1[3-9]\d[ \t-]*\d{4}[ \t-]*\d{4}(?!\d)")
+_UNIONPAY = re.compile(r"(?<!\d)62(?:[ \t-]*\d){17}(?!\d)")
+_NUMERIC_TOKEN = re.compile(r"(?<!\d)\d(?:[ \t-]*\d){13,17}[ \t-]*[\dXx](?!\d)")
+_EMAIL = re.compile(
+    r"[a-z0-9.!#$%&'*+/=?^_{}|~-]{1,64}\s*@\s*[a-z0-9-]{1,63}"
+    r"(?:\s*\.\s*[a-z0-9-]{1,63})*\s*\.\s*[a-z]{2,63}",
+    re.I | re.ASCII,
+)
 _NETWORK_TOKEN = re.compile(r"[0-9A-Fa-f:.]+")
 _CONTACT_PREFIX = regex.compile(
     r"(?<![\p{L}\p{N}_+\p{Pd}\p{Cf}])"
@@ -105,10 +114,10 @@ class StructuredPiiDetector:
     def __init__(self) -> None:
         self._card = CreditCardRecognizer(supported_language="zh")
 
-    # 校验电话、银行卡和身份证候选，排除网络或业务代码中的伪电话，并去掉卡号内嵌电话与重复实体，
-    # 返回排序后的实体列表。
+    # 排除网络和业务代码中的伪电话以及卡号内的电话片段，按位置去重排序。
     def detect(self, text: str) -> list[PiiEntity]:
-        found: list[PiiEntity] = []
+        text = unicodedata.normalize("NFKC", text)
+        found = [PiiEntity(*m.span(), "EMAIL") for m in _EMAIL.finditer(text)]
         networks = _network_spans(text)
         for match in phonenumbers.PhoneNumberMatcher(
             text, "CN", leniency=phonenumbers.Leniency.STRICT_GROUPING
@@ -120,11 +129,19 @@ class StructuredPiiDetector:
             if _inside_identifier(text, match.start, match.end):
                 continue
             if phonenumbers.is_valid_number(match.number):
-                found.append(
-                    PiiEntity(
-                        match.start, match.end, "PHONENUMBERS", "PHONE", 1.0, ("phonenumbers",)
-                    )
-                )
+                found.append(PiiEntity(match.start, match.end, "PHONE"))
+        for mobile in _MOBILE.finditer(text):
+            start, end = mobile.span()
+            if any(start < b and a < end for a, b in networks):
+                continue
+            if not _inside_identifier(text, start, end):
+                phone = phonenumbers.parse(clean(mobile.group(), " -\t"), "CN")
+                if phonenumbers.is_valid_number(phone):
+                    if not any(start < e.end and e.start < end for e in found):
+                        found.append(PiiEntity(start, end, "PHONE"))
+        for card in _UNIONPAY.finditer(text):
+            if luhn.is_valid(clean(card.group(), " -\t")):
+                found.append(PiiEntity(*card.span(), "BANK_CARD"))
         for result in self._card.analyze(
             text=text,
             entities=self._card.supported_entities,
@@ -132,28 +149,11 @@ class StructuredPiiDetector:
             regex_flags=regex.ASCII | regex.IGNORECASE | regex.MULTILINE,
         ):
             if result.score > 0 and self._card.validate_result(text[result.start : result.end]):
-                found.append(
-                    PiiEntity(
-                        result.start,
-                        result.end,
-                        result.entity_type,
-                        "BANK_CARD",
-                        float(result.score),
-                        ("presidio",),
-                    )
-                )
+                found.append(PiiEntity(result.start, result.end, "BANK_CARD"))
         for numeric_match in _NUMERIC_TOKEN.finditer(text):
-            if ric.is_valid(clean(numeric_match.group(), " -\t")):
-                found.append(
-                    PiiEntity(
-                        numeric_match.start(),
-                        numeric_match.end(),
-                        "CN_RESIDENT_ID",
-                        "GOVERNMENT_ID_CN",
-                        1.0,
-                        ("python-stdnum",),
-                    )
-                )
+            number = clean(numeric_match.group(), " -\t")
+            if ric.is_valid(number):
+                found.append(PiiEntity(*numeric_match.span(), "GOVERNMENT_ID_CN"))
         structural = [e for e in found if e.normalized_family in {"BANK_CARD", "GOVERNMENT_ID_CN"}]
         # A card/ID must not be counted again as a phone embedded in the same span.
         found = [

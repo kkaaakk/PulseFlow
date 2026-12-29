@@ -5,14 +5,16 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
+from openai.types.chat import ChatCompletion
 from opentelemetry import trace
 from pydantic_ai import Agent, ModelResponse, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai.capabilities import PrepareTools
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIModel
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from pulseflow_agent.agent.dependencies import (
     AgentDependencies,
@@ -35,11 +37,13 @@ from pulseflow_agent.domain.contracts import (
     AttributionArgs,
     BreakdownMetricArgs,
     CampaignLookupArgs,
+    CampaignLookupResponse,
     CampaignPerformanceArgs,
     CompareMetricArgs,
     PerformanceResponse,
     PreviewAudienceArgs,
     QueryMetricArgs,
+    RecallAudience,
     ToolResponse,
     WireModel,
 )
@@ -52,11 +56,22 @@ from pulseflow_agent.domain.investigation import (
     ToolObservation,
 )
 from pulseflow_agent.observability.tracing import Telemetry
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail, PiiBlockedError
+from pulseflow_agent.security.pii_guardrail import PiiBlockedError, PiiGuardrail
+
+
+class MeteredChatModel(OpenAIChatModel):
+    """Keep the wire counts even when the pricing catalog cannot map a model."""
+
+    def _map_usage(self, response: ChatCompletion) -> RequestUsage:
+        usage = super()._map_usage(response)
+        if response.usage is not None:
+            usage.input_tokens = response.usage.prompt_tokens
+            usage.output_tokens = response.usage.completion_tokens
+        return usage
 
 
 # 按 settings 创建离线 TestModel 或真实 OpenAI 兼容模型；关闭客户端隐式重试，使请求预算可观测。
-def create_model(settings: AgentSettings) -> TestModel | OpenAIModel:
+def create_model(settings: AgentSettings) -> TestModel | OpenAIChatModel:
     if settings.is_test_model:
         # Offline startup is honest about having gathered no business evidence.
         # Scenario tests override this with FunctionModel to exercise tool choice.
@@ -84,7 +99,14 @@ def create_model(settings: AgentSettings) -> TestModel | OpenAIModel:
     )
     # Wire retries are otherwise invisible to PydanticAI UsageLimits.
     provider.client.max_retries = 0
-    return OpenAIModel(settings.pulseflow_agent_model.removeprefix("openai:"), provider=provider)
+    name = settings.pulseflow_agent_model.removeprefix("openai:")
+    return MeteredChatModel(
+        name,
+        provider=provider,
+        settings={"extra_body": {"thinking": {"type": "disabled"}}}
+        if name == "deepseek-flash"
+        else None,
+    )
 
 
 # 把配置中的模型请求、工具调用及输入输出 token 上限转换为本次运行的 UsageLimits。
@@ -102,7 +124,7 @@ class GrowthInvestigator:
     def __init__(
         self,
         settings: AgentSettings,
-        guardrail: AzurePiiGuardrail,
+        guardrail: PiiGuardrail,
         pulseflow: PulseFlowApiClient,
         model: Model | None = None,
         telemetry: Telemetry | None = None,
@@ -118,9 +140,41 @@ class GrowthInvestigator:
             instructions=GROWTH_INVESTIGATOR_INSTRUCTIONS,
             retries={"output": 1},
             name="growth_investigator",
-            capabilities=[self.telemetry.agent_instrumentation()],
+            capabilities=[
+                self.telemetry.agent_instrumentation(),
+                PrepareTools(self._prepare_tools),
+            ],
         )
         self._register_tools()
+
+    def _prepare_tools(
+        self, ctx: RunContext[AgentDependencies], tools: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
+        # Save is single-use. Finish with the receipt instead of another tool round.
+        if ctx.deps.proposal_created:
+            return []
+        if ctx.deps.proposal_context is not None:
+            names = {"preview_audience", "persist_campaign_proposal"}
+            return [t for t in tools if t.name in names]
+        # Reserve space for the diagnosis if repeating the tool schemas would
+        # exceed the remaining budget. UsageLimits still checks the actual totals.
+        remaining = self._settings.pulseflow_agent_max_input_tokens - ctx.usage.input_tokens
+        if ctx.usage.requests and remaining < ctx.usage.input_tokens / ctx.usage.requests:
+            return []
+        if (
+            ctx.usage.requests
+            and ctx.deps.workspace.tool_trajectory[-1:] == ["lookup_campaign"]
+            and remaining < 2 * ctx.usage.input_tokens
+        ):
+            # After resolving a campaign, prioritize its aggregate reads.
+            return [
+                t
+                for t in tools
+                if t.name.endswith("_metric")
+                or t.name.startswith("get_")
+                or t.name == "lookup_campaign"
+            ]
+        return tools
 
     # 先对 observation 和元数据执行 PII 检查，再保存带查询来源的 Evidence；
     # 只向模型返回紧凑观察与证据 ID。
@@ -133,10 +187,11 @@ class GrowthInvestigator:
         observation: str,
     ) -> ToolObservation:
         metadata = response.metadata
-        # Only this compact, Java-derived observation goes back to the LLM.
-        await ctx.deps.guardrail.check(
+        if isinstance(response, CampaignLookupResponse):
+            ctx.deps.guardrail.check([item.name for item in response.candidates])
+        ctx.deps.guardrail.check_observation(observation)
+        ctx.deps.guardrail.check(
             {
-                "observation": observation,
                 "source": metadata.source,
                 "dataVersion": metadata.data_version,
                 "warnings": metadata.warnings,
@@ -160,21 +215,58 @@ class GrowthInvestigator:
 
         # 先检查实际可见上下文，再渲染模型指令；存在提案授权时仅附加操作员原样提供的促销事实。
         @agent.instructions
-        async def investigation_context(ctx: RunContext[AgentDependencies]) -> str:
+        def investigation_context(ctx: RunContext[AgentDependencies]) -> str:
             # Inspect the same visible values before adding labels such as
             # "Investigation goal:"; a safe complete concept question stays intact.
-            await ctx.deps.guardrail.check(ctx.deps.workspace.context_payload())
+            payload = ctx.deps.workspace.context_payload()
+            for fact in payload["facts"]:
+                ctx.deps.guardrail.check_observation(fact.pop("observation"))
+            ctx.deps.guardrail.check(payload)
             business_now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="minutes")
             context = f"Current business time (Asia/Shanghai): {business_now}\n"
-            context += ctx.deps.workspace.context_text()
-            if ctx.deps.proposal_context is not None:
-                await ctx.deps.guardrail.check(ctx.deps.proposal_context.promotion_facts)
-                context += "\nOperator-authorized promotion facts (do not add or replace): " + str(
-                    [
-                        item.model_dump(mode="json", by_alias=True)
-                        for item in ctx.deps.proposal_context.promotion_facts
-                    ]
-                )
+            if ctx.deps.proposal_context is None:
+                return context + ctx.deps.workspace.context_text()
+            workspace = ctx.deps.workspace
+            context += (
+                f"Goal: {workspace.goal}\nScope: {workspace.scope or 'overall'}\n"
+                "本轮已授权生成结构化提案供查看，未授权创建草稿。"
+                "先 preview_audience，通过后必须调用 persist_campaign_proposal 保存一次，"
+                "仅用本轮最新证据，简述方案。\n"
+            )
+            for item in workspace.evidence[-3:]:
+                if item.scope_version == workspace.scope_version:
+                    context += f"{item.id}: {item.observation}\n"
+            for preview in reversed(workspace.evidence):
+                if (
+                    preview.scope_version == workspace.scope_version
+                    and preview.tool_name == "preview_audience"
+                    and "audience" in preview.query
+                ):
+                    audience = RecallAudience.model_validate(preview.query["audience"])
+                    ctx.deps.guardrail.check(audience)
+                    context += f"Last preview rules: {audience.model_dump_json(by_alias=True)}\n"
+                    break
+            for prior in reversed(workspace.proposals):
+                if (
+                    prior.scope_version == ctx.deps.workspace.scope_version
+                    and prior.owner_id == ctx.deps.proposal_context.owner_id
+                    and prior.status == "GENERATED"
+                ):
+                    plan = prior.proposal.model_dump(
+                        mode="json",
+                        by_alias=True,
+                        exclude={"rationale", "supporting_evidence_ids", "promotion_facts"},
+                    )
+                    ctx.deps.guardrail.check(plan)
+                    context += f"\nLast saved proposal settings (reference only): {plan}"
+                    break
+            ctx.deps.guardrail.check(ctx.deps.proposal_context.promotion_facts)
+            context += "\nOperator-authorized promotion facts (do not add or replace): " + str(
+                [
+                    item.model_dump(mode="json", by_alias=True)
+                    for item in ctx.deps.proposal_context.promotion_facts
+                ]
+            )
             return context
 
         @agent.tool
@@ -224,6 +316,7 @@ class GrowthInvestigator:
             ctx: RunContext[AgentDependencies], request: CampaignLookupArgs
         ) -> ToolObservation:
             """Locate campaigns or drafts by ID, exact name, or recent; never guess IDs."""
+            ctx.deps.guardrail.check(request.name)
             await ctx.deps.workspace.record_tool("lookup_campaign")
             try:
                 response = await ctx.deps.pulseflow.lookup_campaign(request)
@@ -278,6 +371,7 @@ class GrowthInvestigator:
             ctx: RunContext[AgentDependencies], request: PreviewAudienceArgs
         ) -> ToolObservation:
             """Validate a Campaign DSL and preview only its aggregate audience size."""
+            ctx.deps.guardrail.check(request.dsl)
             await ctx.deps.workspace.record_tool("preview_audience")
             try:
                 response = await ctx.deps.pulseflow.preview_audience(request)
@@ -297,7 +391,7 @@ class GrowthInvestigator:
         ) -> Hypothesis:
             """Add a tentative hypothesis linked only to existing business Evidence."""
             await ctx.deps.workspace.record_tool("propose_hypothesis")
-            await ctx.deps.guardrail.check([statement, reason])
+            ctx.deps.guardrail.check([statement, reason])
             try:
                 return await ctx.deps.workspace.propose_hypothesis(
                     statement, supporting_evidence_ids, contradicting_evidence_ids, reason
@@ -317,7 +411,7 @@ class GrowthInvestigator:
         ) -> Hypothesis:
             """Strengthen, weaken or reject a hypothesis using current Evidence."""
             await ctx.deps.workspace.record_tool("update_hypothesis")
-            await ctx.deps.guardrail.check(reason)
+            ctx.deps.guardrail.check(reason)
             try:
                 updated = await ctx.deps.workspace.update_hypothesis(
                     hypothesis_id,
@@ -327,7 +421,7 @@ class GrowthInvestigator:
                     reason,
                     confidence,
                 )
-                await ctx.deps.guardrail.check([updated.statement, updated.reason])
+                ctx.deps.guardrail.check([updated.statement, updated.reason])
                 return updated
             except ValueError:
                 raise ModelRetry("Hypothesis or Evidence is not in the current scope.") from None
@@ -336,7 +430,7 @@ class GrowthInvestigator:
         async def list_hypotheses(ctx: RunContext[AgentDependencies]) -> list[Hypothesis]:
             """List hypotheses already recorded in this Investigation Workspace."""
             await ctx.deps.workspace.record_tool("list_hypotheses")
-            await ctx.deps.guardrail.check(
+            ctx.deps.guardrail.check(
                 [
                     text
                     for item in ctx.deps.workspace.hypotheses
@@ -350,7 +444,7 @@ class GrowthInvestigator:
         async def update_scope(ctx: RunContext[AgentDependencies], description: str) -> str:
             """Apply a user-requested investigation scope change within the same ID."""
             await ctx.deps.workspace.record_tool("update_scope")
-            await ctx.deps.guardrail.check(description)
+            ctx.deps.guardrail.check(description)
             try:
                 version = await ctx.deps.workspace.change_scope(description)
             except ValueError:
@@ -388,10 +482,14 @@ class GrowthInvestigator:
                 raise ModelRetry("Proposal evidence must exist in the current investigation scope.")
             if proposal.promotion_facts != authorization.promotion_facts:
                 raise ModelRetry("Use only the exact operator-authorized promotion facts, or none.")
-            await ctx.deps.guardrail.check(proposal.free_text())
+            ctx.deps.guardrail.check(proposal)
+            await ctx.deps.workspace.record_tool("persist_campaign_proposal")
             record = await ctx.deps.workspace.add_proposal(proposal, authorization.owner_id)
             ctx.deps.proposal_created = True
-            return f"proposalId={record.id}; status=GENERATED"
+            return (
+                f"Saved successfully: proposalId={record.id}; status=GENERATED. "
+                "The one-use save tool is now hidden. Report the saved proposal, no draft."
+            )
 
         # 校验诊断与 finding 只引用当前证据且引用完整；已诊断必须有证据，
         # 证据不足必须低置信度并列出未决问题。
@@ -429,7 +527,7 @@ class GrowthInvestigator:
         proposal_context: ProposalContext | None = None,
     ) -> InvestigationResult:
         try:
-            await self._guardrail.check(prompt)
+            self._guardrail.check(prompt)
         except PiiBlockedError:
             self.telemetry.metrics.record_status("PII_BLOCKED")
             raise
@@ -521,7 +619,7 @@ class GrowthInvestigator:
                 )
                 raise
             try:
-                await self._guardrail.check(
+                self._guardrail.check(
                     {
                         "summary": diagnosis.summary,
                         "findings": [finding.claim for finding in diagnosis.findings],
