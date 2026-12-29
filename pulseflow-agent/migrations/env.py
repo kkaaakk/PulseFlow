@@ -13,7 +13,7 @@ from pulseflow_agent.workspace.models import metadata
 config = context.config
 if config.config_file_name:
     fileConfig(config.config_file_name)
-load_dotenv()
+load_dotenv(".env")
 database_url = os.getenv("PULSEFLOW_AGENT_DATABASE_URL")
 if not database_url:
     raise RuntimeError("PULSEFLOW_AGENT_DATABASE_URL is required for migrations")

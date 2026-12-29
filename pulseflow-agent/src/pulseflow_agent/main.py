@@ -20,7 +20,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from pulseflow_agent.agent.growth_investigator import GrowthInvestigator
-from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
+from pulseflow_agent.clients.pulseflow_api import READ_SCOPE_HEADER, PulseFlowApiClient, read_scope
 from pulseflow_agent.config import AgentSettings
 from pulseflow_agent.domain.campaign_proposal import ProposalRead, ProposalRecord
 from pulseflow_agent.domain.contracts import PromotionFact
@@ -170,7 +170,14 @@ def create_app(
             or not compare_digest(supplied, expected.get_secret_value())
         ):
             return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-        return await call_next(request)
+        scope = request.headers.get(READ_SCOPE_HEADER)
+        if scope and (not scope.isascii() or len(scope) > 512 or not scope.isprintable()):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        token = read_scope.set(scope)
+        try:
+            return await call_next(request)
+        finally:
+            read_scope.reset(token)
 
     # 返回进程存活标记，不执行依赖检查。
     @app.get("/health/live")

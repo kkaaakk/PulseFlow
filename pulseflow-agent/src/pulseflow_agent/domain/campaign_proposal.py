@@ -7,11 +7,11 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from pulseflow_agent.domain.contracts import (
-    AudienceGroup,
     CampaignDsl,
     CampaignSchedule,
     FrequencyCap,
     PromotionFact,
+    RecallAudience,
     WireModel,
 )
 
@@ -20,10 +20,11 @@ class CampaignProposal(WireModel):
     campaign_name: str = Field(min_length=1, max_length=128)
     objective: Literal["CONVERSION", "RETENTION", "ACTIVATION", "BRANDING"]
     rationale: str = Field(min_length=1, max_length=2000)
-    target_audience: AudienceGroup
+    target_audience: RecallAudience
     channel: Literal["IN_APP", "PUSH", "EMAIL"]
     schedule: CampaignSchedule
     frequency_cap: FrequencyCap
+    message_content: str | None = Field(default=None, max_length=256)
     promotion_facts: list[PromotionFact] = Field(default_factory=list, max_length=10)
     supporting_evidence_ids: list[str] = Field(min_length=1, max_length=20)
 
@@ -39,6 +40,8 @@ class CampaignProposal(WireModel):
     # 提取提案名称、理由、人群条件文本与促销描述，供调用方集中执行 PII 检查。
     def free_text(self) -> list[str]:
         values = [self.campaign_name, self.rationale]
+        if self.message_content:
+            values.append(self.message_content)
         for condition in self.target_audience.conditions:
             values.append(condition.field)
             if isinstance(condition.value, str):
@@ -54,6 +57,7 @@ class CampaignProposal(WireModel):
             campaign_name=self.campaign_name,
             objective=self.objective,
             audience=self.target_audience,
+            message_content=self.message_content,
             channel=self.channel,
             schedule=self.schedule,
             frequency_cap=self.frequency_cap,

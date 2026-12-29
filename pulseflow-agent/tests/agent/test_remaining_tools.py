@@ -101,7 +101,7 @@ async def test_query_performance_and_preview_create_sanitized_evidence() -> None
             })
         if request.url.path.endswith("/audience/preview"):
             return httpx.Response(200, json={
-                "metadata": meta("audience-preview", "profile-v1"),
+                "metadata": meta("audience-preview", "window-20260925-0800"),
                 "estimatedCount": 42,
                 "validation": {"valid": True, "needsConfirmation": False,
                                "errors": [], "missingFields": []},
@@ -112,14 +112,16 @@ async def test_query_performance_and_preview_create_sanitized_evidence() -> None
         result = await GrowthInvestigator(
             config, AzurePiiGuardrail(config, http), PulseFlowApiClient(config, http),
             model=FunctionModel(sequence),
-        ).run("调查安全的聚合指标")
+        ).run("调查活动9的聚合指标")
     assert result.tool_trajectory == [
         "query_metric", "get_campaign_performance", "preview_audience"
     ]
     assert all(path.startswith("/internal/v1/agent-tools/") for path in paths)
     assert result.evidence[1].query == {"campaignId": 9}
     assert result.evidence[2].query == {
-        "audience_conditions": 1, "channel": "PUSH", "objective": "RETENTION"
+        "audience": {"logic": "AND", "conditions": [
+            {"field": "activeDays7d", "operator": "GTE", "value": 5, "valueType": "INTEGER"}
+        ]}, "channel": "PUSH", "objective": "RETENTION"
     }
     assert "campaign_name" not in str(result.evidence[2].query)
     assert len(result.evidence) == 3

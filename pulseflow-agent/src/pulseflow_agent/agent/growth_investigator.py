@@ -18,11 +18,12 @@ from pulseflow_agent.agent.dependencies import (
     OperatorContext,
     ProposalContext,
 )
-from pulseflow_agent.agent.instructions import GROWTH_INVESTIGATOR_INSTRUCTIONS
+from pulseflow_agent.agent.instructions import GROWTH_INVESTIGATOR_INSTRUCTIONS, SOP_DIGEST
 from pulseflow_agent.agent.observations import (
     attribution_observation,
     audience_observation,
     compare_observation,
+    lookup_observation,
     performance_observation,
     query_observation,
 )
@@ -32,6 +33,7 @@ from pulseflow_agent.domain.campaign_proposal import CampaignProposal
 from pulseflow_agent.domain.contracts import (
     AttributionArgs,
     BreakdownMetricArgs,
+    CampaignLookupArgs,
     CampaignPerformanceArgs,
     CompareMetricArgs,
     PerformanceResponse,
@@ -210,6 +212,20 @@ class GrowthInvestigator:
                 response = await ctx.deps.pulseflow.breakdown_metric(request)
                 return await self._save(
                     ctx, "breakdown_metric", request, response, query_observation(response)
+                )
+            except ToolClientError as error:
+                return ToolObservation(evidence_id=None, observation=error.code)
+
+        @agent.tool
+        async def lookup_campaign(
+            ctx: RunContext[AgentDependencies], request: CampaignLookupArgs
+        ) -> ToolObservation:
+            """Locate campaigns or drafts by ID, exact name, or recent; never guess IDs."""
+            await ctx.deps.workspace.record_tool("lookup_campaign")
+            try:
+                response = await ctx.deps.pulseflow.lookup_campaign(request)
+                return await self._save(
+                    ctx, "lookup_campaign", request, response, lookup_observation(response)
                 )
             except ToolClientError as error:
                 return ToolObservation(evidence_id=None, observation=error.code)
@@ -437,6 +453,7 @@ class GrowthInvestigator:
             span.set_attribute(
                 "agent.model_provider", "test" if self._settings.is_test_model else "openai"
             )
+            span.set_attribute("agent.sop.digest", SOP_DIGEST)
             span.set_attribute("investigation.id", workspace.id or "ephemeral")
             try:
                 result = await self._agent.run(

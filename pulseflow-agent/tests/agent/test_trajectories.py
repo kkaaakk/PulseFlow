@@ -60,7 +60,8 @@ class EvidenceResponsiveModel:
     async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert {tool.name for tool in info.function_tools} == {
             "query_metric", "compare_metric", "breakdown_metric",
-            "get_campaign_performance", "get_attribution_breakdown", "preview_audience",
+            "lookup_campaign", "get_campaign_performance", "get_attribution_breakdown",
+            "preview_audience",
             "propose_hypothesis", "update_hypothesis", "list_hypotheses", "update_scope",
         }
         returns = tool_returns(messages)
