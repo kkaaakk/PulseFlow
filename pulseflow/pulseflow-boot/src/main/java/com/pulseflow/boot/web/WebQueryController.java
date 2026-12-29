@@ -16,6 +16,12 @@ import org.springframework.web.bind.annotation.RestController;
 public class WebQueryController {
 
     private final WebQueryService queryService;
+    private final CampaignAccess access;
+
+    @org.springframework.web.bind.annotation.ModelAttribute
+    public void authorize() {
+        access.bind(StpUtil.getLoginIdAsLong());
+    }
 
     /**
      * 返回控制台今日事件、活跃用户、Campaign 和触达转化的汇总指标。
@@ -47,7 +53,7 @@ public class WebQueryController {
             @RequestParam(name = "startTime", required = false) String startTime,
             @RequestParam(name = "endTime", required = false) String endTime) {
         return ApiResponse.success(queryService.listCampaigns(
-                page, pageSize, keyword, status, createdBy, startTime, endTime));
+                page, pageSize, keyword, status, createdBy, startTime, endTime, access.ownerFilter()));
     }
 
     /**
@@ -56,7 +62,7 @@ public class WebQueryController {
     @GetMapping("/campaigns/{campaignId}")
     public ApiResponse<WebDtos.CampaignDetail> campaign(
             @PathVariable Long campaignId) {
-        return ApiResponse.success(queryService.campaignDetail(campaignId, currentOperatorId()));
+        return ApiResponse.success(queryService.campaignDetail(campaignId, access.ownerFilter()));
     }
 
     /**
@@ -65,7 +71,7 @@ public class WebQueryController {
     @GetMapping("/campaigns/{campaignId}/performance")
     public ApiResponse<WebDtos.PerformanceView> campaignPerformance(
             @PathVariable Long campaignId) {
-        return ApiResponse.success(queryService.campaignPerformance(campaignId));
+        return ApiResponse.success(queryService.campaignPerformance(campaignId, access.ownerFilter()));
     }
 
     /**
@@ -75,7 +81,7 @@ public class WebQueryController {
     public ApiResponse<java.util.List<WebDtos.TrendPoint>> campaignPerformanceTrend(
             @PathVariable Long campaignId,
             @RequestParam(name = "days", defaultValue = "7") int days) {
-        return ApiResponse.success(queryService.campaignDeliveryTrend(campaignId, days));
+        return ApiResponse.success(queryService.campaignDeliveryTrend(campaignId, access.ownerFilter(), days));
     }
 
     /**
@@ -90,7 +96,7 @@ public class WebQueryController {
             @RequestParam(name = "channel", required = false) String channel,
             @RequestParam(name = "status", required = false) String status) {
         return ApiResponse.success(queryService.campaignDeliveries(
-                campaignId, page, pageSize, userId, channel, status));
+                campaignId, access.ownerFilter(), page, pageSize, userId, channel, status));
     }
 
     /**
@@ -101,7 +107,7 @@ public class WebQueryController {
             @PathVariable Long campaignId,
             @RequestParam(name = "page", defaultValue = "1") int page,
             @RequestParam(name = "pageSize", defaultValue = "10") int pageSize) {
-        return ApiResponse.success(queryService.campaignAttributions(campaignId, page, pageSize));
+        return ApiResponse.success(queryService.campaignAttributions(campaignId, access.ownerFilter(), page, pageSize));
     }
 
     /**

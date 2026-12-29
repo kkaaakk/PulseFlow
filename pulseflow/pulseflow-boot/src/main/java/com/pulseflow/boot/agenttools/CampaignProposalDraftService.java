@@ -34,7 +34,7 @@ public class CampaignProposalDraftService {
     public record Proposal(String campaignName, String objective, String rationale,
             AudienceGroup targetAudience, String channel, CampaignSchedule schedule,
             FrequencyCap frequencyCap, List<PromotionFact> promotionFacts,
-            List<String> supportingEvidenceIds) {}
+            List<String> supportingEvidenceIds, String messageContent) {}
 
     /**
      * 校验提案、调查归属、证据引用与 DSL，在归属行锁保护下幂等生成草稿。人群预估失败则拒绝创建，整个 Java 写入过程由事务保护。
@@ -81,14 +81,18 @@ public class CampaignProposalDraftService {
         // Promotion facts come exclusively from the stored proposal. The endpoint accepts no body.
         CampaignDsl dsl = CampaignDsl.builder().schemaVersion(1).campaignName(proposal.campaignName())
                 .objective(proposal.objective()).audience(proposal.targetAudience())
+                .messageContent(proposal.messageContent())
                 .channel(proposal.channel()).schedule(proposal.schedule())
                 .frequencyCap(proposal.frequencyCap()).promotionFacts(proposal.promotionFacts()).build();
         DslValidationResult checked = validator.validate(dsl);
         if (!checked.getErrors().isEmpty()) throw new IllegalArgumentException("invalid_campaign_dsl");
+        if (checked.isNeedsConfirmation()) throw new IllegalArgumentException("invalid_campaign_dsl");
         AudiencePreviewResult audience = preview.preview(dsl);
-        if (audience == null || (audience.getWarnings() != null && audience.getWarnings().stream()
-                .anyMatch(warning -> warning != null && warning.startsWith("preview failed:"))))
-            throw new AgentGatewayException(503, "audience_preview_unavailable");
+        boolean incomplete = audience == null || audience.getEstimatedCount() == null
+                || (audience.getWarnings() != null && audience.getWarnings().stream()
+                .anyMatch(warning -> warning != null
+                        && (warning.startsWith("preview failed:") || warning.contains("50000"))));
+        if (incomplete) throw new AgentGatewayException(503, "audience_preview_unavailable");
         CampaignDraft draft = drafts.createDraft(proposalId, operatorId, "", dsl, checked, audience);
         draft.setInvestigationId(investigationId);
         if (draftMapper.updateById(draft) != 1)

@@ -94,6 +94,7 @@ services:
       SPRING_DATA_REDIS_HOST: redis
       SPRING_REDIS_HOST: redis
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      PULSEFLOW_ADMIN_PASSWORD: ci-admin-test-password-only
       PULSEFLOW_AGENT_SERVICE_URL: http://agent:8001
       PULSEFLOW_AGENT_INTERNAL_TOKEN: ${PULSEFLOW_AGENT_INTERNAL_TOKEN:?set a dedicated machine token}
     ports: ["127.0.0.1:8080:8080"]

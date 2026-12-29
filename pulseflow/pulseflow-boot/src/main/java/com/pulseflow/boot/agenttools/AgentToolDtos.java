@@ -69,7 +69,18 @@ public final class AgentToolDtos {
                                       Long targetAudienceCount, Long sentCount,
                                       Long deliveredCount, Long clickedCount, Long convertedCount,
                                       BigDecimal deliveryRate, BigDecimal clickRate,
-                                      BigDecimal conversionRate, Instant calculatedAt) {}
+                                      BigDecimal conversionRate, Instant calculatedAt,
+                                      Long estimatedAudienceCount, Instant previewAt,
+                                      String executionStatus, String approvalStatus,
+                                      Long attributedConversions, Long taskCount,
+                                      String status, String maturity) {}
+
+    /** Safe, aggregate-only candidate returned by authorized campaign lookup. */
+    public record LookupCandidate(Long campaignId, Long draftId, String name, String channel,
+                                  OffsetDateTime scheduledAt, String status, String approvalStatus,
+                                  Integer revision, String executionStatus) {}
+
+    public record LookupResponse(Metadata metadata, List<LookupCandidate> candidates) {}
 
     public record AttributionRow(Map<AttributionDimension, String> dimensions,
                                  long attributionCount, long uniqueConverters) {}

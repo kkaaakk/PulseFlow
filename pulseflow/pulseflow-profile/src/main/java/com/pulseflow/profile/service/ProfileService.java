@@ -64,14 +64,18 @@ public class ProfileService {
 
     /** Marketing can evaluate a page only when every account has a usable window. */
     public Map<Long, Map<String, BigDecimal>> requireWindowMetrics(List<Long> userIds, LocalDateTime now) {
-        Map<Long, Map<String, BigDecimal>> windows = readCurrentWindowMetrics(userIds, now);
+        Map<Long, Map<String, BigDecimal>> windows = readWindows(userIds, now.minus(windowMaxAge), now);
         if (!windows.keySet().containsAll(userIds)) throw new WindowMetricsUnavailableException();
         return windows;
     }
 
     /** A missing user has no complete result within the configured age limit. */
     public Map<Long, Map<String, BigDecimal>> readCurrentWindowMetrics(List<Long> userIds, LocalDateTime now) {
-        LocalDateTime earliest = now.minus(windowMaxAge);
+        return readWindows(userIds, now.minus(windowMaxAge), now);
+    }
+
+    private Map<Long, Map<String, BigDecimal>> readWindows(List<Long> userIds,
+                                                           LocalDateTime earliest, LocalDateTime now) {
         Map<Long, Map<String, BigDecimal>> result = new HashMap<>();
         List<Long> distinctIds = new ArrayList<>(new LinkedHashSet<>(userIds));
         for (int offset = 0; offset < distinctIds.size(); offset += BATCH_SIZE) {

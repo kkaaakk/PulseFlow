@@ -35,7 +35,7 @@ import java.util.Set;
  * 5. time validation (must be future, must have offset, timezone valid)
  * 6. frequency cap (maxTimes>0, windowHours>0)
  * 7. rule complexity (≤10 conditions, ≤2 nesting levels — v1 only 1 level)
- * 8. promotion facts required for VALIDATED, optional for NEEDS_CONFIRMATION
+ * 8. require declared promotion facts or a fixed no-offer template
  * </pre>
  */
 @Slf4j
@@ -44,7 +44,9 @@ import java.util.Set;
 public class CampaignDslValidator {
 
     private static final int MAX_CONDITIONS = 10;
-    private static final int MAX_NESTING_DEPTH = 2;
+    private static final Set<String> REMINDERS = Set.of(
+            "澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。",
+            "欢迎回到澄露护肤，探索适合你的日常护理方案。");
     private static final Set<String> VALID_SCHEDULE_TYPES = Set.of("ONCE");
     private static final Set<String> VALID_OBJECTIVES =
             Set.of("CONVERSION", "RETENTION", "ACTIVATION", "BRANDING");
@@ -111,9 +113,13 @@ public class CampaignDslValidator {
             validateFrequencyCap(dsl.getFrequencyCap(), errors);
         }
 
-        // 8. promotionFacts — required for VALIDATED, optional for NEEDS_CONFIRMATION
+        // Do not invent a benefit to satisfy the legacy promotion requirement.
         boolean hasPromotions = dsl.getPromotionFacts() != null && !dsl.getPromotionFacts().isEmpty();
-        if (!hasPromotions) {
+        if (dsl.getMessageContent() != null) {
+            if (hasPromotions || !REMINDERS.contains(dsl.getMessageContent())) {
+                errors.add("messageContent must be an approved no-offer reminder");
+            }
+        } else if (!hasPromotions) {
             missingFields.add("promotionFacts");
         }
 
@@ -157,7 +163,7 @@ public class CampaignDslValidator {
      */
     private void validateCondition(AudienceCondition c, String prefix,
                                    List<String> errors, List<String> warnings) {
-        if (c.getField() == null || c.getField().isBlank()) {
+        if (c == null || c.getField() == null || c.getField().isBlank()) {
             errors.add(prefix + ".field is required");
             return;
         }

@@ -5,6 +5,8 @@ import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8080"
+# Test-only supervisor credential configured only in testing/docker-compose.test.yml.
+ADMIN_PASSWORD = "ci-admin-test-password-only"
 
 
 # 请求本地 Java 网关，可选传入登录令牌；按是否有 body 选择 GET 或 POST，返回 HTTP 状态与 JSON。
@@ -55,7 +57,7 @@ assert "event:diagnosis_ready" in events.replace(" ", "")
 assert call(path + "/follow-up", {"question": "Only look at recent campaigns", "scope": "last 7 days"}, token)[0] == 200
 time.sleep(1)
 assert call(path, token=token)[1]["data"]["scope_version"] == 1
-admin = call("/api/auth/login", {"operatorId": 1, "password": "pulseflow-admin"})[1]["data"]["tokenValue"]
+admin = call("/api/auth/login", {"operatorId": 1, "password": ADMIN_PASSWORD})[1]["data"]["tokenValue"]
 for method_path, body in [(path, None), (path + "/follow-up", {"question": "Growth"}),
                            (path + "/cancel", {}), (path + "/proposal", {"question": "Draft"})]:
     assert call(method_path, body, admin)[0] == 403

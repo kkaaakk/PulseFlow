@@ -16,13 +16,14 @@ public class SaTokenConfig implements WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(new SaInterceptor(handle -> {
+                    var request = cn.dev33.satoken.context.SaHolder.getRequest();
+                    if ("/api/events".equals(request.getRequestPath()) && "POST".equals(request.getMethod())) return;
                     SaRouter.match("/api/**", r -> StpUtil.checkLogin());
-                    SaRouter.match("/api/events", r -> {});
                 }))
                 .addPathPatterns("/**")
                 // /api/events : public event ingestion endpoint
                 // /api/auth/login and /api/auth/dev-login are public login entry points.
                 // The latter remains opt-in and is only intended for the existing demo script.
-                .excludePathPatterns("/api/events", "/api/auth/login", "/api/auth/dev-login");
+                .excludePathPatterns("/api/auth/login", "/api/auth/dev-login");
     }
 }

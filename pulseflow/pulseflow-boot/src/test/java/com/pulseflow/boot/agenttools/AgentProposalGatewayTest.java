@@ -39,7 +39,7 @@ class AgentProposalGatewayTest {
         server.start();
         try (var auth = mockStatic(StpUtil.class)) {
             auth.when(StpUtil::getLoginIdAsLong).thenReturn(1024L);
-            AgentProposalGateway gateway = new AgentProposalGateway(ownership, RestClient.builder(),
+            AgentProposalGateway gateway = new AgentProposalGateway(ownership, org.mockito.Mockito.mock(AgentReadScope.class), RestClient.builder(),
                     "http://127.0.0.1:" + server.getAddress().getPort(), "PRIVATE_MACHINE_TOKEN");
             assertThat(gateway.investigate(new AgentProposalGateway.Request("Investigate recall"))
                     .getData().get("id").asText()).isEqualTo(id);

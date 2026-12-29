@@ -1,23 +1,20 @@
 package com.pulseflow.campaign.draft;
 
 import com.pulseflow.campaign.config.CampaignConfigWriter;
-
-import com.pulseflow.campaign.draft.CampaignDraftService;
-import com.pulseflow.campaign.preview.AudiencePreviewResult;
-import com.pulseflow.campaign.preview.AudiencePreviewService;
 import com.pulseflow.campaign.dsl.AudienceCondition;
 import com.pulseflow.campaign.dsl.AudienceGroup;
 import com.pulseflow.campaign.dsl.CampaignDsl;
 import com.pulseflow.campaign.dsl.CampaignSchedule;
 import com.pulseflow.campaign.dsl.FrequencyCap;
 import com.pulseflow.campaign.dsl.PromotionFact;
-import com.pulseflow.campaign.validation.CampaignFieldRegistry;
-import com.pulseflow.campaign.validation.CampaignDslValidator;
-import com.pulseflow.campaign.validation.DslToRuleConverter;
-import com.pulseflow.campaign.draft.CampaignDraft;
-import com.pulseflow.campaign.draft.CampaignDraftMapper;
 import com.pulseflow.campaign.exception.CampaignConflictException;
+import com.pulseflow.campaign.exception.CampaignForbiddenException;
 import com.pulseflow.campaign.exception.CampaignResourceNotFoundException;
+import com.pulseflow.campaign.preview.AudiencePreviewResult;
+import com.pulseflow.campaign.preview.AudiencePreviewService;
+import com.pulseflow.campaign.validation.CampaignDslValidator;
+import com.pulseflow.campaign.validation.CampaignFieldRegistry;
+import com.pulseflow.campaign.validation.DslToRuleConverter;
 import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignRule;
@@ -25,13 +22,10 @@ import com.pulseflow.mapper.CampaignMapper;
 import com.pulseflow.mapper.CampaignRuleMapper;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
-import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -45,25 +39,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-/**
- * End-to-end integration test for the Campaign Creation flow.
- *
- * <p>Verifies the architectural invariants (design §11.5):</p>
- * <ul>
- *   <li>Non-VALIDATED drafts cannot be confirmed (409).</li>
- *   <li>Expired drafts cannot be confirmed (409).</li>
- *   <li>Missing draft returns 404.</li>
- *   <li>A VALIDATED draft, when confirmed, inserts a real Campaign + rules
- *       via the original CampaignMapper — AI never bypasses this.</li>
- *   <li>Re-confirm is idempotent.</li>
- * </ul>
- *
- * <p>Uses real {@link CampaignDslValidator}/{@link DslToRuleConverter}/
- * {@link CampaignDraftService}; only the Mappers are mocked.</p>
- */
+/** Unit tests for versioned drafts, preview binding and approval submission. */
 class CampaignDraftServiceTest {
-
-    private static CampaignFieldRegistry registry;
     private static CampaignDslValidator validator;
     private static DslToRuleConverter converter;
 
@@ -72,48 +49,37 @@ class CampaignDraftServiceTest {
     private CampaignRuleMapper ruleMapper;
     private AudiencePreviewService previewService;
     private CampaignDraftService draftService;
-
-    /** In-memory draft store keyed by id. */
     private Map<Long, CampaignDraft> draftStore;
+    private Map<Long, Campaign> campaignStore;
     private AtomicLong draftIdSeq;
     private AtomicLong campaignIdSeq;
 
-    /**
-     * 初始化测试使用的真实字段白名单。
-     */
     @BeforeAll
     static void initRegistry() {
-        registry = new CampaignFieldRegistry();
+        CampaignFieldRegistry registry = new CampaignFieldRegistry();
         registry.init();
         validator = new CampaignDslValidator(registry);
         converter = new DslToRuleConverter(registry);
     }
 
-    /**
-     * 装配草稿服务及 Mapper、转换器和人群预估替身。
-     */
     @BeforeEach
     void setUp() {
         draftMapper = mock(CampaignDraftMapper.class);
         campaignMapper = mock(CampaignMapper.class);
         ruleMapper = mock(CampaignRuleMapper.class);
         previewService = mock(AudiencePreviewService.class);
+        draftStore = new ConcurrentHashMap<>();
+        campaignStore = new ConcurrentHashMap<>();
+        draftIdSeq = new AtomicLong(100);
+        campaignIdSeq = new AtomicLong(200);
 
-        draftService = new CampaignDraftService(draftMapper,
+        draftService = new CampaignDraftService(draftMapper, campaignMapper,
                 new CampaignConfigWriter(campaignMapper, ruleMapper, mock(ApplicationEventPublisher.class)),
                 validator, converter);
         ReflectionTestUtils.setField(draftService, "audiencePreviewService", previewService);
         ReflectionTestUtils.setField(draftService, "draftTtlHours", 24);
 
-        draftStore = new ConcurrentHashMap<>();
-        draftIdSeq = new AtomicLong(100);
-        campaignIdSeq = new AtomicLong(200);
-
-        // Mock draftMapper: selectById reads from store; insert/updateById write to it
-        when(draftMapper.selectById(any())).thenAnswer(inv -> {
-            Long id = inv.getArgument(0);
-            return draftStore.get(id);
-        });
+        when(draftMapper.selectById(any())).thenAnswer(inv -> draftStore.get(inv.<Long>getArgument(0)));
         when(draftMapper.insert(any())).thenAnswer(inv -> {
             CampaignDraft d = inv.getArgument(0);
             d.setId(draftIdSeq.incrementAndGet());
@@ -125,213 +91,231 @@ class CampaignDraftServiceTest {
             draftStore.put(d.getId(), d);
             return 1;
         });
-
-        // Mock campaignMapper: insert assigns an id
+        when(draftMapper.initializeRoot(any())).thenAnswer(inv -> {
+            Long id = inv.getArgument(0);
+            CampaignDraft d = draftStore.get(id);
+            if (d != null && d.getRootId() == null) d.setRootId(id);
+            return 1;
+        });
+        when(draftMapper.byRequest(any())).thenAnswer(inv -> draftStore.values().stream()
+                .filter(d -> inv.getArgument(0).equals(d.getRequestId())).findFirst().orElse(null));
+        when(draftMapper.findLatest(any())).thenAnswer(inv -> draftStore.values().stream()
+                .filter(d -> inv.getArgument(0).equals(d.getRootId()))
+                .max(java.util.Comparator.comparingInt(d -> d.getRevision() == null ? 1 : d.getRevision()))
+                .orElse(null));
+        when(draftMapper.lockLatest(any())).thenAnswer(inv -> draftStore.values().stream()
+                .filter(d -> inv.getArgument(0).equals(d.getRootId()))
+                .max(java.util.Comparator.comparingInt(d -> d.getRevision() == null ? 1 : d.getRevision()))
+                .orElse(null));
+        when(draftMapper.hasWork(any())).thenReturn(false);
+        when(draftMapper.cancel(any(), any())).thenAnswer(inv -> {
+            Campaign c = campaignStore.get(inv.<Long>getArgument(0));
+            if (c != null && ("DRAFT".equals(c.getStatus()) || "ACTIVE".equals(c.getStatus()))) {
+                c.setStatus("CANCELLED");
+                return 1;
+            }
+            return 0;
+        });
         when(campaignMapper.insert(any())).thenAnswer(inv -> {
             Campaign c = inv.getArgument(0);
             c.setId(campaignIdSeq.incrementAndGet());
+            campaignStore.put(c.getId(), c);
             return 1;
         });
+        when(campaignMapper.selectById(any())).thenAnswer(inv -> campaignStore.get(inv.<Long>getArgument(0)));
+        when(campaignMapper.selectForSummaryUpdate(any())).thenAnswer(inv -> campaignStore.get(inv.<Long>getArgument(0)));
         when(ruleMapper.insert(any())).thenReturn(1);
+        when(previewService.preview(any())).thenReturn(AudiencePreviewResult.builder()
+                .estimatedCount(120L).dataVersion("window-20261229-0800").calculationMode("SNAPSHOT").build());
     }
 
-    /**
-     * 验证刷新动作重新计算并保存人群快照。
-     */
-    @Test
-    @DisplayName("refresh preview 重新计算并持久化人群快照")
-    void refreshPreviewRecomputesAudienceSnapshot() {
-        CampaignDsl dsl = validDsl();
-        CampaignDraft draft = draftService.createDraft(
-                "req-refresh", 1024L, "refresh audience", dsl,
-                validator.validate(dsl), AudiencePreviewResult.builder()
-                        .estimatedCount(2L).dataVersion("old-version").calculationMode("SNAPSHOT").build());
-        when(previewService.preview(any(CampaignDsl.class))).thenReturn(
-                AudiencePreviewResult.builder().estimatedCount(9L)
-                        .dataVersion("new-version").calculationMode("SNAPSHOT").build());
-
-        CampaignDraftService.DraftUpdateResult refreshed =
-                draftService.refreshPreview(draft.getId(), 1024L);
-
-        assertThat(refreshed.draft().getEstimatedAudienceCount()).isEqualTo(9L);
-        assertThat(refreshed.draft().getProfileDataVersion()).isEqualTo("new-version");
-        verify(previewService).preview(any(CampaignDsl.class));
-    }
-
-    /**
-     * 构造含合法人群、调度、频控和促销事实的 DSL。
-     */
     private CampaignDsl validDsl() {
         return CampaignDsl.builder()
-                .schemaVersion(1)
-                .campaignName("夏末满减活动")
-                .objective("CONVERSION")
-                .audience(AudienceGroup.builder()
-                        .logic("AND")
-                        .conditions(new ArrayList<>(List.of(
-                                AudienceCondition.builder()
-                                        .field("activeDays7d")
-                                        .operator("GTE")
-                                        .valueType("INTEGER")
-                                        .value(5)
-                                        .build(),
-                                AudienceCondition.builder()
-                                        .field("orderCount30d")
-                                        .operator("EQ")
-                                        .valueType("INTEGER")
-                                        .value(0)
-                                        .build())))
-                        .build())
+                .schemaVersion(1).campaignName("澄露护肤定时召回").objective("RETENTION")
+                .audience(AudienceGroup.builder().logic("AND").conditions(new ArrayList<>(List.of(
+                        AudienceCondition.builder().field("activeDays7d").operator("GTE")
+                                .valueType("INTEGER").value(2).build(),
+                        AudienceCondition.builder().field("orderCount30d").operator("EQ")
+                                .valueType("INTEGER").value(0).build()))).build())
+                .messageContent("澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。")
                 .channel("IN_APP")
-                .schedule(CampaignSchedule.builder()
-                        .type("ONCE")
-                        .sendAt(OffsetDateTime.now().plusDays(2).toString())
-                        .timezone("Asia/Shanghai")
-                        .build())
-                .frequencyCap(FrequencyCap.builder()
-                        .maxTimes(1)
-                        .windowHours(24)
-                        .build())
-                .promotionFacts(new ArrayList<>(List.of(
-                        PromotionFact.builder()
-                                .type("FULL_REDUCTION")
-                                .threshold(new BigDecimal("300"))
-                                .discount(new BigDecimal("30"))
-                                .validUntil("2026-08-05")
-                                .description("满300减30")
-                                .build())))
+                .schedule(CampaignSchedule.builder().type("ONCE")
+                        .sendAt(OffsetDateTime.now().plusDays(1).toString()).timezone("Asia/Shanghai").build())
+                .frequencyCap(FrequencyCap.builder().maxTimes(1).windowHours(24).build())
+                .promotionFacts(new ArrayList<>())
                 .build();
     }
 
-    /**
-     * 验证已校验 DSL 被保存为正确状态的草稿。
-     */
-    private CampaignDraft persistValidatedDraft() {
+    private CampaignDsl validDslWithSameSendAt(CampaignDsl source) {
+        CampaignDsl copy = JsonUtil.fromJson(JsonUtil.toJson(source), CampaignDsl.class);
+        return copy;
+    }
+
+    private CampaignDraft persistValidatedDraft(Long operatorId) {
         CampaignDsl dsl = validDsl();
+        long id = draftIdSeq.incrementAndGet();
         CampaignDraft draft = CampaignDraft.builder()
-                .id(draftIdSeq.incrementAndGet())
-                .requestId("req-test-1")
-                .operatorId(1L)
-                .sourceText("给高价值活跃用户推满减")
-                .schemaVersion(1)
-                .dslJson(JsonUtil.toJson(dsl))
-                .validationStatus("VALIDATED")
-                .warningsJson("[]")
-                .estimatedAudienceCount(18420L)
-                .createdAt(LocalDateTime.now())
-                .updatedAt(LocalDateTime.now())
-                .expiresAt(LocalDateTime.now().plusHours(24))
-                .build();
-        draftStore.put(draft.getId(), draft);
+                .id(id).rootId(id).revision(1).requestId("req-test-" + id).operatorId(operatorId)
+                .sourceText("召回").schemaVersion(1).dslJson(JsonUtil.toJson(dsl))
+                .validationStatus("VALIDATED").warningsJson("[]")
+                .estimatedAudienceCount(120L).profileDataVersion("window-20261229-0800")
+                .previewAt(LocalDateTime.now())
+                .createdAt(LocalDateTime.now()).updatedAt(LocalDateTime.now())
+                .expiresAt(LocalDateTime.now().plusHours(24)).build();
+        draftStore.put(id, draft);
         return draft;
     }
 
-    /**
-     * 验证确认合法草稿创建 Campaign 和规则。
-     */
     @Test
-    @DisplayName("VALIDATED draft → confirm → real Campaign + rules created via CampaignMapper")
-    void confirmValidatedDraftCreatesCampaign() {
-        CampaignDraft draft = persistValidatedDraft();
+    void createDraftBindsPreviewAndRoot() {
+        CampaignDraft draft = draftService.createDraft("req-1", 1024L, validDsl());
+        assertThat(draft.getRootId()).isEqualTo(draft.getId());
+        assertThat(draft.getRevision()).isEqualTo(1);
+        assertThat(draft.getPreviewAt()).isNotNull();
+        assertThat(draft.getEstimatedAudienceCount()).isEqualTo(120L);
+        assertThat(draft.getProfileDataVersion()).isEqualTo("window-20261229-0800");
+    }
 
-        CampaignDraftService.ConfirmResult result =
-                draftService.confirmAndCreate(draft.getId(), 1L);
+    @Test
+    void sameRequestSameContentIsIdempotentAndDifferentContentConflicts() {
+        CampaignDsl dsl = validDsl();
+        CampaignDraft first = draftService.createDraft("req-1", 1024L, dsl);
+        CampaignDraft replay = draftService.createDraft("req-1", 1024L, validDslWithSameSendAt(dsl));
+        assertThat(replay.getId()).isEqualTo(first.getId());
 
-        assertThat(result.campaignId()).isNotNull().isGreaterThan(0);
-        assertThat(result.draftId()).isEqualTo(draft.getId());
+        CampaignDsl changed = validDslWithSameSendAt(dsl);
+        changed.setCampaignName("另一个名称");
+        assertThatThrownBy(() -> draftService.createDraft("req-1", 1024L, changed))
+                .isInstanceOf(CampaignConflictException.class);
+        assertThatThrownBy(() -> draftService.createDraft("req-1", 2048L, validDslWithSameSendAt(dsl)))
+                .isInstanceOf(CampaignForbiddenException.class);
+    }
+
+    @Test
+    void confirmRequiresFreshSuccessfulPreview() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        draft.setPreviewAt(null);
+        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("preview_required");
+
+        draft.setPreviewAt(LocalDateTime.now().minusHours(1));
+        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("preview_stale");
+
+        draft.setPreviewAt(LocalDateTime.now());
+        draft.setEstimatedAudienceCount(0L);
+        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("preview_required");
+        verify(campaignMapper, never()).insert(any(Campaign.class));
+    }
+
+    @Test
+    void confirmCreatesPendingDraftCampaignWithBoundVersion() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        CampaignDraftService.ConfirmResult result = draftService.confirmAndCreate(draft.getId(), 1024L);
+
         assertThat(result.idempotent()).isFalse();
-
-        // Campaign was inserted via the real CampaignMapper (not bypassed)
-        verify(campaignMapper, times(1)).insert(any(Campaign.class));
-        // Rules were inserted (2 conditions → 2 rules)
+        Campaign created = campaignStore.get(result.campaignId());
+        assertThat(created.getStatus()).isEqualTo("DRAFT");
+        assertThat(created.getApprovalStatus()).isEqualTo("PENDING");
+        assertThat(created.getBusinessVersion()).isEqualTo(1);
+        assertThat(created.getApprovedVersion()).isNull();
+        assertThat(created.getSourceDraftId()).isEqualTo(draft.getId());
+        assertThat(created.getCreatedBy()).isEqualTo(1024L);
+        assertThat(created.getStartTime()).isNotNull();
+        assertThat(created.getEndTime()).isEqualTo(created.getStartTime().plusMinutes(60));
+        assertThat(created.getMessageTemplate()).isEqualTo("澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。");
+        assertThat(created.getDescription()).startsWith("[OBJ:RETENTION]");
         verify(ruleMapper, atLeast(2)).insert(any(CampaignRule.class));
-
-        // Draft marked CONFIRMED with campaign id
-        CampaignDraft updated = draftStore.get(draft.getId());
-        assertThat(updated.getValidationStatus()).isEqualTo("CONFIRMED");
-        assertThat(updated.getConfirmedCampaignId()).isEqualTo(result.campaignId());
-        assertThat(updated.getConfirmedAt()).isNotNull();
+        assertThat(draftStore.get(draft.getId()).getValidationStatus()).isEqualTo("CONFIRMED");
     }
 
-    /**
-     * 验证非 VALIDATED 草稿不能确认。
-     */
     @Test
-    @DisplayName("non-VALIDATED draft cannot be confirmed (409)")
-    void nonValidatedDraftCannotBeConfirmed() {
-        CampaignDraft draft = persistValidatedDraft();
+    void nonValidatedExpiredAndNonInAppDraftsCannotBeConfirmed() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
         draft.setValidationStatus("NEEDS_CONFIRMATION");
-        draftStore.put(draft.getId(), draft);
+        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("not VALIDATED");
 
-        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 1L))
-                .isInstanceOf(CampaignConflictException.class)
-                .hasMessageContaining("not VALIDATED");
+        CampaignDraft expired = persistValidatedDraft(1024L);
+        expired.setExpiresAt(LocalDateTime.now().minusHours(1));
+        assertThatThrownBy(() -> draftService.confirmAndCreate(expired.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("expired");
 
-        // No campaign created
-        verify(campaignMapper, never()).insert(any());
+        CampaignDsl push = validDsl();
+        push.setChannel("PUSH");
+        CampaignDraft pushDraft = persistValidatedDraft(1024L);
+        pushDraft.setDslJson(JsonUtil.toJson(push));
+        assertThatThrownBy(() -> draftService.confirmAndCreate(pushDraft.getId(), 1024L))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("unsupported_scheduled_channel");
+        verify(campaignMapper, never()).insert(any(Campaign.class));
     }
 
-    /**
-     * 验证过期草稿不能创建 Campaign。
-     */
     @Test
-    @DisplayName("expired draft cannot be confirmed (409)")
-    void expiredDraftCannotBeConfirmed() {
-        CampaignDraft draft = persistValidatedDraft();
-        draft.setExpiresAt(LocalDateTime.now().minusHours(1));
-        draftStore.put(draft.getId(), draft);
-
-        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 1L))
-                .isInstanceOf(CampaignConflictException.class)
-                .hasMessageContaining("expired");
-
-        verify(campaignMapper, never()).insert(any());
+    void missingDraftIsNotFound() {
+        assertThatThrownBy(() -> draftService.confirmAndCreate(99999L, 1024L))
+                .isInstanceOf(CampaignResourceNotFoundException.class);
     }
 
-    /**
-     * 验证不存在的草稿使用资源缺失异常表达。
-     */
     @Test
-    @DisplayName("missing draft returns 404")
-    void missingDraftReturns404() {
-        assertThatThrownBy(() -> draftService.confirmAndCreate(99999L, 1L))
-                .isInstanceOf(CampaignResourceNotFoundException.class)
-                .hasMessageContaining("not found");
-    }
-
-    /**
-     * 验证重复确认复用已创建的 Campaign。
-     */
-    @Test
-    @DisplayName("re-confirm is idempotent")
-    void reConfirmIsIdempotent() {
-        CampaignDraft draft = persistValidatedDraft();
-        Long draftId = draft.getId();
-
-        CampaignDraftService.ConfirmResult first = draftService.confirmAndCreate(draftId, 1L);
-        CampaignDraftService.ConfirmResult second = draftService.confirmAndCreate(draftId, 1L);
-
+    void reConfirmIsIdempotentAndDifferentOwnerIsRejected() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        CampaignDraftService.ConfirmResult first = draftService.confirmAndCreate(draft.getId(), 1024L);
+        CampaignDraftService.ConfirmResult second = draftService.confirmAndCreate(draft.getId(), 1024L);
         assertThat(second.idempotent()).isTrue();
         assertThat(second.campaignId()).isEqualTo(first.campaignId());
-        // Only one campaign created across both calls
         verify(campaignMapper, times(1)).insert(any(Campaign.class));
+        assertThatThrownBy(() -> draftService.confirmAndCreate(draft.getId(), 2048L))
+                .isInstanceOf(CampaignResourceNotFoundException.class);
     }
 
-    /**
-     * 验证确认后活动描述包含目标标识。
-     */
     @Test
-    @DisplayName("confirmed campaign description embeds objective for later review extraction")
-    void confirmedCampaignDescriptionHasObjective() {
-        CampaignDraft draft = persistValidatedDraft();
+    void editingConfirmedDraftCreatesNewRevisionAndCancelsOldCampaign() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        CampaignDraftService.ConfirmResult submitted = draftService.confirmAndCreate(draft.getId(), 1024L);
+        CampaignDsl changed = validDsl();
+        changed.setCampaignName("澄露护肤第二版召回");
 
-        draftService.confirmAndCreate(draft.getId(), 1L);
+        CampaignDraftService.DraftUpdateResult edited =
+                draftService.createRevision(draft.getId(), 1024L, "req-edit-1", changed);
 
-        ArgumentCaptor<Campaign> captor = ArgumentCaptor.forClass(Campaign.class);
-        verify(campaignMapper).insert(captor.capture());
-        Campaign created = captor.getValue();
-        assertThat(created.getDescription()).startsWith("[OBJ:CONVERSION]");
-        assertThat(created.getStatus()).isEqualTo("DRAFT");
-        assertThat(created.getChannel()).isEqualTo("IN_APP");
+        assertThat(edited.draft().getId()).isNotEqualTo(draft.getId());
+        assertThat(edited.draft().getRootId()).isEqualTo(draft.getRootId());
+        assertThat(edited.draft().getRevision()).isEqualTo(2);
+        assertThat(campaignStore.get(submitted.campaignId()).getStatus()).isEqualTo("CANCELLED");
+        assertThat(draftStore.get(draft.getId()).getRevision()).isEqualTo(1);
+
+        // Replaying the same edit request returns the existing new revision.
+        CampaignDraftService.DraftUpdateResult replay =
+                draftService.createRevision(draft.getId(), 1024L, "req-edit-1", changed);
+        assertThat(replay.draft().getId()).isEqualTo(edited.draft().getId());
+
+        // Editing an old revision that was superseded is rejected.
+        assertThatThrownBy(() -> draftService.createRevision(draft.getId(), 1024L, null, validDsl()))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("stale_draft_revision");
+    }
+
+    @Test
+    void editingCampaignWithExecutionWorkIsRejected() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        CampaignDraftService.ConfirmResult submitted = draftService.confirmAndCreate(draft.getId(), 1024L);
+        when(draftMapper.hasWork(submitted.campaignId())).thenReturn(true);
+        CampaignDsl changed = validDsl();
+        changed.setCampaignName("已执行后不允许修改");
+
+        assertThatThrownBy(() -> draftService.createRevision(draft.getId(), 1024L, null, changed))
+                .isInstanceOf(CampaignConflictException.class).hasMessageContaining("campaign_already_executing");
+        assertThat(campaignStore.get(submitted.campaignId()).getStatus()).isEqualTo("DRAFT");
+        assertThat(draftMapper.findLatest(draft.getRootId()).getId()).isEqualTo(draft.getId());
+    }
+
+    @Test
+    void refreshPreviewUpdatesOnlyLatestDraft() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        when(previewService.preview(any(CampaignDsl.class))).thenReturn(AudiencePreviewResult.builder()
+                .estimatedCount(9L).dataVersion("window-20261229-0900").calculationMode("SNAPSHOT").build());
+        CampaignDraftService.DraftUpdateResult refreshed = draftService.refreshPreview(draft.getId(), 1024L);
+        assertThat(refreshed.draft().getEstimatedAudienceCount()).isEqualTo(9L);
+        assertThat(refreshed.draft().getPreviewAt()).isNotNull();
     }
 }

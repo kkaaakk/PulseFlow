@@ -30,7 +30,9 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/auth/dev-login")
 @ConditionalOnProperty(name = "pulseflow.dev.demo-login-enabled", havingValue = "true")
+@lombok.RequiredArgsConstructor
 public class DevLoginController {
+    private final com.pulseflow.boot.web.LocalAuthProperties auth;
 
     /**
      * Login as a given operator id (demo only).
@@ -39,6 +41,9 @@ public class DevLoginController {
      */
     @PostMapping
     public ApiResponse<Map<String, Object>> login(@RequestParam(defaultValue = "1024") Long operatorId) {
+        if (!operatorId.equals(auth.getOperatorId()) || operatorId.equals(auth.getAdminId())) {
+            return ApiResponse.fail(403, "Demo operator only");
+        }
         StpUtil.login(operatorId);
         String tokenValue = StpUtil.getTokenValue();
         log.warn("[DEMO LOGIN] issued token for operatorId={} (demo-login-enabled=true)", operatorId);

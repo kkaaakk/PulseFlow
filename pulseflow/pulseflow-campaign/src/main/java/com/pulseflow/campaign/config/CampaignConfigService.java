@@ -39,6 +39,8 @@ public class CampaignConfigService {
             return campaigns.selectList(new LambdaQueryWrapper<Campaign>()
                             .eq(Campaign::getStatus, CampaignStatus.ACTIVE.name())
                             .eq(Campaign::getTriggerType, TriggerType.DELAYED.name())
+                            .isNull(Campaign::getSourceDraftId)
+                            .isNull(Campaign::getApprovalStatus)
                             .apply("FIND_IN_SET({0}, event_types) > 0", eventType))
                     .stream().map(campaign -> new CampaignConfig(campaign, List.of())).toList();
         });

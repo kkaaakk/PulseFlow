@@ -37,6 +37,7 @@ public class DeliveryService {
     private final DeliveryTaskPublisher publisher;
     private final CampaignExecutionMapper executions;
     private final CampaignMapper campaigns;
+    private final DeliveryEligibility eligibility;
     private final UserProfileMapper profiles;
     private final UserEventMapper userEvents;
     private final PlatformTransactionManager transactions;
@@ -76,19 +77,18 @@ public class DeliveryService {
         List<DeliveryTask> committed = transaction.execute(status -> {
             LocalDateTime startedAt = executions.lockAttemptStartedAt(
                     attempt.getId(), campaign.getId(), attempt.getRetryCount());
+            Campaign current = campaigns.lockForDelivery(campaign.getId());
             LocalDateTime now = LocalDateTime.now();
             // Check after acquiring the row lock, using the same application time as existing lease rows.
             if (startedAt == null || startedAt.isBefore(now.minusMinutes(10))) return null;
+            if (!eligibility.authorizedSchedule(current, attempt.getScheduledAt(), now)) {
+                throw new DeliveryEligibility.ScheduleRevokedException();
+            }
             if (!window.today().equals(now.toLocalDate())) {
                 throw new IllegalStateException("Calendar date changed before creating delivery tasks");
             }
             executions.renewLockedAttempt(attempt.getId(), now);
             if (candidates.isEmpty()) return List.of();
-
-            Campaign current = campaigns.selectById(campaign.getId());
-            if (current == null || !"ACTIVE".equals(current.getStatus()) || !"SCHEDULED".equals(current.getTriggerType())
-                    || current.getStartTime() != null && now.isBefore(current.getStartTime())
-                    || current.getEndTime() != null && now.isAfter(current.getEndTime())) return List.of();
 
             List<Long> enabled = profiles.selectList(new LambdaQueryWrapper<UserProfile>()
                             .select(UserProfile::getUserId).eq(UserProfile::getStatus, 1)

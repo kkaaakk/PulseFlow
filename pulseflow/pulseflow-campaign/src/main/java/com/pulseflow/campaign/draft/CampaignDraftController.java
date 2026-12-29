@@ -1,92 +1,122 @@
 package com.pulseflow.campaign.draft;
 
-import cn.dev33.satoken.stp.StpUtil;
 import com.pulseflow.campaign.dsl.CampaignDsl;
-import com.pulseflow.campaign.exception.CampaignForbiddenException;
+import com.pulseflow.campaign.exception.CampaignResourceNotFoundException;
 import com.pulseflow.common.model.ApiResponse;
 import com.pulseflow.common.util.JsonUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
-/** Authenticated, operator-owned lifecycle for typed Campaign drafts. */
+/** Authenticated, versioned lifecycle for operator-owned Campaign drafts. */
 @RestController
 @RequestMapping("/api/campaign-drafts")
 @RequiredArgsConstructor
 public class CampaignDraftController {
     private final CampaignDraftService drafts;
+    private final CampaignSession session;
 
     public record CreateRequest(String requestId, CampaignDsl dsl) {}
-    public record UpdateRequest(CampaignDsl dsl) {}
-    public record DraftResponse(Long draftId, String status, CampaignDsl dsl,
-                                List<String> errors, List<String> warnings,
-                                Long estimatedAudienceCount, String dataVersion) {}
+    public record UpdateRequest(String requestId, CampaignDsl dsl) {}
+    public record DraftResponse(Long draftId, Long rootId, Integer revision, String status,
+                                CampaignDsl dsl, List<String> errors, List<String> warnings,
+                                Long estimatedAudienceCount, String dataVersion, LocalDateTime previewAt,
+                                String approvalStatus, Long campaignId, String campaignStatus,
+                                String reviewReason, boolean current, boolean own, LocalDateTime expiresAt) {}
     public record ConfirmResponse(Long campaignId, Long draftId, boolean idempotent) {}
 
     /**
-     * 从当前登录会话取得所有者，校验并保存请求中的 Campaign DSL，返回草稿响应。
+     * 创建草稿；登录身份仅从服务端会话读取。
      */
     @PostMapping
     public ApiResponse<DraftResponse> create(@RequestBody CreateRequest request) {
-        return ApiResponse.success(toResponse(drafts.createDraft(request.requestId(), operatorId(), request.dsl())));
+        CampaignSession.User user = session.current();
+        CampaignDraft draft = drafts.createDraft(request.requestId(), session.operatorId(), request.dsl());
+        return ApiResponse.success(response(draft, user));
     }
 
     /**
-     * 按草稿 ID 和当前操作员加载草稿，所有权校验由服务层执行。
+     * 列出当前用户可见的草稿：运营为本人草稿，审批人为待审及已提交审批的草稿。
+     */
+    @GetMapping
+    public ApiResponse<List<DraftResponse>> list() {
+        CampaignSession.User user = session.current();
+        List<DraftResponse> items = drafts.visibleDrafts(user.id(), user.reviewer(), null)
+                .stream().map(view -> response(view, user)).toList();
+        return ApiResponse.success(items);
+    }
+
+    /**
+     * 按草稿 ID 读取详情，归属由服务层按角色与数据范围校验。
      */
     @GetMapping("/{id}")
     public ApiResponse<DraftResponse> get(@PathVariable Long id) {
-        return ApiResponse.success(toResponse(drafts.loadDraft(id, operatorId())));
+        CampaignSession.User user = session.current();
+        CampaignDraftMapper.View view = drafts.visibleDrafts(user.id(), user.reviewer(), id)
+                .stream().findFirst().orElseThrow(() -> new CampaignResourceNotFoundException("Draft not found"));
+        return ApiResponse.success(response(view, user));
     }
 
     /**
-     * 用当前操作员提交的新 DSL 更新草稿并重新校验，返回最新状态与校验信息。
+     * 修改草稿业务配置：不原地覆盖，而是生成新的业务版本并使旧版本授权失效。
      */
     @PutMapping("/{id}")
     public ApiResponse<DraftResponse> update(@PathVariable Long id, @RequestBody UpdateRequest request) {
-        return ApiResponse.success(toResponse(drafts.updateDraft(id, operatorId(), request.dsl()).draft()));
+        CampaignSession.User user = session.current();
+        CampaignDraft created = drafts.createRevision(id, session.operatorId(), request.requestId(), request.dsl()).draft();
+        return ApiResponse.success(response(created, user));
     }
 
     /**
-     * 要求当前操作员拥有草稿，重新计算并持久化人群预估快照。
+     * 重新计算最新草稿的人群预估人群规模并保存预估时间。
      */
     @PostMapping("/{id}/refresh-preview")
     public ApiResponse<DraftResponse> refreshPreview(@PathVariable Long id) {
-        return ApiResponse.success(toResponse(drafts.refreshPreview(id, operatorId()).draft()));
+        CampaignSession.User user = session.current();
+        CampaignDraft draft = drafts.refreshPreview(id, session.operatorId()).draft();
+        return ApiResponse.success(response(draft, user));
     }
 
     /**
-     * 由当前登录操作员确认草稿，事务性创建 DRAFT Campaign 与规则；重复确认复用既有 Campaign。
+     * 由本人提交当前版本供主管审批；创建 DRAFT 待审批活动，重复提交复用既有活动。
      */
     @PostMapping("/{id}/confirm")
     public ApiResponse<ConfirmResponse> confirm(@PathVariable Long id) {
-        CampaignDraftService.ConfirmResult result = drafts.confirmAndCreate(id, operatorId());
+        CampaignSession.User user = session.current();
+        CampaignDraftService.ConfirmResult result = drafts.confirmAndCreate(id, session.operatorId());
         return ApiResponse.success(new ConfirmResponse(result.campaignId(), result.draftId(), result.idempotent()));
     }
 
-    /**
-     * 校验当前 Sa-Token 会话并返回操作员数值 ID，用作草稿所有权校验依据。
-     */
-    private Long operatorId() {
-        try {
-            return Long.valueOf(StpUtil.getLoginId().toString());
-        } catch (Exception e) {
-            throw new CampaignForbiddenException("Authentication required");
+    private DraftResponse response(CampaignDraft draft, CampaignSession.User user) {
+        boolean latest = true;
+        String approvalStatus = null;
+        String campaignStatus = null;
+        String reviewReason = null;
+        if (draft instanceof CampaignDraftMapper.View view) {
+            latest = view.isLatest();
+            approvalStatus = view.getApprovalStatus();
+            campaignStatus = view.getCampaignStatus();
+            reviewReason = view.getReviewReason();
         }
+        return new DraftResponse(draft.getId(), draft.getRootId(),
+                draft.getRevision() == null ? 1 : draft.getRevision(),
+                draft.getValidationStatus(), JsonUtil.fromJson(draft.getDslJson(), CampaignDsl.class),
+                stringList(draft.getValidationErrorsJson()), stringList(draft.getWarningsJson()),
+                draft.getEstimatedAudienceCount(), draft.getProfileDataVersion(), draft.getPreviewAt(),
+                approvalStatus, draft.getConfirmedCampaignId(), campaignStatus, reviewReason,
+                latest, user.id().equals(draft.getOperatorId()), draft.getExpiresAt());
     }
 
-    /**
-     * 将草稿实体及其 JSON 校验信息转换为前端草稿响应。
-     */
     @SuppressWarnings("unchecked")
-    private DraftResponse toResponse(CampaignDraft draft) {
-        return new DraftResponse(draft.getId(), draft.getValidationStatus(),
-                JsonUtil.fromJson(draft.getDslJson(), CampaignDsl.class),
-                draft.getValidationErrorsJson() == null ? List.of() :
-                        JsonUtil.fromJson(draft.getValidationErrorsJson(), List.class),
-                draft.getWarningsJson() == null ? List.of() :
-                        JsonUtil.fromJson(draft.getWarningsJson(), List.class),
-                draft.getEstimatedAudienceCount(), draft.getProfileDataVersion());
+    private List<String> stringList(String json) {
+        if (json == null) return List.of();
+        try {
+            List<String> list = JsonUtil.fromJson(json, List.class);
+            return list == null ? List.of() : list;
+        } catch (RuntimeException e) {
+            return List.of();
+        }
     }
 }

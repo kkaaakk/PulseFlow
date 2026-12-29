@@ -93,7 +93,7 @@ class WebQueryServiceTest {
                         .conversionRate(new BigDecimal("0.2500")).unsubscribeRate(BigDecimal.ZERO).build());
 
         WebDtos.PageResponse<WebDtos.CampaignListItem> response =
-                service.listCampaigns(2, 2, "召回", "ACTIVE", null, null, null);
+                service.listCampaigns(2, 2, "召回", "ACTIVE", null, null, null, null);
 
         assertThat(response.page()).isEqualTo(2);
         assertThat(response.pageSize()).isEqualTo(2);
@@ -103,8 +103,12 @@ class WebQueryServiceTest {
             assertThat(item.id()).isEqualTo(77L);
             assertThat(item.audience()).isEqualTo(120L);
             assertThat(item.sent()).isEqualTo(100L);
+            assertThat(item.delivered()).isEqualTo(98L);
             assertThat(item.clicked()).isEqualTo(12L);
             assertThat(item.converted()).isEqualTo(3L);
+            assertThat(item.deliveryRate()).isEqualByComparingTo("0.98");
+            assertThat(item.clickRate()).isEqualByComparingTo("0.1224");
+            assertThat(item.conversionRate()).isEqualByComparingTo("0.2500");
         });
     }
 
@@ -119,7 +123,7 @@ class WebQueryServiceTest {
         when(campaignMapper.selectPage(any(), any())).thenReturn(result);
 
         WebDtos.PageResponse<WebDtos.CampaignListItem> response =
-                service.listCampaigns(1, 10, null, null, null, null, null);
+                service.listCampaigns(1, 10, null, null, null, null, null, null);
 
         assertThat(response.items()).isEmpty();
         assertThat(response.total()).isZero();
@@ -133,7 +137,7 @@ class WebQueryServiceTest {
     void invalidCampaignIdReturnsNotFound() {
         when(campaignMapper.selectById(404L)).thenReturn(null);
 
-        assertThatThrownBy(() -> service.campaignPerformance(404L))
+        assertThatThrownBy(() -> service.campaignPerformance(404L, null))
                 .isInstanceOf(com.pulseflow.campaign.exception.CampaignResourceNotFoundException.class)
                 .hasMessageContaining("404");
     }
@@ -165,5 +169,54 @@ class WebQueryServiceTest {
         assertThat(detail.windowMetrics()).containsEntry("activeDays7d", new BigDecimal("6"))
                 .containsEntry("orderCount30d", BigDecimal.ONE);
         assertThat(detail.tags()).containsExactly("HIGH_VALUE");
+    }
+
+    /**
+     * 验证总览的发送成功率以今日发送尝试为分母，并区分点击/归因去重人数与归因记录数。
+     */
+    @Test
+    void dashboardUsesAttemptsAsDeliveryDenominatorAndSeparatesRecordsFromUsers() {
+        when(campaignMapper.selectCount(any())).thenReturn(2L);
+        when(jdbcTemplate.queryForObject(any(String.class), eq(Number.class), any(Object[].class)))
+                .thenAnswer(invocation -> {
+                    String sql = invocation.getArgument(0);
+                    if (sql.contains("event_type IN")) return 50L;
+                    if (sql.contains("FROM user_event WHERE")) return 1000L;
+                    if (sql.contains("first_send_attempt_at")) return 200L;
+                    if (sql.contains("status = 'SENT'")) return 170L;
+                    if (sql.contains("DISTINCT c.user_id")) return 40L;
+                    if (sql.contains("DISTINCT a.user_id")) return 6L;
+                    return 8L;
+                });
+
+        WebDtos.DashboardSummary summary = service.dashboardSummary();
+
+        assertThat(summary.todayEvents()).isEqualTo(1000L);
+        assertThat(summary.activeUsers()).isEqualTo(50L);
+        assertThat(summary.todayDeliveries()).isEqualTo(170L);
+        assertThat(summary.deliverySuccessRate()).isEqualByComparingTo("0.8500");
+        assertThat(summary.todayClicks()).isEqualTo(40L);
+        assertThat(summary.todayConversions()).isEqualTo(6L);
+        assertThat(summary.todayAttributions()).isEqualTo(8L);
+    }
+
+    /**
+     * 验证按操作员范围读取活动时隐藏他人活动，审批人（无范围限制）可见。
+     */
+    @Test
+    void campaignReadsAreScopedToOwnerUnlessReviewer() {
+        Campaign other = Campaign.builder().id(404L).name("他人活动").status("ACTIVE")
+                .triggerType("SCHEDULED").channel("IN_APP").createdBy(9999L)
+                .createdAt(LocalDateTime.now()).build();
+        when(campaignMapper.selectById(404L)).thenReturn(other);
+        when(performanceCalculator.readCurrent(404L)).thenReturn(
+                com.pulseflow.campaign.analytics.CampaignPerformanceSummary.builder()
+                        .campaignId(404L).sentCount(0L).deliveredCount(0L).clickedCount(0L)
+                        .convertedCount(0L).unsubscribeCount(0L).calculatedAt(LocalDateTime.now()).build());
+
+        assertThatThrownBy(() -> service.campaignPerformance(404L, 1024L))
+                .isInstanceOf(com.pulseflow.campaign.exception.CampaignResourceNotFoundException.class);
+        assertThat(service.campaignPerformance(404L, null).campaignId()).isEqualTo(404L);
+        assertThat(service.campaignPerformance(404L, 9999L).campaignId()).isEqualTo(404L);
     }
 }

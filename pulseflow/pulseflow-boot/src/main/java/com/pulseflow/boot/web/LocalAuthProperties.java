@@ -25,7 +25,7 @@ public class LocalAuthProperties {
     private String operatorPassword = "pulseflow-local";
     private String operatorName = "Operator";
     private Long adminId = 1L;
-    private String adminPassword = "pulseflow-admin";
+    private String adminPassword;
     private String adminName = "Administrator";
 
     /**
@@ -64,7 +64,7 @@ public class LocalAuthProperties {
      * 比较提交密码与配置密码的 UTF-8 字节，使用 MessageDigest.isEqual；未配置密码时直接失败。
      */
     private boolean matches(String presented, String configured) {
-        if (configured == null) {
+        if (configured == null || configured.isBlank()) {
             return false;
         }
         return MessageDigest.isEqual(

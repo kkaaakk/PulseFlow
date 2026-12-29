@@ -1,6 +1,7 @@
 package com.pulseflow.boot;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.pulseflow.boot.agenttools.AgentReadScope;
 import com.pulseflow.boot.agenttools.AgentToolDtos.*;
 import com.pulseflow.boot.web.WebQueryService;
 import com.pulseflow.campaign.analytics.PerformanceSummaryCalculator;
@@ -210,7 +211,7 @@ class MarketingClickPipelineIT {
                 f.now.plusDays(1).atOffset(ZoneOffset.ofHours(8)));
         QueryRequest query = new QueryRequest(metric, range,
                 List.of(new Filter(FilterField.CAMPAIGN_ID, Operator.EQ, List.of("" + f.campaign))), List.of(), 10);
-        HttpHeaders h = new HttpHeaders(); h.set("X-PulseFlow-Agent-Token", AGENT_TOKEN);
+        HttpHeaders h = agentHeaders();
         ResponseEntity<JsonNode> response = http.exchange("/internal/v1/agent-tools/metrics/query", HttpMethod.POST,
                 new HttpEntity<>(query, h), JsonNode.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -245,13 +246,12 @@ class MarketingClickPipelineIT {
         assertThat(metric(f, Metric.CONVERSION_RATE).decimalValue()).isEqualByComparingTo(summary.getConversionRate());
         // Agent performance is fresh without writing its read-only tool endpoint.
         jdbc.update("UPDATE campaign_performance_summary SET clicked_count=0,click_rate=0 WHERE campaign_id=?",f.campaign);
-        HttpHeaders agentHeaders=new HttpHeaders(); agentHeaders.set("X-PulseFlow-Agent-Token",AGENT_TOKEN);
         var performance=http.exchange("/internal/v1/agent-tools/campaigns/"+f.campaign+"/performance",HttpMethod.GET,
-                new HttpEntity<>(agentHeaders),JsonNode.class);
+                new HttpEntity<>(agentHeaders()),JsonNode.class);
         assertThat(performance.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(performance.getBody().path("clickedCount").asLong()).isEqualTo(1);
         assertThat(count("SELECT clicked_count FROM campaign_performance_summary WHERE campaign_id=?",f.campaign)).isZero();
-        assertThat(web.campaignPerformance(f.campaign).clickedCount()).isEqualTo(1);
+        assertThat(web.campaignPerformance(f.campaign, null).clickedCount()).isEqualTo(1);
         assertThat(web.delivery(secondTask).clicks()).hasSize(1);
         post(last, SOURCE_TOKEN); post(paid, SOURCE_TOKEN); barrier(f);
         assertThat(count("SELECT COUNT(*) FROM click_event WHERE task_id IN (?,?)", f.task,secondTask)).isEqualTo(2);
@@ -486,6 +486,8 @@ class MarketingClickPipelineIT {
 
     Fixture pending(String channel) {
         Fixture f=fixture(false);
+        // Delivery eligibility requires an active campaign whose channel matches the task.
+        jdbc.update("UPDATE campaign SET status='ACTIVE', channel=? WHERE id=?",channel,f.campaign);
         jdbc.update("UPDATE delivery_task SET channel=?,status='PENDING',created_at=NOW()-INTERVAL 1 MINUTE WHERE id=?",channel,f.task);
         return f;
     }
@@ -632,6 +634,7 @@ class MarketingClickPipelineIT {
 
     @Test void creationDedupAndCommittedOutboxPublishRealTasks() {
         Fixture f=fixture(false);
+        jdbc.update("UPDATE campaign SET status='ACTIVE', channel='PUSH' WHERE id=?", f.campaign);
         var dto=com.pulseflow.common.dto.DeliveryTaskDto.builder().campaignId(f.campaign).userId(f.user)
                 .channel("PUSH").dedupKey("actual-service-"+f.task).messageContent("hello").build();
         deliveryService.createDeliveryTask(dto); deliveryService.createDeliveryTask(dto);
@@ -673,11 +676,12 @@ class MarketingClickPipelineIT {
                 assertThat(metric(actual,m).decimalValue()).isEqualByComparingTo("1");
             assertThat(web.delivery(task).record().id()).isNull();
             assertThat(web.delivery(task).record().sentAt()).isEqualTo(deliveryTasks.selectById(task).getSentAt());
-            assertThat(web.campaignPerformance(f.campaign).convertedCount()).isEqualTo(1);
+            assertThat(web.campaignPerformance(f.campaign, null).convertedCount()).isEqualTo(1);
         } finally { campaignConfigs.setCampaignStatus(f.campaign, CampaignStatus.PAUSED); }
     }
 
     @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
+    @Autowired AgentReadScope readScopes;
 
     @Test void rolledBackCreationCannotPublishAnUncommittedTask() {
         Fixture f=fixture(false);
@@ -714,6 +718,7 @@ class MarketingClickPipelineIT {
 
     @Test void brokerAckWriteFailureIsRedispatchedEvenAfterTheTaskWasSent() {
         Fixture f=fixture(false); String key="ack-recovery-"+f.task;
+        jdbc.update("UPDATE campaign SET status='ACTIVE', channel='IN_APP' WHERE id=?", f.campaign);
         jdbc.execute("CREATE TRIGGER dispatch_ack_failure BEFORE UPDATE ON delivery_task FOR EACH ROW BEGIN IF NEW.dedup_key='"
                 +key+"' AND NEW.dispatch_status='PUBLISHED' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='lost_broker_ack_write'; END IF; END");
         try {
@@ -849,10 +854,9 @@ class MarketingClickPipelineIT {
             fact(user, "today", "ADD_CART", now, Map.of());
             if (user != insufficient) fact(user, "yesterday", "CONTENT_VIEW", now.minusDays(1), Map.of());
         }
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,channel,message_template,status,next_trigger_at) "
-                + "VALUES (?,?,'SCHEDULED','IN_APP','召回优惠','ACTIVE',?)", campaign, "PF_TEST_RECALL_" + campaign, due);
+        createApprovedScheduledCampaign(campaign, due, "召回优惠");
         jdbc.update("INSERT INTO campaign_rule(campaign_id,rule_name,rule_type,rule_config) "
-                + "VALUES (?,'legacy active alias','PROFILE','{\"metricType\":\"active_7d\",\"operator\":\"GTE\",\"threshold\":2}')", campaign);
+                + "VALUES (?,'activeDays7d','PROFILE','{\"metricType\":\"active_7d\",\"operator\":\"GTE\",\"threshold\":2}')", campaign);
         jdbc.update("DELETE FROM user_metric_job_day WHERE job_name='windowMetricJob'");
         selection.execute();
         assertThat(count("SELECT COUNT(*) FROM campaign_execution WHERE campaign_id=?", campaign)).isZero();
@@ -923,6 +927,27 @@ class MarketingClickPipelineIT {
                 .isEqualTo(1);
         assertThat(count("SELECT COUNT(*) FROM campaign WHERE id=? AND next_trigger_at IS NULL", campaign)).isEqualTo(1);
         jdbc.update("UPDATE campaign SET status='PAUSED' WHERE id=?", campaign);
+    }
+
+    /** Machine token plus a real short-lived read scope bound to the supervisor identity. */
+    private HttpHeaders agentHeaders() {
+        HttpHeaders h = new HttpHeaders();
+        h.set("X-PulseFlow-Agent-Token", AGENT_TOKEN);
+        h.set(AgentReadScope.HEADER, readScopes.issue(1L));
+        return h;
+    }
+
+    /** Insert an approved, immutable draft revision and its ACTIVE scheduled campaign. */
+    private void createApprovedScheduledCampaign(long campaign, LocalDateTime slot, String template) {
+        jdbc.update("INSERT INTO campaign_ai_draft (id,root_id,revision,request_id,operator_id,source_text,"
+                + "schema_version,dsl_json,validation_status,estimated_audience_count,profile_data_version,"
+                + "preview_at,confirmed_campaign_id,created_at,updated_at,expires_at,confirmed_at) "
+                + "VALUES (?,?,1,?,1024,'',1,'{}','CONFIRMED',1,'window-test',?,?,NOW(),NOW(),DATE_ADD(NOW(), INTERVAL 1 DAY),NOW())",
+                campaign, campaign, "it-req-" + campaign, slot, campaign);
+        jdbc.update("INSERT INTO campaign (id,name,trigger_type,channel,message_template,status,next_trigger_at,"
+                + "start_time,end_time,created_by,source_draft_id,business_version,approval_status,approved_version,"
+                + "reviewed_by,reviewed_at) VALUES (?,?,'SCHEDULED','IN_APP',?,'ACTIVE',?,?,?,1024,?,1,'APPROVED',1,1,NOW())",
+                campaign, "PF_TEST_RECALL_" + campaign, template, slot, slot, slot.plusHours(1), campaign);
     }
 
     private void retimeWindows(long userId, LocalDateTime calculatedAt) {
@@ -1285,13 +1310,13 @@ class MarketingClickPipelineIT {
         long campaign = IDS.addAndGet(100);
         long user = 15_000_000 + campaign;
         jdbc.update("INSERT INTO user_profile(user_id,status) VALUES (?,1)", user);
-        jdbc.update("INSERT INTO campaign(id,name,trigger_type,channel,status) VALUES (?,?,'SCHEDULED','IN_APP','ACTIVE')",
-                campaign, "PF_REVIEW_LEASE_" + campaign);
+        LocalDateTime slot = LocalDateTime.now().withNano(0);
+        createApprovedScheduledCampaign(campaign, slot, "召回提醒");
         jdbc.update("INSERT INTO campaign_execution(campaign_id,scheduled_at,status,started_at,retry_count) "
-                + "VALUES (?,NOW(),'RUNNING',?,0)", campaign, LocalDateTime.now().minusMinutes(11));
+                + "VALUES (?,?,'RUNNING',?,0)", campaign, slot, LocalDateTime.now().minusMinutes(11));
         long execution = count("SELECT id FROM campaign_execution WHERE campaign_id=?", campaign);
         var scheduled = com.pulseflow.entity.Campaign.builder().id(campaign).build();
-        var attempt = com.pulseflow.entity.CampaignExecution.builder().id(execution).retryCount(0).build();
+        var attempt = com.pulseflow.entity.CampaignExecution.builder().id(execution).retryCount(0).scheduledAt(slot).build();
         var window = new BehaviorWindow(LocalDate.now());
         assertThat(deliveryService.createScheduledPage(scheduled, attempt, List.of(user), window)).isFalse();
         jdbc.update("UPDATE campaign_execution SET retry_count=1,started_at=? WHERE id=?", LocalDateTime.now(), execution);

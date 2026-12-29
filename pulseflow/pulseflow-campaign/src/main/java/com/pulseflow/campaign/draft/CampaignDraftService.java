@@ -1,27 +1,29 @@
 package com.pulseflow.campaign.draft;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.pulseflow.campaign.config.CampaignConfigWriter;
 import com.pulseflow.campaign.dsl.CampaignDsl;
 import com.pulseflow.campaign.dsl.DraftStatus;
 import com.pulseflow.campaign.dsl.DslValidationResult;
-import com.pulseflow.campaign.validation.CampaignDslValidator;
-import com.pulseflow.campaign.validation.DslToRuleConverter;
-import com.pulseflow.campaign.preview.AudiencePreviewResult;
-import com.pulseflow.campaign.preview.AudiencePreviewService;
 import com.pulseflow.campaign.exception.CampaignConflictException;
 import com.pulseflow.campaign.exception.CampaignForbiddenException;
 import com.pulseflow.campaign.exception.CampaignResourceNotFoundException;
+import com.pulseflow.campaign.preview.AudiencePreviewResult;
+import com.pulseflow.campaign.preview.AudiencePreviewService;
+import com.pulseflow.campaign.validation.CampaignDslValidator;
+import com.pulseflow.campaign.validation.DslToRuleConverter;
 import com.pulseflow.common.util.JsonUtil;
 import com.pulseflow.entity.Campaign;
 import com.pulseflow.entity.CampaignRule;
+import com.pulseflow.mapper.CampaignMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -30,213 +32,277 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * CRUD + lifecycle for Campaign drafts.
+ * Versioned lifecycle for Campaign drafts.
  *
- * <p>State machine:</p>
- * <pre>
- * GENERATED / NEEDS_CONFIRMATION / VALIDATED  ──operator edit──►  re-validate
- * VALIDATED  ──confirm──►  CONFIRMED (creates real campaign + rules)
- * any  ──expires_at passed──►  EXPIRED
- * </pre>
+ * <p>Every key edit creates a new immutable revision row sharing the same root. Confirming a
+ * revision submits exactly one DRAFT campaign for human approval; approval activates it.</p>
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CampaignDraftService {
+    private static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Shanghai");
+    private static final int MAX_REQUEST_ID = 64;
+    private static final int MAX_WARNINGS = 20;
 
     private final CampaignDraftMapper draftMapper;
+    private final CampaignMapper campaignMapper;
     private final CampaignConfigWriter campaignConfigs;
     private final CampaignDslValidator validator;
     private final DslToRuleConverter converter;
     @Value("${pulseflow.campaign.draft-ttl-hours:24}")
     private int draftTtlHours;
+    @Value("${pulseflow.campaign.preview-max-age-minutes:15}")
+    private int previewMaxAgeMinutes = 15;
+    @Value("${pulseflow.campaign.execution-window-minutes:60}")
+    private int executionWindowMinutes = 60;
 
     /** Injected separately to preserve the small constructor used by existing unit tests. */
     @Autowired
     private AudiencePreviewService audiencePreviewService;
 
     /**
-     * 要求操作员已登录且 DSL 非空，补齐缺失的请求 ID，执行校验与可用的人群预估后保存草稿。
+     * 校验登录身份与 DSL，幂等创建草稿。同一业务请求号、同一操作员、同一内容返回原草稿；
+     * 同号异内容或跨账号复用请求号拒绝。
      */
     public CampaignDraft createDraft(String requestId, Long operatorId, CampaignDsl dsl) {
         if (operatorId == null) throw new CampaignForbiddenException("Authentication required");
         if (dsl == null) throw new IllegalArgumentException("dsl is required");
-        String safeRequestId = requestId == null || requestId.isBlank()
-                ? UUID.randomUUID().toString() : requestId;
+        String safeRequestId = safeRequestId(requestId);
+        CampaignDraft existing = draftMapper.byRequest(safeRequestId);
+        if (existing != null) return replay(existing, operatorId, dsl);
         DslValidationResult validation = validator.validate(dsl);
         AudiencePreviewResult preview = validation.isValid() && audiencePreviewService != null
                 ? audiencePreviewService.preview(dsl) : null;
-        return createDraft(safeRequestId, operatorId, null, dsl, validation, preview);
+        try {
+            return insertDraft(safeRequestId, operatorId, null, dsl, validation, preview, 1, null);
+        } catch (DuplicateKeyException concurrent) {
+            CampaignDraft winner = draftMapper.byRequest(safeRequestId);
+            if (winner != null) return replay(winner, operatorId, dsl);
+            throw concurrent;
+        }
     }
 
     /**
-     * Persist a validated DSL as a draft.
-     * The DSL has already been validated; this method just stores it.
+     * Persist a validated DSL as a new draft root. Used by the proposal-to-draft transition.
      */
     public CampaignDraft createDraft(String requestId, Long operatorId,
-                                              String sourceText, CampaignDsl dsl,
-                                              DslValidationResult validation,
-                                              AudiencePreviewResult preview) {
-        DraftStatus status = pickStatus(validation);
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime expiresAt = now.plusHours(draftTtlHours > 0 ? draftTtlHours : 24);
-
-        CampaignDraft draft = CampaignDraft.builder()
-                .requestId(requestId)
-                .operatorId(operatorId)
-                .sourceText(sourceText == null ? "" : sourceText)
-                .schemaVersion(dsl.getSchemaVersion() == null ? 1 : dsl.getSchemaVersion())
-                .dslJson(JsonUtil.toJson(dsl))
-                .validationStatus(status.name())
-                .validationErrorsJson(validation.getErrors().isEmpty() ? null : JsonUtil.toJson(validation.getErrors()))
-                .warningsJson(JsonUtil.toJson(combinedWarnings(validation, preview)))
-                .estimatedAudienceCount(preview == null ? null : preview.getEstimatedCount())
-                .profileDataVersion(preview == null ? null : preview.getDataVersion())
-                .createdAt(now)
-                .updatedAt(now)
-                .expiresAt(expiresAt)
-                .build();
-        draftMapper.insert(draft);
-        log.info("Campaign draft saved: id={}, requestId={}, status={}",
-                draft.getId(), requestId, status);
-        return draft;
+                                     String sourceText, CampaignDsl dsl,
+                                     DslValidationResult validation,
+                                     AudiencePreviewResult preview) {
+        String safeRequestId = safeRequestId(requestId);
+        CampaignDraft existing = draftMapper.byRequest(safeRequestId);
+        if (existing != null) return existing;
+        try {
+            return insertDraft(safeRequestId, operatorId, sourceText, dsl, validation, preview, 1, null);
+        } catch (DuplicateKeyException concurrent) {
+            CampaignDraft winner = draftMapper.byRequest(safeRequestId);
+            if (winner != null) return winner;
+            throw concurrent;
+        }
     }
 
     /**
-     * Update an existing draft's DSL (operator edit). Re-validates.
-     * Returns the updated draft and validation result.
-     *
-     * @param operatorId current operator from Sa-Token session; must own the draft
+     * 修改草稿关键内容：在根行锁内生成新的不可变版本，旧版本及旧活动授权同时失效。
      */
-    public DraftUpdateResult updateDraft(Long draftId, Long operatorId, CampaignDsl newDsl) {
+    @Transactional
+    public DraftUpdateResult createRevision(Long draftId, Long operatorId, String requestId, CampaignDsl newDsl) {
+        if (operatorId == null) throw new CampaignForbiddenException("Authentication required");
         if (newDsl == null) throw new IllegalArgumentException("dsl is required");
-        CampaignDraft draft = loadDraftOrThrow(draftId);
-        requireDraftOwner(draft, operatorId);
-        if (draft.getValidationStatus().equals(DraftStatus.CONFIRMED.name())) {
-            throw new CampaignConflictException("Cannot edit a CONFIRMED draft");
+        String safeRequestId = requestId == null || requestId.isBlank() ? null : requireRequestId(requestId);
+        if (safeRequestId != null) {
+            CampaignDraft existing = draftMapper.byRequest(safeRequestId);
+            if (existing != null) {
+                CampaignDraft base = draftMapper.selectById(draftId);
+                if (base == null || existing.getRootId() == null || !existing.getRootId().equals(base.getRootId())) {
+                    throw new CampaignConflictException("request_id_conflict");
+                }
+                return new DraftUpdateResult(replay(existing, operatorId, newDsl),
+                        validator.validate(parseDsl(existing)));
+            }
         }
-        if (isExpired(draft)) {
-            draft = markExpired(draft);
+        CampaignDraft base = draftMapper.selectById(draftId);
+        if (base == null) throw new CampaignResourceNotFoundException("Draft not found: " + draftId);
+        draftMapper.lockRoot(draftId);
+        base = loadDraftOrThrow(draftId);
+        requireDraftOwner(base, operatorId);
+        CampaignDraft latest = draftMapper.lockLatest(base.getRootId());
+        if (latest == null || !latest.getId().equals(base.getId())) {
+            throw new CampaignConflictException("stale_draft_revision");
+        }
+        if (DraftStatus.EXPIRED.name().equals(base.getValidationStatus()) || isExpired(base)) {
             throw new CampaignConflictException("Draft " + draftId + " is expired");
+        }
+        Campaign oldCampaign = null;
+        if (base.getConfirmedCampaignId() != null) {
+            oldCampaign = campaignMapper.selectForSummaryUpdate(base.getConfirmedCampaignId());
+            if (oldCampaign != null) {
+                if (draftMapper.hasWork(oldCampaign.getId())) {
+                    throw new CampaignConflictException("campaign_already_executing");
+                }
+                if (!"DRAFT".equals(oldCampaign.getStatus()) && !"ACTIVE".equals(oldCampaign.getStatus())) {
+                    throw new CampaignConflictException("campaign_not_editable");
+                }
+            }
         }
 
         DslValidationResult validation = validator.validate(newDsl);
-        DraftStatus newStatus = pickStatus(validation);
-
-        draft.setSchemaVersion(newDsl.getSchemaVersion() == null ? 1 : newDsl.getSchemaVersion());
-        draft.setDslJson(JsonUtil.toJson(newDsl));
-        draft.setValidationStatus(newStatus.name());
-        draft.setValidationErrorsJson(validation.getErrors().isEmpty() ? null : JsonUtil.toJson(validation.getErrors()));
-        draft.setWarningsJson(JsonUtil.toJson(validation.getWarnings()));
-        draft.setUpdatedAt(LocalDateTime.now());
-        draftMapper.updateById(draft);
-
-        return new DraftUpdateResult(draft, validation);
+        AudiencePreviewResult preview = validation.isValid() && audiencePreviewService != null
+                ? audiencePreviewService.preview(newDsl) : null;
+        String nextRequestId = safeRequestId == null ? UUID.randomUUID().toString() : safeRequestId;
+        CampaignDraft created = insertDraft(nextRequestId, operatorId, base.getSourceText(), newDsl,
+                validation, preview, base.getRevision() + 1, base.getRootId());
+        if (oldCampaign != null && draftMapper.cancel(oldCampaign.getId(), base.getId()) != 1) {
+            throw new CampaignConflictException("campaign_not_editable");
+        }
+        log.info("Draft {} revision {} created from {} (root {})", created.getId(), created.getRevision(),
+                base.getId(), base.getRootId());
+        return new DraftUpdateResult(created, validation);
     }
 
     /**
-     * Recalculate the audience snapshot for the current DSL.
-     *
-     * <p>The old controller implementation returned the values already stored
-     * on the draft, which made a button named {@code refresh-preview} a no-op.
-     * This method keeps the validator as the source of truth and persists the
-     * new count/data version returned by the actual preview service.</p>
+     * 兼容入口：不带请求号的修改生成新版本。
+     */
+    public DraftUpdateResult updateDraft(Long draftId, Long operatorId, CampaignDsl newDsl) {
+        return createRevision(draftId, operatorId, null, newDsl);
+    }
+
+    /**
+     * Recalculate the audience preview for the latest, unconfirmed draft.
      */
     public DraftUpdateResult refreshPreview(Long draftId, Long operatorId) {
         CampaignDraft draft = loadDraftOrThrow(draftId);
         requireDraftOwner(draft, operatorId);
-        if (DraftStatus.CONFIRMED.name().equals(draft.getValidationStatus())) {
+        if (draft.getRootId() != null) {
+            CampaignDraft latest = draftMapper.findLatest(draft.getRootId());
+            if (latest == null || !latest.getId().equals(draft.getId())) {
+                throw new CampaignConflictException("stale_draft_revision");
+            }
+        }
+        if (draft.getConfirmedCampaignId() != null || DraftStatus.CONFIRMED.name().equals(draft.getValidationStatus())) {
             throw new CampaignConflictException("Cannot refresh a CONFIRMED draft");
         }
         if (isExpired(draft)) {
-            markExpired(draft);
             throw new CampaignConflictException("Draft " + draftId + " is expired");
         }
         if (audiencePreviewService == null) {
             throw new IllegalStateException("Audience preview service is not available");
         }
 
-        CampaignDsl dsl = JsonUtil.fromJson(draft.getDslJson(), CampaignDsl.class);
+        CampaignDsl dsl = parseDsl(draft);
         DslValidationResult validation = validator.validate(dsl);
         AudiencePreviewResult preview = null;
         if (validation.isValid()) {
             try {
                 preview = audiencePreviewService.preview(dsl);
-            } catch (Exception e) {
-                log.warn("Audience preview refresh failed for draft {}: {}", draftId, e.getMessage());
+            } catch (RuntimeException e) {
+                log.warn("Audience preview refresh failed for draft {}: {}", draftId, e.getClass().getSimpleName());
                 preview = AudiencePreviewResult.builder()
                         .calculationMode("SNAPSHOT")
-                        .warnings(List.of("preview failed: " + e.getMessage()))
+                        .warnings(List.of("preview failed: query unavailable"))
                         .build();
             }
         }
-        DraftStatus status = pickStatus(validation);
-
+        LocalDateTime now = LocalDateTime.now();
+        boolean estimated = preview != null && preview.getEstimatedCount() != null;
         draft.setSchemaVersion(dsl.getSchemaVersion() == null ? 1 : dsl.getSchemaVersion());
-        draft.setValidationStatus(status.name());
+        draft.setValidationStatus(pickStatus(validation).name());
         draft.setValidationErrorsJson(validation.getErrors().isEmpty()
                 ? null : JsonUtil.toJson(validation.getErrors()));
         draft.setWarningsJson(JsonUtil.toJson(combinedWarnings(validation, preview)));
-        draft.setEstimatedAudienceCount(preview == null ? null : preview.getEstimatedCount());
-        draft.setProfileDataVersion(preview == null ? null : preview.getDataVersion());
-        draft.setUpdatedAt(LocalDateTime.now());
+        draft.setEstimatedAudienceCount(estimated ? preview.getEstimatedCount() : null);
+        draft.setProfileDataVersion(estimated ? preview.getDataVersion() : null);
+        draft.setPreviewAt(estimated ? now : null);
+        draft.setUpdatedAt(now);
         draftMapper.updateById(draft);
         return new DraftUpdateResult(draft, validation);
     }
 
     /**
-     * Confirm a VALIDATED draft and create the real Campaign + rules.
-     * Re-validates before commit. Idempotent on CONFIRMED state.
+     * 提交当前版本用于人工审批：校验最新版本、预估有效性、时效和执行时间后，
+     * 在同一事务内创建 DRAFT 待审批活动。重复提交同一版本返回既有活动。
      */
     @Transactional
     public ConfirmResult confirmAndCreate(Long draftId, Long operatorId) {
+        if (operatorId == null) throw new CampaignForbiddenException("Authentication required");
         CampaignDraft draft = loadDraftOrThrow(draftId);
+        draftMapper.lockRoot(draftId);
+        draft = loadDraftOrThrow(draftId);
         requireDraftOwner(draft, operatorId);
-
+        CampaignDraft latest = draft.getRootId() == null ? draft : draftMapper.lockLatest(draft.getRootId());
+        if (latest == null || !latest.getId().equals(draft.getId())) {
+            throw new CampaignConflictException("stale_draft_revision");
+        }
         if (DraftStatus.CONFIRMED.name().equals(draft.getValidationStatus())
                 && draft.getConfirmedCampaignId() != null) {
-            // Idempotent re-confirm
-            return new ConfirmResult(draft.getConfirmedCampaignId(), draft.getId(), true);
+            Campaign existing = campaignMapper.selectById(draft.getConfirmedCampaignId());
+            if (existing != null && draft.getId().equals(existing.getSourceDraftId())) {
+                return new ConfirmResult(existing.getId(), draft.getId(), true);
+            }
+            throw new CampaignConflictException("draft_campaign_link_broken");
         }
+        LocalDateTime now = LocalDateTime.now();
         if (DraftStatus.EXPIRED.name().equals(draft.getValidationStatus()) || isExpired(draft)) {
-            markExpired(draft);
             throw new CampaignConflictException("Draft " + draftId + " is expired");
         }
         if (!DraftStatus.VALIDATED.name().equals(draft.getValidationStatus())) {
             throw new CampaignConflictException("Draft " + draftId + " is not VALIDATED (current="
                     + draft.getValidationStatus() + ")");
         }
-
-        CampaignDsl dsl = JsonUtil.fromJson(draft.getDslJson(), CampaignDsl.class);
-
-        // Re-validate (field registry may have changed since draft creation)
+        CampaignDsl dsl = parseDsl(draft);
         DslValidationResult reValidation = validator.validate(dsl);
         if (!reValidation.isValid() || reValidation.isNeedsConfirmation()) {
-            draft.setValidationStatus(DraftStatus.INVALID.name());
-            draft.setValidationErrorsJson(JsonUtil.toJson(reValidation.getErrors()));
-            draft.setUpdatedAt(LocalDateTime.now());
-            draftMapper.updateById(draft);
-            throw new CampaignConflictException("Draft failed re-validation: " + reValidation.getErrors());
+            throw new CampaignConflictException("Draft failed re-validation");
         }
-
-        // Build Campaign row
-        OffsetDateTime sendAt = OffsetDateTime.parse(dsl.getSchedule().getSendAt());
-        LocalDateTime sendAtLocal = sendAt.atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
+        if (!"IN_APP".equals(dsl.getChannel())) {
+            throw new CampaignConflictException("unsupported_scheduled_channel");
+        }
+        if (!"Asia/Shanghai".equals(dsl.getSchedule().getTimezone())) {
+            throw new CampaignConflictException("unsupported_timezone");
+        }
+        if (draft.getEstimatedAudienceCount() == null || draft.getEstimatedAudienceCount() <= 0
+                || draft.getPreviewAt() == null || draft.getProfileDataVersion() == null) {
+            throw new CampaignConflictException("preview_required");
+        }
+        if (draft.getPreviewAt().isBefore(now.minusMinutes(Math.max(previewMaxAgeMinutes, 1)))) {
+            throw new CampaignConflictException("preview_stale");
+        }
+        List<String> warnings = warnings(draft);
+        if (warnings.stream().anyMatch(w -> w != null && (w.startsWith("preview failed") || w.contains("50000")))) {
+            throw new CampaignConflictException("preview_incomplete");
+        }
+        OffsetDateTime sendAt;
+        try {
+            sendAt = OffsetDateTime.parse(dsl.getSchedule().getSendAt());
+        } catch (RuntimeException e) {
+            throw new CampaignConflictException("invalid_send_at");
+        }
+        LocalDateTime sendAtLocal = sendAt.atZoneSameInstant(BUSINESS_ZONE).toLocalDateTime();
+        if (!sendAtLocal.isAfter(now)) {
+            throw new CampaignConflictException("send_at_in_past");
+        }
+        String message = finalMessage(dsl);
+        if (message == null || message.isBlank()) {
+            throw new CampaignConflictException("message_content_required");
+        }
 
         Campaign campaign = Campaign.builder()
                 .name(dsl.getCampaignName())
                 .description("[OBJ:" + dsl.getObjective() + "] " + buildDescription(dsl))
                 .triggerType("SCHEDULED")
                 .channel(dsl.getChannel())
-                .messageTemplate(buildMessageTemplate(dsl))
+                .messageTemplate(message)
                 .createdBy(operatorId)
                 .userDailyLimit(pickDailyLimit(dsl))
                 .campaignWeeklyLimit(pickWeeklyLimit(dsl))
                 .status("DRAFT")
                 .startTime(sendAtLocal)
+                .endTime(sendAtLocal.plusMinutes(Math.max(executionWindowMinutes, 1)))
                 .nextTriggerAt(sendAtLocal)
+                .sourceDraftId(draft.getId())
+                .businessVersion(draft.getRevision() == null ? 1 : draft.getRevision())
+                .approvalStatus("PENDING")
                 .build();
-        // Build Campaign rules
         List<CampaignRule> rules = converter.convert(dsl).stream()
                 .map(rule -> CampaignRule.builder()
                         .ruleName(rule.ruleName())
@@ -244,21 +310,25 @@ public class CampaignDraftService {
                         .ruleConfig(rule.ruleConfigJson())
                         .build())
                 .toList();
-        campaignConfigs.createCampaign(campaign, rules);
+        try {
+            campaignConfigs.createCampaign(campaign, rules);
+        } catch (DuplicateKeyException duplicate) {
+            throw new CampaignConflictException("draft_already_submitted");
+        }
 
-        // Mark draft confirmed
         draft.setValidationStatus(DraftStatus.CONFIRMED.name());
         draft.setConfirmedCampaignId(campaign.getId());
-        draft.setConfirmedAt(LocalDateTime.now());
-        draft.setUpdatedAt(LocalDateTime.now());
+        draft.setConfirmedAt(now);
+        draft.setUpdatedAt(now);
         draftMapper.updateById(draft);
 
-        log.info("Campaign draft {} confirmed → campaign {}", draftId, campaign.getId());
+        log.info("Campaign draft {} revision {} submitted for approval as campaign {}", draftId,
+                draft.getRevision(), campaign.getId());
         return new ConfirmResult(campaign.getId(), draft.getId(), false);
     }
 
     /**
-     * 按 ID 加载草稿并校验当前操作员归属，返回允许访问的草稿实体。
+     * 按 ID 加载草稿并校验当前操作员归属。
      */
     public CampaignDraft loadDraft(Long draftId, Long operatorId) {
         CampaignDraft draft = loadDraftOrThrow(draftId);
@@ -266,11 +336,81 @@ public class CampaignDraftService {
         return draft;
     }
 
+    /**
+     * 在调用者可见范围内查询草稿及审批状态；运营只见本人，审批人可见已提交审批的草稿。
+     */
+    public List<CampaignDraftMapper.View> visibleDrafts(Long actorId, boolean reviewer, Long draftId) {
+        return draftMapper.visible(actorId, reviewer, draftId);
+    }
+
     // ---------- helpers ----------
 
-    /**
-     * 按主键读取草稿，未找到时抛出资源缺失异常。
-     */
+    private CampaignDraft insertDraft(String requestId, Long operatorId, String sourceText, CampaignDsl dsl,
+                                      DslValidationResult validation, AudiencePreviewResult preview,
+                                      int revision, Long rootId) {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime expiresAt = now.plusHours(draftTtlHours > 0 ? draftTtlHours : 24);
+        boolean estimated = preview != null && preview.getEstimatedCount() != null;
+        CampaignDraft draft = CampaignDraft.builder()
+                .requestId(requestId)
+                .rootId(rootId)
+                .revision(revision)
+                .previewAt(estimated ? now : null)
+                .operatorId(operatorId)
+                .sourceText(sourceText == null ? "" : sourceText)
+                .schemaVersion(dsl.getSchemaVersion() == null ? 1 : dsl.getSchemaVersion())
+                .dslJson(JsonUtil.toJson(dsl))
+                .validationStatus(pickStatus(validation).name())
+                .validationErrorsJson(validation.getErrors().isEmpty() ? null : JsonUtil.toJson(validation.getErrors()))
+                .warningsJson(JsonUtil.toJson(combinedWarnings(validation, preview)))
+                .estimatedAudienceCount(estimated ? preview.getEstimatedCount() : null)
+                .profileDataVersion(estimated ? preview.getDataVersion() : null)
+                .createdAt(now)
+                .updatedAt(now)
+                .expiresAt(expiresAt)
+                .build();
+        draftMapper.insert(draft);
+        if (rootId == null) {
+            draftMapper.initializeRoot(draft.getId());
+            draft.setRootId(draft.getId());
+        }
+        log.info("Campaign draft saved: id={}, rootId={}, revision={}, requestId={}, status={}",
+                draft.getId(), draft.getRootId(), draft.getRevision(), requestId, draft.getValidationStatus());
+        return draft;
+    }
+
+    /** Same request must identify the same operator and the same content; never a silent overwrite. */
+    private CampaignDraft replay(CampaignDraft existing, Long operatorId, CampaignDsl dsl) {
+        if (existing.getOperatorId() == null || !existing.getOperatorId().equals(operatorId)) {
+            throw new CampaignForbiddenException("request_id_forbidden");
+        }
+        String presented;
+        try {
+            presented = JsonUtil.toJson(dsl);
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException("dsl is required");
+        }
+        String stored;
+        try {
+            stored = JsonUtil.toJson(parseDsl(existing));
+        } catch (RuntimeException e) {
+            throw new CampaignConflictException("request_id_conflict");
+        }
+        if (!stored.equals(presented)) throw new CampaignConflictException("request_id_conflict");
+        return existing;
+    }
+
+    private String safeRequestId(String requestId) {
+        if (requestId == null || requestId.isBlank()) return UUID.randomUUID().toString();
+        return requireRequestId(requestId);
+    }
+
+    private String requireRequestId(String requestId) {
+        if (requestId.length() > MAX_REQUEST_ID) throw new IllegalArgumentException("request id too long");
+        if (!requestId.matches("[A-Za-z0-9_.:-]{1,64}")) throw new IllegalArgumentException("invalid request id");
+        return requestId;
+    }
+
     private CampaignDraft loadDraftOrThrow(Long draftId) {
         CampaignDraft draft = draftMapper.selectById(draftId);
         if (draft == null) {
@@ -279,71 +419,52 @@ public class CampaignDraftService {
         return draft;
     }
 
-    /**
-     * 校验操作员已登录且拥有草稿，不允许空 operatorId 绕过登录检查。
-     * 历史草稿未记录所有者时仅跳过归属比较，仍要求调用方提供登录身份；
-     * 已记录所有者但不匹配时抛出可映射为 HTTP 403 的权限异常。
-     */
+    /** The owner must be recorded and match; ownerless legacy drafts are no longer accessible. */
     private void requireDraftOwner(CampaignDraft draft, Long operatorId) {
         if (operatorId == null) throw new CampaignForbiddenException("Authentication required");
-        if (draft.getOperatorId() == null) return; // legacy draft without owner
-        if (!operatorId.equals(draft.getOperatorId())) {
-            throw new CampaignForbiddenException(
-                    "Operator " + operatorId + " does not own draft " + draft.getId());
+        if (draft.getOperatorId() == null || !operatorId.equals(draft.getOperatorId())) {
+            throw new CampaignResourceNotFoundException("Draft not found: " + draft.getId());
         }
     }
 
-    /**
-     * 依据校验结果依次选择 VALIDATED、NEEDS_CONFIRMATION 或 INVALID 状态。
-     */
+    private CampaignDsl parseDsl(CampaignDraft draft) {
+        return JsonUtil.fromJson(draft.getDslJson(), CampaignDsl.class);
+    }
+
+    private List<String> warnings(CampaignDraft draft) {
+        if (draft.getWarningsJson() == null) return List.of();
+        try {
+            List<String> parsed = JsonUtil.fromJson(draft.getWarningsJson(), List.class);
+            return parsed == null ? List.of() : parsed;
+        } catch (RuntimeException e) {
+            return List.of();
+        }
+    }
+
     private DraftStatus pickStatus(DslValidationResult v) {
         if (v.isValid()) return DraftStatus.VALIDATED;
         if (v.isNeedsConfirmation()) return DraftStatus.NEEDS_CONFIRMATION;
         return DraftStatus.INVALID;
     }
 
-    /**
-     * 复制 DSL 校验警告并追加可用的人群预估警告，不修改原始列表。
-     */
     private List<String> combinedWarnings(DslValidationResult v, AudiencePreviewResult p) {
         List<String> out = new ArrayList<>(v.getWarnings());
         if (p != null && p.getWarnings() != null) out.addAll(p.getWarnings());
-        return out;
+        return out.size() > MAX_WARNINGS ? out.subList(0, MAX_WARNINGS) : out;
     }
 
-    /**
-     * 检查当前时间是否已超过草稿有效期；未设置有效期时不视为过期。
-     */
     private boolean isExpired(CampaignDraft draft) {
         return draft.getExpiresAt() != null && LocalDateTime.now().isAfter(draft.getExpiresAt());
     }
 
-    /**
-     * 仅在草稿尚未标记过期时更新 EXPIRED 状态与修改时间，并返回该实体。
-     */
-    private CampaignDraft markExpired(CampaignDraft draft) {
-        if (!DraftStatus.EXPIRED.name().equals(draft.getValidationStatus())) {
-            draft.setValidationStatus(DraftStatus.EXPIRED.name());
-            draft.setUpdatedAt(LocalDateTime.now());
-            draftMapper.updateById(draft);
-        }
-        return draft;
-    }
-
-    /**
-     * 将不超过二十四小时的频控配置映射为日限制；未配置、窗口不适用或次数缺失时默认三次。
-     */
     private int pickDailyLimit(CampaignDsl dsl) {
         if (dsl.getFrequencyCap() == null) return 3;
         Integer window = dsl.getFrequencyCap().getWindowHours();
         Integer max = dsl.getFrequencyCap().getMaxTimes();
         if (window != null && window <= 24) return max == null ? 3 : max;
-        return 3; // default user_daily_limit
+        return 3;
     }
 
-    /**
-     * 将大于二十四且不超过一百六十八小时的配置映射为周限制，其他情况默认一次。
-     */
     private int pickWeeklyLimit(CampaignDsl dsl) {
         if (dsl.getFrequencyCap() == null) return 1;
         Integer window = dsl.getFrequencyCap().getWindowHours();
@@ -352,9 +473,6 @@ public class CampaignDraftService {
         return 1;
     }
 
-    /**
-     * 将人群组合逻辑、条件数及促销事实数量整理为 Campaign 描述文本。
-     */
     private String buildDescription(CampaignDsl dsl) {
         StringBuilder sb = new StringBuilder();
         if (dsl.getAudience() != null && dsl.getAudience().getConditions() != null) {
@@ -364,32 +482,21 @@ public class CampaignDraftService {
         if (dsl.getPromotionFacts() != null && !dsl.getPromotionFacts().isEmpty()) {
             sb.append("promotion=").append(dsl.getPromotionFacts().size()).append(" fact(s)");
         }
-        return sb.toString();
+        return sb.toString().trim();
     }
 
-    /**
-     * 优先以首条促销事实生成满减文案，其次使用事实描述；无可用事实时回退到 Campaign 名称。
-     */
-    private String buildMessageTemplate(CampaignDsl dsl) {
-        // v1: use first promotion fact as the message template; the operator
-        // picks a content variant from /contents and overrides this.
-        if (dsl.getPromotionFacts() == null || dsl.getPromotionFacts().isEmpty()) {
-            return dsl.getCampaignName();
-        }
+    /** The exact text approved is the text stored on the campaign and copied to every task. */
+    private String finalMessage(CampaignDsl dsl) {
+        if (dsl.getMessageContent() != null) return dsl.getMessageContent();
+        if (dsl.getPromotionFacts() == null || dsl.getPromotionFacts().isEmpty()) return null;
         var first = dsl.getPromotionFacts().get(0);
         if (first.getThreshold() != null && first.getDiscount() != null) {
             return "满" + first.getThreshold().intValue() + "减" + first.getDiscount().intValue();
         }
-        return first.getDescription() == null ? dsl.getCampaignName() : first.getDescription();
+        return first.getDescription();
     }
 
-    /**
-     * Returned by {@link #updateDraft}.
-     */
     public record DraftUpdateResult(CampaignDraft draft, DslValidationResult validation) {}
 
-    /**
-     * Returned by {@link #confirmAndCreate}.
-     */
     public record ConfirmResult(Long campaignId, Long draftId, boolean idempotent) {}
 }

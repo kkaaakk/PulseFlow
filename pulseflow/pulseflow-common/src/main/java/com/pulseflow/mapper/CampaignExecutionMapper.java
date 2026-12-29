@@ -24,4 +24,15 @@ public interface CampaignExecutionMapper extends BaseMapper<CampaignExecution> {
 
     @Update("UPDATE campaign_execution SET started_at = #{now} WHERE id = #{id}")
     int renewLockedAttempt(@Param("id") Long id, @Param("now") LocalDateTime now);
+
+    @Select("""
+            SELECT EXISTS (
+              SELECT 1 FROM campaign_execution
+              WHERE campaign_id = #{campaignId} AND scheduled_at = #{scheduledAt}
+                AND status IN ('PENDING','RUNNING','DONE')
+                AND CONCAT(id, ':', #{userId}) = #{dedupKey}
+            )
+            """)
+    boolean ownsScheduledTask(@Param("campaignId") Long campaignId, @Param("scheduledAt") LocalDateTime scheduledAt,
+                              @Param("userId") Long userId, @Param("dedupKey") String dedupKey);
 }

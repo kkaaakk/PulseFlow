@@ -12,8 +12,8 @@ import java.util.List;
  * Result of {@link AudiencePreviewService#preview}.
  *
  * <p>{@code calculationMode} tells the frontend whether the count is a real
- * count (SNAPSHOT) or an estimate (ESTIMATE). {@code dataVersion} identifies
- * the window used.</p>
+ * count (SNAPSHOT) or an estimate (ESTIMATE). {@code dataVersion} is the query
+ * minute, not a profile timestamp or immutable audience identifier.</p>
  */
 @Data
 @Builder

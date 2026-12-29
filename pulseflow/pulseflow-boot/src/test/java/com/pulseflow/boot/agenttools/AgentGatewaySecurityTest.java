@@ -26,7 +26,7 @@ class AgentGatewaySecurityTest {
         doThrow(new CampaignForbiddenException("denied")).when(drafts).assertOwner(id, 2048L);
         try (var auth = mockStatic(StpUtil.class)) {
             auth.when(StpUtil::getLoginIdAsLong).thenReturn(2048L);
-            AgentProposalGateway gateway = new AgentProposalGateway(drafts, RestClient.builder(), "http://127.0.0.1:1", "machine");
+            AgentProposalGateway gateway = new AgentProposalGateway(drafts, org.mockito.Mockito.mock(AgentReadScope.class), RestClient.builder(), "http://127.0.0.1:1", "machine");
             assertThatThrownBy(() -> gateway.get(id)).isInstanceOf(CampaignForbiddenException.class);
             assertThatThrownBy(() -> gateway.followUp(id, new AgentProposalGateway.FollowUpRequest("Growth", null))).isInstanceOf(CampaignForbiddenException.class);
             assertThatThrownBy(() -> gateway.cancel(id)).isInstanceOf(CampaignForbiddenException.class);
@@ -74,7 +74,7 @@ class AgentGatewaySecurityTest {
             exchange.close();
         });
         server.start();
-        AgentProposalGateway gateway = new AgentProposalGateway(mock(AgentInvestigationOwnership.class), RestClient.builder(),
+        AgentProposalGateway gateway = new AgentProposalGateway(mock(AgentInvestigationOwnership.class), org.mockito.Mockito.mock(AgentReadScope.class), RestClient.builder(),
                 "http://127.0.0.1:" + server.getAddress().getPort(), "PRIVATE_MACHINE");
         try (var auth = mockStatic(StpUtil.class)) {
             auth.when(StpUtil::getLoginIdAsLong).thenReturn(1024L);
