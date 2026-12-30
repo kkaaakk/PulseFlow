@@ -18,7 +18,7 @@ import java.util.Map;
 /** Error codes only; never echo request bodies, SQL, credentials or raw exceptions. */
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes = {AgentToolController.class, AgentProposalGateway.class,
-        CampaignProposalDraftController.class})
+        CampaignProposalDraftController.class, McpController.class})
 public class AgentToolExceptionHandler {
     /**
      * 保留网关异常指定的 HTTP 状态，仅向调用方输出稳定错误码。
@@ -51,7 +51,9 @@ public class AgentToolExceptionHandler {
     /**
      * 将参数或 JSON 解析异常转换为 400，避免回显原始请求内容。
      */
-    @ExceptionHandler({IllegalArgumentException.class, HttpMessageNotReadableException.class})
+    @ExceptionHandler({IllegalArgumentException.class, HttpMessageNotReadableException.class,
+            org.springframework.web.bind.MissingServletRequestParameterException.class,
+            org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
     public ResponseEntity<Map<String, String>> invalid(Exception ignored) {
         return ResponseEntity.badRequest().body(Map.of("error", "invalid_tool_request"));
     }

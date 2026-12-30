@@ -58,6 +58,7 @@ class CampaignApprovalFlowIT {
     static final String ADMIN_PASSWORD = "integration-admin-password-for-approval-flow";
     static final String OPERATOR_PASSWORD = "pulseflow-local";
     static final String REMINDER = "澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。";
+    static final String MCP_TOKEN = UUID.randomUUID().toString();
     static final AtomicLong IDS = new AtomicLong(700_000);
 
     static {
@@ -71,6 +72,9 @@ class CampaignApprovalFlowIT {
     @Container static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.2-alpine").withExposedPorts(6379);
 
     @DynamicPropertySource static void dependencies(DynamicPropertyRegistry r) {
+        r.add("pulseflow.mcp.clients[0].token", () -> MCP_TOKEN);
+        r.add("pulseflow.mcp.clients[0].operator-id", () -> "1024");
+        r.add("pulseflow.mcp.clients[0].write", () -> "true");
         r.add("spring.datasource.url", () -> MYSQL.getJdbcUrl() + "?serverTimezone=Asia/Shanghai");
         r.add("spring.datasource.username", MYSQL::getUsername);
         r.add("spring.datasource.password", MYSQL::getPassword);
@@ -349,6 +353,46 @@ class CampaignApprovalFlowIT {
             }
         }
         assertThat(found).isTrue();
+
+        verifyMcpIsolationAndReplay(admin, draft3, campaign2);
+    }
+
+    private void verifyMcpIsolationAndReplay(String admin, long approvedDraft, long approvedCampaign) throws Exception {
+        HttpHeaders mixed = auth(admin);
+        mixed.set(HttpHeaders.COOKIE, "token=" + admin);
+        mixed.set("X-MCP-Token", MCP_TOKEN);
+        assertThat(http.exchange("/api/campaigns/" + approvedCampaign + "/decision", HttpMethod.POST,
+                new HttpEntity<>(Map.of("revision", 3, "approve", true, "reason", "复核通过"), mixed),
+                JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+
+        String route = "/external/v1/mcp/drafts";
+        HttpHeaders headers = auth(null);
+        headers.set("X-MCP-Token", MCP_TOKEN);
+        String requestId = UUID.randomUUID().toString();
+        String time = OffsetDateTime.now(ZoneId.of("Asia/Shanghai")).plusDays(1).format(java.time.format.DateTimeFormatter
+                .ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX"));
+        var plan = dsl("合成召回", time);
+        long before = count("SELECT COUNT(*) FROM campaign_ai_draft");
+        long tasks = count("SELECT COUNT(*) FROM delivery_task");
+        var forbidden = Map.of("requestId", requestId, "dsl", plan, "draftId", approvedDraft, "expectedRevision", 3);
+        assertThat(http.postForEntity(route, new HttpEntity<>(forbidden, headers), JsonNode.class)
+                .getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        var denied = dsl("未核准", time);
+        denied.put("messageContent", "未核准文案");
+        assertThat(http.postForEntity(route, new HttpEntity<>(Map.of("requestId", requestId, "dsl", denied), headers),
+                JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(count("SELECT COUNT(*) FROM campaign_ai_draft")).isEqualTo(before);
+
+        var request = new HttpEntity<>(Map.of("requestId", requestId, "dsl", plan), headers);
+        var concurrent = CompletableFuture.supplyAsync(() -> http.postForEntity(route, request, JsonNode.class));
+        var one = http.postForEntity(route, request, JsonNode.class);
+        var two = concurrent.get(15, TimeUnit.SECONDS);
+        assertThat(one.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(two.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(one.getBody().path("draftId")).isEqualTo(two.getBody().path("draftId"));
+        assertThat(one.getBody().path("idempotent")).isNotEqualTo(two.getBody().path("idempotent"));
+        assertThat(count("SELECT COUNT(*) FROM campaign_ai_draft")).isEqualTo(before + 1);
+        assertThat(count("SELECT COUNT(*) FROM delivery_task")).isEqualTo(tasks);
     }
 
     @Test

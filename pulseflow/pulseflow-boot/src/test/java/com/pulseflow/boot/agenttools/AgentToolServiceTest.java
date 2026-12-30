@@ -108,6 +108,19 @@ class AgentToolServiceTest {
      * 验证 DSL 无效时不继续执行人群预估。
      */
     @Test
+    void externalPreviewDistinguishesStaleOrIncompleteProfilesAndKeepsAgentContract() {
+        CampaignDsl dsl = CampaignDsl.builder().build();
+        when(validator.validate(dsl)).thenReturn(DslValidationResult.ok(List.of()));
+        when(preview.preview(dsl)).thenReturn(AudiencePreviewResult.builder()
+                .warnings(List.of("preview failed: Window metrics are incomplete or stale")).build());
+        var response = service.externalAudience(new AudienceRequest(dsl));
+        assertThat(response.estimatedCount()).isNull();
+        assertThat(response.metadata().warnings()).containsExactly("profile_stale");
+        assertThat(service.audience(new AudienceRequest(dsl)).metadata().warnings())
+                .containsExactly("preview_unavailable");
+    }
+
+    @Test
     void invalidAudienceSkipsPreview() {
         CampaignDsl dsl = CampaignDsl.builder().build();
         when(validator.validate(dsl)).thenReturn(DslValidationResult.invalid(List.of("unsafe value")));

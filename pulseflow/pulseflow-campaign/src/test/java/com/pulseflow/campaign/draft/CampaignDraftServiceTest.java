@@ -172,6 +172,50 @@ class CampaignDraftServiceTest {
     }
 
     @Test
+    void draftOnlyGrantChecksVersionUnderLockAndCannotCancelSubmittedCampaign() {
+        CampaignDraft draft = persistValidatedDraft(1024L);
+        assertThatThrownBy(() -> draftService.reviseUnconfirmed(draft.getId(), 1024L, "mcp:edit", validDsl(), 2))
+                .isInstanceOf(CampaignConflictException.class);
+        var submitted = draftService.confirmAndCreate(draft.getId(), 1024L);
+        Campaign campaign = campaignStore.get(submitted.campaignId());
+        for (String state : List.of("DRAFT", "ACTIVE")) {
+            campaign.setStatus(state);
+            assertThatThrownBy(() -> draftService.reviseUnconfirmed(draft.getId(), 1024L, "mcp:edit", validDsl(), 1))
+                    .isInstanceOf(CampaignConflictException.class);
+            assertThat(campaign.getStatus()).isEqualTo(state);
+        }
+        verify(draftMapper, never()).cancel(any(), any());
+        assertThat(draftStore).hasSize(1);
+    }
+
+    @Test
+    void draftOnlyReplaysBeforeReestimatingAndChecksOriginalIntent() {
+        CampaignDsl dsl = validDsl();
+        var root = draftService.createDraftResult("mcp:first", 1024L, dsl);
+        Long id = root.draft().getId();
+        assertThat(root.idempotent()).isFalse();
+        assertThat(draftService.createDraftResult("mcp:first", 1024L, dsl).idempotent()).isTrue();
+        var revision = draftService.reviseUnconfirmed(id, 1024L, "mcp:second", dsl, 1);
+        assertThat(revision.idempotent()).isFalse();
+        assertThat(draftService.reviseUnconfirmed(id, 1024L, "mcp:second", dsl, 1).idempotent()).isTrue();
+        assertThatThrownBy(() -> draftService.reviseUnconfirmed(id, 1024L, "mcp:third", dsl, 1))
+                .isInstanceOf(CampaignConflictException.class);
+        assertThatThrownBy(() -> draftService.createDraftResult("mcp:second", 1024L, dsl))
+                .isInstanceOf(CampaignConflictException.class);
+        verify(previewService, times(2)).preview(any());
+        assertThat(draftStore).hasSize(2);
+    }
+
+    @Test
+    void webCannotForgeMcpRecoveryKey() {
+        assertThatThrownBy(() -> draftService.createDraft("mcp:first", 1024L, validDsl()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> draftService.createRevision(1L, 1024L, "McP:second", validDsl()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(draftStore).isEmpty();
+    }
+
+    @Test
     void createDraftBindsPreviewAndRoot() {
         CampaignDraft draft = draftService.createDraft("req-1", 1024L, validDsl());
         assertThat(draft.getRootId()).isEqualTo(draft.getId());
