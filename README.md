@@ -52,6 +52,19 @@ Agent → 持久化 CampaignProposal → 停止
 Java 登录用户 → 生成 Draft → 人工确认草稿 → Campaign / CampaignRule（DRAFT）
 ```
 
+## WorkBuddy 营销助手
+
+在本分支根目录用 Windows PowerShell 启动。准备 Docker Desktop、Compose v2、JDK 17、Maven、Node.js 20、npm、Python 3.11 和 uv。只使用隔离合成数据，无需启动模型服务。
+
+```powershell
+.\scripts\workbuddy\start-demo.ps1
+.\scripts\workbuddy\check-demo.ps1
+```
+
+打开 [Campaigns](http://127.0.0.1:18304/campaigns)。账号、SQL 摘要和 MCP 配置分别在 `runtime\workbuddy-demo\` 下的 `accounts.json`、`summary.json`、`mcp.json`。只把 mcp.json 复制到新建空项目的 `.workbuddy\` 下，用 WorkBuddy 打开该项目，上传并启用 `runtime\skills\pulseflow-marketing.zip`。新建会话问「请查询上一完整自然周的营销指标，解释尝试发送、成功发送和有效点击人数」。
+
+默认只读。验收建稿时执行 `.\scripts\workbuddy\start-demo.ps1 -EnableDraft`。运营在「我的方案草稿」提交审批，独立管理员在「草稿与审批」批准。演示未启动 XXL-JOB Admin。使用 `.\scripts\workbuddy\stop-demo.ps1` 停止并保留数据。详见 [WorkBuddy 安装、权限和逐轮人工验收](docs/ai-delivery/02-ai-solution-and-integration.md#14-phase-03-workbuddy-接入与验收)。
+
 ## 模块
 
 | 模块 | 职责 |

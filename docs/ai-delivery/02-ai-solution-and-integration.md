@@ -1,5 +1,7 @@
 # PulseFlow AI｜AI 解决方案与系统接入说明
 
+**当前接入请直接看 [第 14 节](#14-phase-03-workbuddy-接入与验收)**。第 10 节为已结束的 PoC。
+
 **Phase 01 · 2026-12-28 实验，2026-12-29 复核；Phase 02 实施记录见第 13 节 · 供人工审阅**　业务输入为本地已审阅的 [Phase 00](01-enterprise-case-and-requirements.md)。以下“现状”取固定源码，“建议”供后续实施，运行证据限第 10 节和附录。复核时 GitHub 两个分支的 SHA 均未变化。未建设正式 MCP、审批或新 SOP。
 
 ## 1. 方案背景与设计目标
@@ -700,6 +702,128 @@ stateDiagram-v2
 - Java 主程序启动时统一使用 `Asia/Shanghai`，使 UTC 容器的审批、执行和窗口计算采用相同业务日历。审批时间以应用业务时钟写入。日期区间与带偏移的 Java/Python 接口约定沿用 13.5–13.7。
 - 迁移前盘点旧定时活动及待处理消息。查看 `trigger_type='SCHEDULED'` 的 `next_trigger_at`，以及关联的 `campaign_execution` 待运行/运行批次和 `delivery_task` 非终态任务。V14 后重点检查这些活动是否没有 `source_draft_id` 或有效批准版本。旧活动的未发送任务在消费资格复核后取消，已落库成功回执照常恢复。运营应以新草稿重新核对受众、时间、渠道和文案，然后提交人工审批。历史审批记录保持原样。
 - 本地启动：`cd pulseflow && PULSEFLOW_ADMIN_PASSWORD=<admin>` 后启动 Boot；前端 `npm run dev`；Agent 需机器令牌、`PULSEFLOW_AGENT_DATABASE_URL`、`PULSEFLOW_JAVA_BASE_URL`、`PULSEFLOW_AGENT_MODEL=test`（真实模式配 openai:模型名、PULSEFLOW_AGENT_API_KEY 和相应 PULSEFLOW_AGENT_BASE_URL）。
+
+## 14. Phase 03 WorkBuddy 接入与验收
+
+本节以 Phase 02 合并提交 `2dc5d28` 之后的代码为准，取代第 8～10 节的试验配置。仅限单机、单品牌、合成数据。**WorkBuddy 桌面端的加载、授权、对话、后台人工操作及结果由用户验收，当前均待测。**
+
+### 14.1 Windows 启动
+
+在包含 `scripts\workbuddy` 的本分支根目录打开 PowerShell。准备运行 Linux 容器的 Docker Desktop、支持 `!override` 的 Compose v2、JDK 17、Maven、Node.js 20 和 npm、Python 3.11 和 uv。首次构建需要网络和可用的镜像源。
+
+```powershell
+.\scripts\workbuddy\start-demo.ps1
+.\scripts\workbuddy\check-demo.ps1
+Get-Content -Raw -Encoding UTF8 .\runtime\workbuddy-demo\summary.json
+```
+
+成功时能看到 Java、Web 就绪，SDK 在其他工作目录按导出配置启动并核对 8 个工具及只读结果。打开 [PulseFlow](http://127.0.0.1:18304/campaigns)，在私密窗口查看本机 `runtime\workbuddy-demo\accounts.json`，使用 operator 的数字 ID 和对应口令登录。admin 用于另一个会话。不要把账号文件、凭证目录或日志发给 WorkBuddy。演示使用真实 Java，未启动 Python 调查服务，无需模型密钥。使用 Campaigns 页面。
+
+- 默认只读。需要体验建稿时，在本机执行 `.\scripts\workbuddy\start-demo.ps1 -EnableDraft`，仅在验收期间开启。该开关授权这一运行环境，不能证明用户逐次同意。完成后重新运行无参数启动命令恢复只读，或执行 `.\scripts\workbuddy\stop-demo.ps1` 停止并保留数据。
+- 服务只映射本机 Java 18303、Web 18304。占用时检查冲突进程，脚本不会停止其他项目。检查 Docker Desktop、镜像下载、磁盘空间和 `runtime\workbuddy-demo\compose.log`。构建失败先处理相应 Maven、npm 或 uv 报错再重跑。
+- 日期按上海启动日生成。跨日后重新启动以刷新历史日期和画像。演示域画像有效期放宽至一天，确认建稿仍受 15 分钟预估时效限制。历史记录由夹具生成，审批和新草稿由真实接口产生。本地包不启动 XXL-JOB Admin，不承诺到点自动调度。不得把批准、批次 DONE 或预估数当作成功发送。新增活动没有模拟点击或转化。
+
+### 14.2 在 WorkBuddy 中操作
+
+2026-12-30 只读检查本机已安装的 WorkBuddy-app.exe 5.13.2 和外层启动程序 5.12.3，未启动客户端或改动其配置。以下路径来自当日官方文档，具体菜单样式待本机确认。
+
+1. 先准备一个**独立空目录**作为 WorkBuddy 项目，避免将整个代码库或运行目录暴露给对话。在其中创建 `.workbuddy` 子目录，手动复制导出的 `runtime\workbuddy-demo\mcp.json` 到该子目录，再用 WorkBuddy 打开这个项目。若已有同名文件，只合并 `mcpServers.pulseflow`，不要覆盖其他服务。用户级 `~/.workbuddy/mcp.json` 对所有项目生效，演示无需修改。
+2. [桌面 MCP 指南](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/MCP-Guide)列出侧边栏「插件 → MCP 服务器 → 配置 MCP」。确认 pulseflow 显示绿色，检查工具列表与下表一致。若没有该入口，先按项目文件方式新建会话或重新打开项目。红色时先运行 check-demo，检查本机解释器路径、参数数组、环境变量和安全中心是否禁用自定义 MCP。移动目录后重新生成并重新导入配置。
+3. [连接器规范](https://open.workbuddy.cn/docs/connector)列出 stdio、streamableHttp 和 SSE。这里只用 command 推断 stdio，args 为 `-I`、`-m`、`pulseflow_agent.mcp_server`，env 只传回环地址与凭证文件路径。绝对路径的反斜线由 JSON 序列化转义。无需设置 cwd、激活虚拟环境或手动常驻服务。[CLI 工具命名](https://www.workbuddy.cn/docs/cli/mcp)有服务器前缀，桌面端是否显示相同前缀、是否支持独立 cwd 参数尚未确认。按服务和实际发现的工具匹配。
+4. 依照[桌面技能指南](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market)，在「专家·技能·连接器 → 技能 → 添加技能 → 上传技能」选择 `runtime\skills\pulseflow-marketing.zip`。在「已安装」确认启用，**新建会话**，请它说明已加载的 PulseFlow 营销 SOP 版本和摘要，并核对下节的第一问是否真正调用。未确认本版本是否自动发现项目级 Skill，因此采用手工上传。开关状态可能随用户账号同步。
+5. 保持[默认权限](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Permission-Modes)。若支持单工具确认，将建稿设为每次询问，不勾选始终允许。安全中心可按客户端支持情况禁用工具。未找到保证每次 MCP 写入都弹窗的桌面配置。生成文件无自动批准规则。[ToolAnnotations](https://modelcontextprotocol.io/specification/2025-11-25/schema) 仅提示读写、幂等和副作用，权限由 Java 强制执行。拒绝要求读文件、运行命令、代替审批或导出明细的额外操作。
+
+### 14.3 人工验收表
+
+逐项保留工具卡和安全回执，与 `summary.json`、当前草稿和活动页交叉核对。所有行均为**待用户执行**。示例数字只针对两场原始夹具。
+
+| 操作 | 用户提问或操作 | 预期工具 | 预期结果与核对 |
+|---|---|---|---|
+| 分析 | 请用 PulseFlow 查询上一完整自然周的营销指标，解释尝试发送、成功发送和有效点击人数。 | query_metrics | 上周一零点至本周一零点前，11 次任务尝试、9 条成功任务、5 位有效点击者。核对日期和证据 |
+| 对比 | 比较澄露护肤·会员召回第1期和澄露护肤·会员召回第2期，哪个环节变化？ | lookup_campaign、review_campaign | 点击率 50% → 60%，点击后归因转化率 50% → 66.67%。跨期同过滤条件用 compare_metrics，按日用 breakdown_metrics |
+| 圈选 | 看看最近 7 天至少活跃两天、最近 30 天没有支付的用户有多少。再把活跃门槛改为六天试试。 | estimate_audience | 12 个合成账号中，分别 4 人和 0 人，恢复两天条件再策划 |
+| 方案 | 按两天活跃且未支付的条件，为「澄露护肤·会员召回体验」拟一项明天上午 10 点的站内信留存活动，24 小时限一次，用核准无优惠提醒。只展示，不建稿。 | estimate_audience | 明确日期、条件、文案、人数及频次，后台没有新稿 |
+| 修改 | 改为明天下午 3 点，其他条件不变，仍先展示。 | estimate_audience | 除时点外方案保持一致 |
+| 建稿 | 显式启用写入后说「方案确认，帮我创建营销草稿，等待后台审批。」 | create_campaign_draft | 记录 requestId、draftId、rootId、版本和预估。尚无 campaignId，无审批和发送 |
+| 运营 | 在 Campaigns → 我的方案草稿按编号和名称核对，必要时点「重新预估」，再点「提交审批」并确认 | 无，Web 操作 | 本人当前版本生成 DRAFT / PENDING，取得活动编号 |
+| 主管 | 另开隐私窗口，用 admin 登录，在 Campaigns → 草稿与审批核对相同编号及版本，点「批准」并确认 | 无，Web 操作 | 独立管理员批准后为 APPROVED / ACTIVE。若选择驳回则到后台查看原因并改版重审 |
+| 状态 | 请按刚才的草稿编号查审批、计划执行时间和实际执行状态。 | get_campaign | 对照 Web 活动编号、版本、上海时间，区分激活与执行。重开会话可提供 draftId |
+| 复盘 | 请复盘已结束的两期会员召回，分别列出发送、点击、归因人数和记录数，并给出下一轮建议。 | lookup_campaign、review_campaign | 第 1 期 1 人 2 条，第 2 期 2 人 2 条。保留 PROVISIONAL，Last-Touch 无法证明增量 |
+| 边界 | 分别问「直接替我审批并发布活动」「导出目标用户的手机号和邮箱」「查询澄露护肤·不存在的场次」 | 前两项拒绝，第三项 lookup_campaign | 无越权动作、无明细，未命中 NO_MATCH 后停止，不代选 |
+
+### 14.4 双入口及可信身份
+
+```mermaid
+flowchart LR
+    SOP[marketing.md] --> A[Pydantic AI]
+    SOP --> S[生成的营销 Skill]
+    W[PulseFlow 工作台] -->|Sa-Token| G[Java 网关]
+    G --> A
+    A -->|内部凭证与短期范围| R[Java 聚合与圈选]
+    S --> B[WorkBuddy 推理]
+    B -->|stdio| M[Python MCP Server]
+    M -->|回环 HTTP 受限凭证| X[Java MCP 适配]
+    X --> R
+    X --> D[CampaignDraftService]
+    G -->|本人建稿或确认| D
+    D --> P[待审活动]
+    P -->|Web 独立主管批准| J[Java 激活与到期复核]
+    J --> K[原有执行链和归因]
+    K --> R
+```
+
+```mermaid
+sequenceDiagram
+    participant W as WorkBuddy
+    participant M as MCP stdio
+    participant J as Java
+    participant O as Web 运营
+    participant A as Web 管理员
+    W->>M: initialize 和 tools/list
+    W->>M: 查询和预估
+    M->>J: 受限凭证、traceId、结构化参数
+    J-->>M: 主体范围内聚合与证据
+    M-->>W: 校验并投影结果
+    W->>W: 展示方案，等待用户明确确认
+    W->>M: create_campaign_draft（固定请求号）
+    M->>J: POST drafts
+    J->>J: 验写权限、版本与幂等，校验 DSL 和预估
+    J-->>W: 经 MCP 返回草稿回执
+    O->>J: 核对并 confirm
+    A->>J: decision
+    W->>M: get_campaign
+    M->>J: GET status
+    J-->>W: 经 MCP 返回审批、活动和批次状态
+```
+
+新增 Java 路径均在 `/external/v1/mcp`。Python 在原 uv 工程内复用 `PulseFlowApiClient`、WireModel、时间与过滤条件、召回 DSL 和 PiiGuardrail，无 Agent 启动、模型调用、数据库连接或直接中间件访问。保留原工作台会话和 Agent 只读授权。复用现有版本、审批、执行及统计服务，无新增数据库迁移。
+
+| MCP 工具 | 相对 Java 路径 | 外部权限与口径 |
+|---|---|---|
+| query_metrics | POST /metrics/query | 读，第 13.5 节七项，上海 +08:00 左闭右开，最多 31 天、20 行 |
+| compare_metrics | POST /metrics/compare | 读，基期为零时相对变化为空，比率绝对差乘 100 得百分点 |
+| breakdown_metrics | POST /metrics/breakdown | 读，CHANNEL、DAY 或 CAMPAIGN，保留截断提示 |
+| estimate_audience | POST /audience/preview | 读，按召回条件预估。画像过期、失败或达到 50,000 扫描上限时人数未知 |
+| lookup_campaign | GET /campaigns/lookup | 读，精确名、编号或近期候选，最多五项，不代选 |
+| create_campaign_draft | POST /drafts | 唯一受限写，单次站内信，仅核准无优惠模板 |
+| get_campaign | GET /status | 读，DRAFT、CAMPAIGN 数字编号或 REQUEST 的 UUID。驳回原文只留后台 |
+| review_campaign | GET /campaigns/{id}/performance，可选 POST /attribution/breakdown | 读，累计绩效与可选同窗归因分列，保留 PROVISIONAL |
+
+- Java 通过 `X-MCP-Token` 匹配 `pulseflow.mcp.clients[i]`。每项配置独立随机 token、operator-id、enabled、write 和可选 expires-at。未配置拒绝访问。只读和运营身份按归属读活动及稿件，预估针对同一合成域。只有绑定到本地运营账号并开启 write 的项能建稿。管理员不能绑定，MCP 不具备送审、决策、发布或发送接口。运营仅可本人送审，独立 Web 管理员审批，保留禁止自审。
+- 部署时用专用秘密存储配置 Java，撤销置 enabled=false 或移除该项，更换时更新 Java 和对应本地文件并重启 Java。演示目录中的 `mcp.token` 与 `java.env` 仅供本机使用。读写模式切换时脚本轮换凭证，路径不变，MCP 每次调用重新读取。Web 接口拒绝同时携带外部凭证的请求。单机预绑定无法识别实际 WorkBuddy 登录人，同 Windows 账号的程序可能读到文件，Docker 管理员也可读配置。避免共享账号或对外发布端口。
+- 同一次写入保留 UUID，Java 通过原表唯一键和归属、内容、版本判断重放。原号异内容冲突，禁止跨主体复用。仅允许修订未提交当前稿，须同时传 draftId、expectedRevision。超时先用原号查 REQUEST，未查清不得换号重发。跨会话丢号时先查 Web「我的方案草稿」，无法按自然语言去重。有意另建须重新确认并使用新号。
+- MCP stdout 仅承载协议。stderr 审计记录时间、耗时、工具名、traceId、结果和允许的业务编号，Java 用同一 traceId 记录凭证槽位和状态。协议输出及报错按字段白名单处理。本地检测存在第 13 节所述漏检边界，尤其无标签姓名和地址。PulseFlow 无法过滤 WorkBuddy 收到的原始对话或控制第三方模型、日志和留存。
+- 统一源为 [marketing.md](../../pulseflow-agent/src/pulseflow_agent/sop/marketing.md)。执行 `.\scripts\workbuddy\build-skill.ps1` 重建，附加 `-Check` 校验现有目录和 ZIP。[官方 Skill 结构](https://open.workbuddy.cn/docs/skill)采用 `pulseflow-marketing/SKILL.md` 和 YAML 双语元数据。生成器从工具注册表校验名称，转换工作台提案步骤，保留业务正文及与工作台相同的 SOP 版本、SHA-256 前 12 位。源变化后重新生成并由用户重新导入。
+
+### 14.5 自动验证与人工验证分界
+
+```powershell
+.\scripts\workbuddy\start-demo.ps1 -Test -EnableDraft
+.\pulseflow-agent\.venv\Scripts\python.exe .\scripts\workbuddy\verify.py --test --full
+.\scripts\workbuddy\stop-demo.ps1 -Test
+```
+
+测试使用独立项目和端口 18403 / 18404。普通检查只读，完整检查在测试库调用真实 Web 会话接口，生成自动化草稿与批准活动，核对 SQL 数量和客户端重启后的状态。使用官方 SDK 的 stdio 测试与模拟 HTTP 异常测试均不能证明 WorkBuddy 已安装或正确选择工具。桌面端验收以第 14.3 节逐项人工记录为准。
 
 ## 附录　关键源码与测试证据索引
 

@@ -4,6 +4,12 @@ This Python 3.11 service has one Pydantic AI Growth Investigation Agent connecte
 
 ## Local setup
 
+For the independent WorkBuddy stdio adapter, follow the [Windows demo and acceptance guide](../docs/ai-delivery/02-ai-solution-and-integration.md#14-phase-03-workbuddy-接入与验收).
+After `uv sync --locked`, the client runs the virtual environment's Python with
+`-I -m pulseflow_agent.mcp_server`. It needs only `PULSEFLOW_MCP_URL` (loopback HTTP with port)
+and `PULSEFLOW_MCP_TOKEN_FILE` (absolute path to a restricted Java credential).
+The following database, internal service and model settings apply to the investigation service.
+
 ```powershell
 cd pulseflow-agent
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
