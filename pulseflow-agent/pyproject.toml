@@ -28,6 +28,7 @@ dependencies = [
   "regex>=2024.11",
   "sqlalchemy[asyncio]>=2.0,<2.1",
   "uvicorn>=0.30,<1",
+  "mcp>=1.27,<2",
 ]
 
 [dependency-groups]

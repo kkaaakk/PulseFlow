@@ -1,14 +1,17 @@
-"""Typed read-only Java business client for investigation tools."""
+"""Typed Java aggregates shared by the internal investigator and external MCP adapter."""
+
+from __future__ import annotations
 
 from contextvars import ContextVar
+from dataclasses import dataclass
 from time import monotonic
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+from uuid import UUID
 
 import httpx
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
-from pulseflow_agent.config import AgentSettings
 from pulseflow_agent.domain.contracts import (
     AttributionArgs,
     AttributionResponse,
@@ -25,8 +28,11 @@ from pulseflow_agent.domain.contracts import (
     UnsafeToolValueError,
     WireModel,
 )
-from pulseflow_agent.observability.tracing import QualityMetrics
 from pulseflow_agent.security.pii_guardrail import PiiBlockedError
+
+if TYPE_CHECKING:
+    from pulseflow_agent.config import AgentSettings
+    from pulseflow_agent.observability.tracing import QualityMetrics
 
 ResponseT = TypeVar("ResponseT", bound=WireModel)
 _PREFIX = "/internal/v1/agent-tools"
@@ -34,6 +40,13 @@ READ_SCOPE_HEADER = "X-PulseFlow-Read-Scope"
 # Set by FastAPI after service authentication. asyncio inherits this per-task,
 # so a background investigation cannot borrow another request's authority.
 read_scope: ContextVar[str | None] = ContextVar("read_scope", default=None)
+
+
+@dataclass(frozen=True)
+class ExternalEndpoint:
+    base_url: str
+    token: SecretStr
+    trace_id: UUID
 
 
 class ToolClientError(Exception):
@@ -49,12 +62,18 @@ class PulseFlowApiClient:
     # 保存 Java 地址、内部令牌、共享异步客户端及可选质量指标，并初始化本实例的熔断状态。
     def __init__(
         self,
-        settings: AgentSettings,
+        settings: AgentSettings | ExternalEndpoint,
         client: httpx.AsyncClient,
         metrics: QualityMetrics | None = None,
     ) -> None:
-        self._base_url = str(settings.pulseflow_java_base_url).rstrip("/")
-        self._token = settings.pulseflow_agent_internal_token
+        self._external = settings if isinstance(settings, ExternalEndpoint) else None
+        self._token: SecretStr | None
+        if isinstance(settings, ExternalEndpoint):
+            self._base_url = settings.base_url + "/external/v1/mcp"
+            self._token = settings.token
+        else:
+            self._base_url = str(settings.pulseflow_java_base_url).rstrip("/") + _PREFIX
+            self._token = settings.pulseflow_agent_internal_token
         self._client = client
         self._metrics = metrics
         self._failures = 0
@@ -84,14 +103,20 @@ class PulseFlowApiClient:
             if self._metrics:
                 self._metrics.java_call(True)
             raise ToolClientError("java_tool_unavailable")
-        headers = {"X-PulseFlow-Agent-Token": self._token.get_secret_value()}
-        if scope := read_scope.get():
-            headers[READ_SCOPE_HEADER] = scope
+        if self._external:
+            headers = {
+                "X-MCP-Token": self._token.get_secret_value(),
+                "X-MCP-Trace-Id": str(self._external.trace_id),
+            }
+        else:
+            headers = {"X-PulseFlow-Agent-Token": self._token.get_secret_value()}
+            if scope := read_scope.get():
+                headers[READ_SCOPE_HEADER] = scope
         TraceContextTextMapPropagator().inject(headers)
         try:
             response = await self._client.request(
                 method,
-                self._base_url + _PREFIX + path,
+                self._base_url + path,
                 headers=headers,
                 params=(
                     payload.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -106,6 +131,8 @@ class PulseFlowApiClient:
         except httpx.HTTPError:
             raise self._unavailable() from None
         if 400 <= response.status_code < 500:
+            if self._external:
+                raise ToolClientError(_external_error(response))
             if self._metrics:
                 self._metrics.java_call(True)
             if response.status_code in (401, 403):
@@ -216,3 +243,17 @@ class PulseFlowApiClient:
     # 向只读 Java 接口提交类型化 DSL，返回校验和聚合人群预估结果。
     async def preview_audience(self, args: PreviewAudienceArgs) -> AudienceResponse:
         return await self._request("POST", "/audience/preview", AudienceResponse, args)
+
+
+def _external_error(response: httpx.Response) -> str:
+    if response.status_code == 422:
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("error") == "preview_empty":
+                return "preview_empty"
+        except ValueError:
+            pass
+        return "preview_unavailable"
+    return {
+        401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "draft_conflict",
+    }.get(response.status_code, "invalid_tool_request")

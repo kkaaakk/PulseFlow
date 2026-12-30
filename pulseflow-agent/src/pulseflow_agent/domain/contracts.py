@@ -260,6 +260,7 @@ class ToolMetadata(WireModel):
             "preview_warning",
             "preview_unavailable",
             "preview_truncated",
+            "profile_stale",
             "validation_failed",
         ]
     ]
@@ -404,7 +405,7 @@ class AudienceResponse(WireModel):
     def check_preview(self) -> "AudienceResponse":
         if self.metadata.source != "audience-preview":
             raise ValueError("unexpected preview source")
-        failed = {"preview_unavailable", "preview_truncated", "validation_failed"}
+        failed = {"preview_unavailable", "preview_truncated", "validation_failed", "profile_stale"}
         if self.estimated_count is not None and (
             not self.metadata.data_version
             or self.metadata.data_version.startswith("campaign-summary:")
