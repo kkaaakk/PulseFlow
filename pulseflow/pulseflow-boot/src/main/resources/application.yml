@@ -123,7 +123,7 @@ pulseflow:
     operator-password: ${PULSEFLOW_OPERATOR_PASSWORD:pulseflow-local}
     operator-name: ${PULSEFLOW_OPERATOR_NAME:Operator}
     admin-id: ${PULSEFLOW_ADMIN_ID:1}
-    admin-password: ${PULSEFLOW_ADMIN_PASSWORD:pulseflow-admin}
+    admin-password: ${PULSEFLOW_ADMIN_PASSWORD:}
     admin-name: ${PULSEFLOW_ADMIN_NAME:Administrator}
   campaign:
     draft-ttl-hours: 24

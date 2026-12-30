@@ -61,6 +61,15 @@ public class Campaign {
     @Builder.Default
     private Integer version = 0;
 
+    // Approval is bound to a concrete, immutable draft, independent of scheduler version.
+    private Long sourceDraftId;
+    private Integer businessVersion;
+    private String approvalStatus;
+    private Integer approvedVersion;
+    private Long reviewedBy;
+    private LocalDateTime reviewedAt;
+    private String reviewReason;
+
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createdAt;
 

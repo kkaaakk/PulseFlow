@@ -1,6 +1,10 @@
 package com.pulseflow.boot.agenttools;
 
 import com.pulseflow.boot.agenttools.AgentToolDtos.*;
+import com.pulseflow.boot.web.CampaignAccess;
+import org.springframework.web.bind.annotation.ModelAttribute;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -16,6 +20,21 @@ import org.springframework.web.bind.annotation.RestController;
 public class AgentToolController {
     private final AgentMetricService metrics;
     private final AgentToolService business;
+    private final AgentReadScope scopes;
+    private final CampaignAccess access;
+
+    @ModelAttribute
+    public void authorize(@RequestHeader(value = AgentReadScope.HEADER, required = false) String key) {
+        access.bind(scopes.resolve(key));
+    }
+
+    @GetMapping("/campaigns/lookup")
+    public LookupResponse lookup(@RequestParam(required = false) Long campaignId,
+                                 @RequestParam(required = false) Long draftId,
+                                 @RequestParam(required = false) String name,
+                                 @RequestParam(defaultValue = "false") boolean recent) {
+        return business.lookup(campaignId, draftId, name, recent);
+    }
 
     /**
      * 接收有界时间段与过滤条件，返回 Java 权威口径的聚合指标及来源元数据。

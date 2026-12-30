@@ -18,6 +18,8 @@ public class DeliveryConsumer {
     private final DeliveryTaskMapper tasks;
     private final FrequencyControlService frequency;
     private final DeliveryRecoveryService recovery;
+    private final CampaignMapper campaigns;
+    private final DeliveryEligibility eligibility;
     private static final ObjectMapper JSON = new ObjectMapper().registerModule(new JavaTimeModule());
 
     @KafkaListener(topics="pulseflow.delivery", groupId="pulseflow-delivery-group", concurrency="2")
@@ -44,6 +46,14 @@ public class DeliveryConsumer {
             }
             if (!java.util.Set.of("IN_APP", "PUSH", "EMAIL").contains(task.getChannel())) {
                 tasks.finishAttempt(id, task.getProcessingAt(), "FAILED", null, "UNKNOWN_CHANNEL", 0);
+                return;
+            }
+            // Last eligibility check right before any channel side effect. An already stored
+            // receipt was recovered above. Infrastructure errors propagate to WAIT_RETRY, never allow.
+            Campaign campaign = campaigns.selectById(task.getCampaignId());
+            String rejected = eligibility.rejection(campaign, task, now());
+            if (rejected != null) {
+                tasks.finishAttempt(id, task.getProcessingAt(), "CANCELLED", null, rejected, 0);
                 return;
             }
             var allowed = frequency.check(task);

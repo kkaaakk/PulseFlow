@@ -15,8 +15,8 @@ const sample: Investigation = {
   hypotheses: [{ id: 'hypothesis-1', statement: '渠道差异', status: 'SUPPORTED', reason: '聚合数据支持', supporting_evidence_ids: ['evidence-1'], contradicting_evidence_ids: [], scope_version: 1 }], tool_trajectory: ['query_metric'], proposals: [],
   final_diagnosis: { status: 'DIAGNOSED', summary: '当前范围存在渠道差异。', confidence: 'medium', findings: [{ claim: '观察到渠道差异', evidence_ids: ['evidence-1'] }], evidence_ids: ['evidence-1'], unresolved_questions: ['需要进一步拆分时间窗口。'], recommended_next_action: null },
 }
-const draft: CampaignDraft = { draftId: 77, status: 'VALIDATED', dsl: { campaignName: '召回测试', objective: 'RETENTION', channel: 'PUSH', audience: { logic: 'AND', conditions: [{ field: 'activeDays7d', operator: 'GTE', value: 5 }] }, schedule: { type: 'ONCE', sendAt: '2026-10-01T10:00:00+08:00', timezone: 'Asia/Shanghai' }, frequencyCap: { maxTimes: 1, windowHours: 24 }, promotionFacts: [] }, errors: [], warnings: ['请人工检查计划时间'], estimatedAudienceCount: 42, dataVersion: 'v1' }
-const proposed: Investigation = { ...sample, proposals: [{ id: 'proposal-1', investigationId: sample.id, scopeVersion: 1, status: 'GENERATED', draftId: null, proposal: { campaignName: '召回测试', objective: 'RETENTION', rationale: '聚合数据支持召回方案', targetAudience: draft.dsl.audience, channel: 'PUSH', schedule: draft.dsl.schedule, frequencyCap: draft.dsl.frequencyCap, promotionFacts: [], supportingEvidenceIds: ['evidence-1'] } }] }
+const draft: CampaignDraft = { draftId: 77, rootId: 77, revision: 2, status: 'VALIDATED', dsl: { campaignName: '召回测试', objective: 'RETENTION', channel: 'IN_APP', audience: { logic: 'AND', conditions: [{ field: 'activeDays7d', operator: 'GTE', value: 2 }, { field: 'orderCount30d', operator: 'EQ', value: 0 }] }, messageContent: '澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。', schedule: { type: 'ONCE', sendAt: '2026-10-01T10:00:00+08:00', timezone: 'Asia/Shanghai' }, frequencyCap: { maxTimes: 1, windowHours: 24 }, promotionFacts: [] }, errors: [], warnings: ['请人工检查计划时间'], estimatedAudienceCount: 42, dataVersion: 'window-20261229-0800', previewAt: '2026-12-29T08:00:00+08:00', approvalStatus: null, campaignId: null, current: true, own: true }
+const proposed: Investigation = { ...sample, proposals: [{ id: 'proposal-1', investigationId: sample.id, scopeVersion: 1, status: 'GENERATED', draftId: null, proposal: { campaignName: '召回测试', objective: 'RETENTION', rationale: '聚合数据支持召回方案', targetAudience: draft.dsl.audience, messageContent: draft.dsl.messageContent, channel: 'IN_APP', schedule: draft.dsl.schedule, frequencyCap: draft.dsl.frequencyCap, promotionFacts: [], supportingEvidenceIds: ['evidence-1'] } }] }
 const wrappers: ReturnType<typeof mount>[] = []
 /**
  * 挂载调查页面并登记待卸载组件，返回供交互断言使用的 wrapper。
@@ -52,18 +52,20 @@ describe('Investigation workspace', () => {
     expect(wrapper.text()).toContain('聚合数据支持召回方案')
     expect(api.createDraft).not.toHaveBeenCalled()
     expect(api.confirmDraft).not.toHaveBeenCalled()
-    await wrapper.findAll('button').find(button => button.text() === '生成 Campaign Draft')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '创建草稿')!.trigger('click')
     await flushPromises()
     expect(api.createDraft).toHaveBeenCalledExactlyOnceWith('proposal-1')
-    expect(wrapper.text()).toContain('草稿审核 · #77')
+    expect(wrapper.text()).toContain('方案草稿 · #77')
+    expect(wrapper.text()).toContain('澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。')
+    expect(wrapper.text()).toContain('近 7 天活跃至少 2 天')
     expect(wrapper.text()).toContain('请人工检查计划时间')
     expect(api.confirmDraft).not.toHaveBeenCalled()
     const confirmation = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
-    await wrapper.findAll('button').find(button => button.text() === '确认创建 Campaign')!.trigger('click'); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '提交审批')!.trigger('click'); await flushPromises()
     expect(api.confirmDraft).not.toHaveBeenCalled()
     confirmation.mockResolvedValue('confirm' as MessageBoxData)
-    await wrapper.findAll('button').find(button => button.text() === '确认创建 Campaign')!.trigger('click'); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '提交审批')!.trigger('click'); await flushPromises()
     expect(api.confirmDraft).toHaveBeenCalledExactlyOnceWith(77)
-    expect(wrapper.text()).toContain('查看 Campaign #99')
+    expect(wrapper.text()).toContain('查看待审批活动 #99')
   })
 })

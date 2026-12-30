@@ -38,6 +38,7 @@ public class AgentMetricService {
     private static final Comparator<String> BUCKET_ORDER = Comparator.nullsLast(String::compareTo);
     private static final String NO_DIMENSION = "";
     private final NamedParameterJdbcTemplate jdbc;
+    private final com.pulseflow.boot.web.CampaignAccess access;
 
     /**
      * 校验指标、时间窗口、过滤条件与单一维度，合并触达、点击及归因事实后返回限量聚合行和警告。
@@ -219,6 +220,9 @@ public class AgentMetricService {
      */
     private String filterSql(String campaign, String channel, FilterSpec filters) {
         StringBuilder sql = new StringBuilder();
+        if (access.ownerFilter() != null) {
+            sql.append(" AND ").append(campaign).append(" IN (SELECT id FROM campaign WHERE created_by=:owner)");
+        }
         if (!filters.campaignIds().isEmpty()) sql.append(" AND ").append(campaign).append(" IN (:campaignIds)");
         if (!filters.channels().isEmpty()) sql.append(" AND ").append(channel).append(" IN (:channels)");
         return sql.toString();
@@ -230,6 +234,7 @@ public class AgentMetricService {
     private MapSqlParameterSource parameters(TimeRange range, FilterSpec filters) {
         validateRange(range);
         return new MapSqlParameterSource()
+                .addValue("owner", access.ownerFilter())
                 .addValue("fromTime", LocalDateTime.ofInstant(range.fromInclusive().toInstant(), BUSINESS_ZONE))
                 .addValue("toTime", LocalDateTime.ofInstant(range.toExclusive().toInstant(), BUSINESS_ZONE))
                 .addValue("campaignIds", filters.campaignIds())

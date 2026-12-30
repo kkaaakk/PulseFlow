@@ -53,6 +53,7 @@
         FROM campaign c
         LEFT JOIN campaign_rule r ON r.campaign_id = c.id AND r.enabled = 1
         WHERE c.status = 'ACTIVE' AND c.trigger_type = 'EVENT'
+          AND c.source_draft_id IS NULL AND c.approval_status IS NULL
           AND FIND_IN_SET(#{eventType,jdbcType=VARCHAR}, c.event_types) &gt; 0
         ORDER BY c.id, r.priority, r.id
     </select>

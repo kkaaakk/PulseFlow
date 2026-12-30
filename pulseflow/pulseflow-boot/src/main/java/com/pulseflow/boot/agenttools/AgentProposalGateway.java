@@ -28,6 +28,7 @@ import java.util.List;
 @RequestMapping("/api/investigations")
 public class AgentProposalGateway {
     private final AgentInvestigationOwnership ownership;
+    private final AgentReadScope scopes;
     private final String agentUrl;
     private final String internalToken;
     private final RestClient client;
@@ -38,10 +39,11 @@ public class AgentProposalGateway {
     /**
      * 保存调查归属服务与内部调用凭据，创建五秒连接、两分钟读取超时的 Agent HTTP 客户端。
      */
-    public AgentProposalGateway(AgentInvestigationOwnership ownership, RestClient.Builder builder,
+    public AgentProposalGateway(AgentInvestigationOwnership ownership, AgentReadScope scopes, RestClient.Builder builder,
             @Value("${pulseflow.agent.service-url:}") String agentUrl,
             @Value("${pulseflow.agent.internal-token:}") String internalToken) {
         this.ownership = ownership;
+        this.scopes = scopes;
         this.agentUrl = agentUrl;
         this.internalToken = internalToken;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
@@ -189,7 +191,10 @@ public class AgentProposalGateway {
         try {
             var request = client.method(org.springframework.http.HttpMethod.valueOf(method)).uri(url(path))
                     .header("X-PulseFlow-Agent-Token", internalToken).contentType(MediaType.APPLICATION_JSON);
-            if (payload != null) request.body(payload);
+            if (payload != null) {
+                if (!path.endsWith("/cancel")) request.header(AgentReadScope.HEADER, scopes.issue(StpUtil.getLoginIdAsLong()));
+                request.body(payload);
+            }
             JsonNode result = request.retrieve().body(JsonNode.class);
             if (result == null) throw new IllegalStateException();
             return result;

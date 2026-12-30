@@ -16,17 +16,24 @@ export interface Hypothesis {
   id: string; statement: string; status: string; reason: string | null
   supporting_evidence_ids: string[]; contradicting_evidence_ids: string[]; scope_version: number
 }
-export interface PromotionFact { type: string; discount?: number; description?: string }
+export interface PromotionFact { type: string; threshold?: number; discount?: number; description?: string }
+export interface AudienceCondition { field: string; operator: string; value: unknown; valueType?: string }
 export interface CampaignDsl {
+  schemaVersion?: number
   campaignName: string; objective: string; channel: string
-  audience: { logic: string; conditions: { field: string; operator: string; value: unknown }[] }
+  audience: { logic: string; conditions: AudienceCondition[] }
+  messageContent?: string | null
   schedule: { type: string; sendAt?: string; timezone?: string }
   frequencyCap: { maxTimes: number; windowHours: number }
   promotionFacts: PromotionFact[]
 }
+export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | null
 export interface CampaignDraft {
-  draftId: number; status: string; dsl: CampaignDsl
-  errors: string[]; warnings: string[]; estimatedAudienceCount: number | null; dataVersion: string | null
+  draftId: number; rootId?: number | null; revision?: number; status: string; dsl: CampaignDsl
+  errors: string[]; warnings: string[]; estimatedAudienceCount: number | null
+  dataVersion: string | null; previewAt?: string | null
+  approvalStatus?: ApprovalStatus; campaignId?: number | null; campaignStatus?: string | null
+  reviewReason?: string | null; current?: boolean; own?: boolean; expiresAt?: string | null
 }
 export interface Investigation {
   id: string; goal: string; status: string; scope: string | null; scope_version: number
@@ -38,6 +45,7 @@ export interface Investigation {
     status: 'GENERATED' | 'DRAFT_CREATED' | 'SUPERSEDED' | 'CANCELLED'; draftId: number | null
     proposal: {
       campaignName: string; objective: string; rationale: string; targetAudience: CampaignDsl['audience']
+      messageContent?: string | null
       channel: string; schedule: CampaignDsl['schedule']; frequencyCap: CampaignDsl['frequencyCap']
       promotionFacts: PromotionFact[]; supportingEvidenceIds: string[]
     }

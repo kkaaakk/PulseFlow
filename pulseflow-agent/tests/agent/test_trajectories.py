@@ -15,7 +15,7 @@ from pulseflow_agent.agent.growth_investigator import GrowthInvestigator
 from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
 from pulseflow_agent.config import AgentSettings
 from pulseflow_agent.domain.investigation import ToolObservation
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail
+from pulseflow_agent.security.pii_guardrail import PiiGuardrail
 
 CURRENT = {
     "fromInclusive": "2026-09-01T00:00:00+08:00",
@@ -60,7 +60,8 @@ class EvidenceResponsiveModel:
     async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert {tool.name for tool in info.function_tools} == {
             "query_metric", "compare_metric", "breakdown_metric",
-            "get_campaign_performance", "get_attribution_breakdown", "preview_audience",
+            "lookup_campaign", "get_campaign_performance", "get_attribution_breakdown",
+            "preview_audience",
             "propose_hypothesis", "update_hypothesis", "list_hypotheses", "update_scope",
         }
         returns = tool_returns(messages)
@@ -167,7 +168,7 @@ async def test_same_question_uses_different_tool_paths(scenario: str) -> None:
     requests: list[str] = []
     async with httpx.AsyncClient(transport=java_handler(scenario, requests)) as client:
         investigator = GrowthInvestigator(
-            settings, AzurePiiGuardrail(settings, client), PulseFlowApiClient(settings, client),
+            settings, PiiGuardrail(), PulseFlowApiClient(settings, client),
             model=FunctionModel(EvidenceResponsiveModel().__call__),
         )
         result = await investigator.run(QUESTION)

@@ -1,0 +1,35 @@
+import { expect, test } from '@playwright/test'
+
+test('运营在活动工作台查看方案草稿、修改生成新版本，且看不到审批按钮', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.goto('/login')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await page.getByRole('link', { name: 'Campaigns' }).click()
+  await expect(page.getByRole('heading', { name: 'Campaigns' })).toBeVisible()
+  await page.getByText('我的方案草稿').click()
+  await expect(page.getByText('待审批').first()).toBeVisible()
+  await expect(page.getByText('澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。').first()).toBeVisible()
+  await expect(page.getByRole('button', { name: '批准' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '驳回' })).toHaveCount(0)
+  await page.getByRole('button', { name: '修改方案' }).first().click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.locator('#draft-name').fill('澄露护肤定时召回（修订）')
+  await page.getByRole('button', { name: '保存为新版本' }).click()
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await expect(page.getByText('已生成新版本', { exact: false })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('待审批活动详情展示审批信息与统一指标，运营无批准入口', async ({ page }) => {
+  await page.goto('/login')
+  await page.getByRole('button', { name: '进入控制台' }).click()
+  await page.goto('/campaigns/2003')
+  await expect(page.getByText('活动设置')).toBeVisible()
+  await expect(page.getByText('审批信息')).toBeVisible()
+  await expect(page.getByText('待审批').first()).toBeVisible()
+  await expect(page.getByText('尚未授权执行', { exact: false })).toBeVisible()
+  await expect(page.getByText('发送成功率').first()).toBeVisible()
+  await expect(page.getByText('点击后归因转化率').first()).toBeVisible()
+  await expect(page.getByRole('button', { name: '批准并激活' })).toHaveCount(0)
+})

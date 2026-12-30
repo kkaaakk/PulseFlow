@@ -18,6 +18,7 @@ import static org.mockito.Mockito.when;
 class WebQueryControllerTest {
 
     @Mock private WebQueryService queryService;
+    @Mock private CampaignAccess access;
     @InjectMocks private WebQueryController controller;
 
     /**
@@ -43,13 +44,14 @@ class WebQueryControllerTest {
     void campaignListPassesPaginationAndFiltersToTheQueryService() {
         WebDtos.PageResponse<WebDtos.CampaignListItem> page =
                 new WebDtos.PageResponse<>(List.of(), 2, 20, 0, 0);
-        when(queryService.listCampaigns(2, 20, "recall", "ACTIVE", 1024L, null, null))
+        when(access.ownerFilter()).thenReturn(1024L);
+        when(queryService.listCampaigns(2, 20, "recall", "ACTIVE", 1024L, null, null, 1024L))
                 .thenReturn(page);
 
         ApiResponse<WebDtos.PageResponse<WebDtos.CampaignListItem>> response = controller.campaigns(
                 2, 20, "recall", "ACTIVE", 1024L, null, null);
 
         assertThat(response.getData().page()).isEqualTo(2);
-        verify(queryService).listCampaigns(2, 20, "recall", "ACTIVE", 1024L, null, null);
+        verify(queryService).listCampaigns(2, 20, "recall", "ACTIVE", 1024L, null, null, 1024L);
     }
 }

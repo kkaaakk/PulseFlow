@@ -80,8 +80,12 @@ public final class WebDtos {
             String channel,
             long audience,
             long sent,
+            long delivered,
             long clicked,
             long converted,
+            BigDecimal deliveryRate,
+            BigDecimal clickRate,
+            BigDecimal conversionRate,
             LocalDateTime createdAt,
             Long createdBy
     ) {
@@ -105,7 +109,15 @@ public final class WebDtos {
             LocalDateTime lastTriggerAt,
             LocalDateTime createdAt,
             LocalDateTime updatedAt,
-            Long createdBy
+            Long createdBy,
+            Long sourceDraftId,
+            Integer businessVersion,
+            String approvalStatus,
+            Integer approvedVersion,
+            Long reviewedBy,
+            LocalDateTime reviewedAt,
+            String reviewReason,
+            String messageTemplate
     ) {
     }
 
@@ -120,8 +132,9 @@ public final class WebDtos {
     }
 
     public record AudienceView(
-            long estimatedCount,
+            Long estimatedCount,
             String dataVersion,
+            LocalDateTime previewAt,
             String calculationMode,
             List<String> warnings
     ) {
@@ -145,7 +158,8 @@ public final class WebDtos {
     }
 
     public record AttributionSummary(
-            long attributedConversions,
+            long convertedUsers,
+            long attributionRecords,
             String model,
             Integer windowHours
     ) {
@@ -174,6 +188,10 @@ public final class WebDtos {
             long clickedCount,
             long convertedCount,
             long unsubscribeCount,
+            long attributedRecordCount,
+            Long estimatedAudienceCount,
+            LocalDateTime previewAt,
+            String approvalStatus,
             BigDecimal deliveryRate,
             BigDecimal clickRate,
             BigDecimal conversionRate,

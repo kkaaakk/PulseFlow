@@ -6,11 +6,13 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from pulseflow_agent.domain.campaign_proposal import CampaignProposal
 from pulseflow_agent.domain.contracts import CampaignPerformanceArgs, ToolMetadata
 from pulseflow_agent.domain.investigation import Diagnosis, InvestigationWorkspace
+from pulseflow_agent.workspace.models import proposal as proposal_table
 from pulseflow_agent.workspace.repository import SqlAlchemyInvestigationRepository
 
 
@@ -31,6 +33,30 @@ async def test_agent_schema_migrates_and_persists_on_mysql(
     try:
         repo = SqlAlchemyInvestigationRepository(engine)
         await repo.check_ready()
+        # A single model response may issue parallel Java queries for the same investigation.
+        parallel = await repo.create("parallel aggregate metrics")
+        shared = InvestigationWorkspace(goal=parallel.goal, id=parallel.id, repository=repo)
+        items = await asyncio.gather(
+            *(
+                shared.add_evidence(
+                    "get_campaign_performance",
+                    ToolMetadata.model_validate(
+                        {
+                            "queryId": str(uuid4()),
+                            "generatedAt": "2026-09-25T00:00:00Z",
+                            "source": "campaign-summary",
+                            "warnings": [],
+                            "dataVersion": None,
+                        }
+                    ),
+                    f"CAMPAIGN={i} sent=10",
+                    CampaignPerformanceArgs(campaign_id=i),
+                )
+                for i in range(1, 9)
+            )
+        )
+        saved = await repo.load(parallel.id)
+        assert {e.id for e in saved.evidence} == {e.id for e in items}
         created = await repo.create("MySQL schema smoke test")
         workspace = InvestigationWorkspace(goal=created.goal, id=created.id, repository=repo)
         await workspace.add_message("USER", created.goal)
@@ -90,8 +116,17 @@ async def test_agent_schema_migrates_and_persists_on_mysql(
             }
         )
         record = await workspace.add_proposal(proposal, 1024)
+        legacy = proposal.model_dump(mode="json")
+        legacy["target_audience"]["logic"] = "OR"
+        async with engine.begin() as connection:
+            await connection.execute(
+                update(proposal_table)
+                .where(proposal_table.c.id == record.id)
+                .values(proposal_json=legacy)
+            )
         loaded = await repo.load(created.id)
         assert loaded.id == created.id
+        assert loaded.proposals[0].proposal.target_audience.logic == "OR"
         assert loaded.status == "COMPLETED"
         assert loaded.evidence[0].query == {"campaignId": 9}
         assert loaded.hypotheses[0].status == "SUPPORTED"

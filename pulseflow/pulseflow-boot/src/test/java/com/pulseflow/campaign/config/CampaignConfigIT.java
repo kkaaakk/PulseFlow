@@ -779,7 +779,8 @@ class CampaignConfigIT {
     @MapperScan(basePackageClasses = CampaignMapper.class, annotationClass = Mapper.class)
     @Import({MybatisPlusAutoConfiguration.class, MyMetaObjectHandler.class, CampaignConfigService.class,
             CampaignConfigCache.class, CampaignConfigMetrics.class, CampaignConfigWriter.class,
-            DecisionEngine.class, ProfileService.class, UserPreferenceService.class, DeliveryService.class, DelayedTaskManager.class})
+            DecisionEngine.class, ProfileService.class, UserPreferenceService.class, DeliveryService.class,
+            com.pulseflow.campaign.delivery.DeliveryEligibility.class, DelayedTaskManager.class})
     static class InstanceConfig {}
 
     private record Instance(AnnotationConfigApplicationContext context) implements AutoCloseable {

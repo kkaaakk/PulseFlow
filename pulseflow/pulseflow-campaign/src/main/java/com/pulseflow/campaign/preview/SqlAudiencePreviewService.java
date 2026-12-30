@@ -41,23 +41,29 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
 
         try {
             List<Long> candidates = enabledCandidateIds();
+            if (candidates.size() == CANDIDATE_LIMIT) {
+                return result.warnings(List.of("preview limited to 50000 enabled accounts")).build();
+            }
             List<Long> matched = match(dsl, candidates);
-            List<String> warnings = candidates.size() == CANDIDATE_LIMIT
-                    ? List.of("preview limited to 50000 enabled accounts") : List.of();
+            if (!now.toLocalDate().equals(LocalDateTime.now().toLocalDate())) {
+                throw new WindowMetricsUnavailableException();
+            }
             return result.estimatedCount((long) matched.size())
                     .dataVersion("window-" + now.format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")))
-                    .warnings(warnings).build();
+                    .warnings(List.of()).build();
         } catch (WindowMetricsUnavailableException e) {
             return result.warnings(List.of("preview failed: " + e.getMessage())).build();
         } catch (RuntimeException e) {
-            log.warn("Audience preview failed", e);
-            return result.warnings(List.of("preview failed: " + e.getMessage())).build();
+            log.warn("Audience preview failed: {}", e.getClass().getSimpleName());
+            return result.warnings(List.of("preview failed: query unavailable")).build();
         }
     }
 
     @Override
     public List<Long> previewUserIds(CampaignDsl dsl, int limit) {
-        List<Long> matched = match(dsl, enabledCandidateIds());
+        List<Long> candidates = enabledCandidateIds();
+        if (candidates.size() == CANDIDATE_LIMIT) throw new WindowMetricsUnavailableException();
+        List<Long> matched = match(dsl, candidates);
         return matched.size() <= limit ? matched : List.of();
     }
 
@@ -73,7 +79,7 @@ public class SqlAudiencePreviewService implements AudiencePreviewService {
     public List<Long> match(CampaignDsl dsl, List<Long> candidates) {
         if (dsl == null || dsl.getAudience() == null || dsl.getAudience().getConditions() == null
                 || dsl.getAudience().getConditions().isEmpty()) {
-            return List.of();
+            throw new IllegalArgumentException("missing audience conditions");
         }
         if (!"AND".equals(dsl.getAudience().getLogic()) || dsl.getAudience().getConditions().stream()
                 .anyMatch(condition -> !fieldRegistry.isEnabled(condition.getField()))) {

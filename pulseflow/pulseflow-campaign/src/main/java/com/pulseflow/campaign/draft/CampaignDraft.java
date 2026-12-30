@@ -27,6 +27,12 @@ public class CampaignDraft {
 
     private String requestId;
 
+    private Long rootId;
+
+    private Integer revision;
+
+    private LocalDateTime previewAt;
+
     private String investigationId;
 
     private Long operatorId;

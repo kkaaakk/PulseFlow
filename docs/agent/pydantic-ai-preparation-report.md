@@ -8,7 +8,7 @@ Branch: `codex/pydantic-agent-preparation`
 - Java LLM Provider：`AiModelClient`、`AiRequest`、`AiResponse`、`OpenAiCompatibleClient`、`FakeAiModelClient`。
 - Prompt Runtime：`com.pulseflow.ai.prompt` 与四份 prompt 资源；模型文本 JSON 解析器 `AiOutputParser`。
 - 一次调用型 AI Service：`CampaignIntentService`、`AudienceInsightService`、`CampaignContentService`、`CampaignReviewService`；旧 AI Review 状态机、API、重试与审计 Mapper。
-- Java AI 配置与观测：`AiFeatureProperties`、`AiAutoConfiguration`、`AiAuditService`、`AiMetrics`、Azure PII SDK 与 Client、旧 Provider/PII 环境变量。
+- Java AI 配置与观测：`AiFeatureProperties`、`AiAutoConfiguration`、`AiAuditService`、`AiMetrics`、旧 Provider/PII 环境变量。
 - 前端旧 Copilot 页面、路由、侧边栏入口、AI Review 展示、专属 API/types/demo 数据和 E2E 流程。
 - 旧自然语言解析 API 评测、dataset、CI 静态校验，以及仅覆盖 LLM/Prompt/Parser/Review 输出的测试。
 - 完整的 `pulseflow-ai` Maven 模块；Boot/Job 对它的依赖。

@@ -10,7 +10,7 @@ test('登录 → Campaign Detail → User 360', async ({ page }) => {
   await page.getByRole('link', { name: 'Campaigns' }).click()
   await page.getByText('高活跃未购买用户召回').first().click()
   await expect(page).toHaveURL(/campaigns\/2001/)
-  await expect(page.getByText('Campaign 设置')).toBeVisible()
+  await expect(page.getByText('活动设置')).toBeVisible()
   await expect(page.getByText('近 30 天支付订单为 0', { exact: false })).toBeVisible()
   await page.getByRole('link', { name: 'Users' }).click()
   await page.getByText('演示用户 A').click()

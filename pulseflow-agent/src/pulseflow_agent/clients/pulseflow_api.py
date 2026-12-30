@@ -1,5 +1,6 @@
 """Typed read-only Java business client for investigation tools."""
 
+from contextvars import ContextVar
 from time import monotonic
 from typing import TypeVar
 
@@ -13,6 +14,8 @@ from pulseflow_agent.domain.contracts import (
     AttributionResponse,
     AudienceResponse,
     BreakdownMetricArgs,
+    CampaignLookupArgs,
+    CampaignLookupResponse,
     CompareMetricArgs,
     CompareResponse,
     PerformanceResponse,
@@ -27,6 +30,10 @@ from pulseflow_agent.security.pii_guardrail import PiiBlockedError
 
 ResponseT = TypeVar("ResponseT", bound=WireModel)
 _PREFIX = "/internal/v1/agent-tools"
+READ_SCOPE_HEADER = "X-PulseFlow-Read-Scope"
+# Set by FastAPI after service authentication. asyncio inherits this per-task,
+# so a background investigation cannot borrow another request's authority.
+read_scope: ContextVar[str | None] = ContextVar("read_scope", default=None)
 
 
 class ToolClientError(Exception):
@@ -78,14 +85,21 @@ class PulseFlowApiClient:
                 self._metrics.java_call(True)
             raise ToolClientError("java_tool_unavailable")
         headers = {"X-PulseFlow-Agent-Token": self._token.get_secret_value()}
+        if scope := read_scope.get():
+            headers[READ_SCOPE_HEADER] = scope
         TraceContextTextMapPropagator().inject(headers)
         try:
             response = await self._client.request(
                 method,
                 self._base_url + _PREFIX + path,
                 headers=headers,
+                params=(
+                    payload.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    if method == "GET" and payload is not None else None
+                ),
                 json=(
-                    payload.model_dump(mode="json", by_alias=True) if payload is not None else None
+                    payload.model_dump(mode="json", by_alias=True)
+                    if method == "POST" and payload is not None else None
                 ),
                 timeout=10.0,
             )
@@ -94,6 +108,8 @@ class PulseFlowApiClient:
         if 400 <= response.status_code < 500:
             if self._metrics:
                 self._metrics.java_call(True)
+            if response.status_code in (401, 403):
+                raise ToolClientError("java_tool_unauthorized")
             raise ToolClientError("java_tool_rejected_arguments")
         if response.status_code != 200:
             raise self._unavailable()
@@ -116,6 +132,7 @@ class PulseFlowApiClient:
         response = await self._request("POST", "/metrics/query", QueryResponse, args)
         if (
             response.metric != args.metric
+            or response.time_range != args.time_range
             or response.dimensions != args.dimensions
             or len(response.rows) > args.row_limit
         ):
@@ -129,6 +146,8 @@ class PulseFlowApiClient:
         response = await self._request("POST", "/metrics/compare", CompareResponse, args)
         if (
             response.metric != args.metric
+            or response.current_period != args.current_period
+            or response.baseline_period != args.baseline_period
             or response.dimensions != args.dimensions
             or len(response.rows) > args.row_limit
         ):
@@ -142,6 +161,7 @@ class PulseFlowApiClient:
         response = await self._request("POST", "/metrics/breakdown", QueryResponse, args)
         if (
             response.metric != args.metric
+            or response.time_range != args.time_range
             or response.dimensions != [args.dimension]
             or len(response.rows) > args.row_limit
         ):
@@ -150,7 +170,24 @@ class PulseFlowApiClient:
             raise ToolClientError("invalid_java_tool_response")
         return response
 
-    # 仅接受正数 campaign_id，读取预计算绩效并确认响应属于同一 Campaign。
+    async def lookup_campaign(self, args: CampaignLookupArgs) -> CampaignLookupResponse:
+        response = await self._request("GET", "/campaigns/lookup", CampaignLookupResponse, args)
+        if (
+            response.metadata.source != "campaign-lookup"
+            or any(
+                (item.campaign_id is None and item.draft_id is None)
+                or (args.campaign_id is not None and item.campaign_id != args.campaign_id)
+                or (args.draft_id is not None and item.draft_id != args.draft_id)
+                or (args.name is not None and item.name != args.name)
+                for item in response.candidates
+            )
+        ):
+            if self._metrics:
+                self._metrics.java_contract_error()
+            raise ToolClientError("invalid_java_tool_response")
+        return response
+
+    # 仅接受正数 campaign_id，读取累计绩效并确认响应属于同一 Campaign。
     async def get_campaign_performance(self, campaign_id: int) -> PerformanceResponse:
         if campaign_id <= 0:
             raise ToolClientError("java_tool_rejected_arguments")
@@ -166,7 +203,11 @@ class PulseFlowApiClient:
     # 请求归因汇总并核对维度与行数上限，不允许响应扩大查询范围。
     async def get_attribution_breakdown(self, args: AttributionArgs) -> AttributionResponse:
         response = await self._request("POST", "/attribution/breakdown", AttributionResponse, args)
-        if response.dimension != args.dimension or len(response.rows) > args.row_limit:
+        if (
+            response.time_range != args.time_range
+            or response.dimension != args.dimension
+            or len(response.rows) > args.row_limit
+        ):
             if self._metrics:
                 self._metrics.java_contract_error()
             raise ToolClientError("invalid_java_tool_response")

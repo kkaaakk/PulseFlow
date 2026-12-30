@@ -42,7 +42,10 @@ class AgentMetricQueryIT {
         DriverManagerDataSource dataSource = new DriverManagerDataSource(
                 MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword());
         jdbc = new JdbcTemplate(dataSource);
-        service = new AgentMetricService(new NamedParameterJdbcTemplate(dataSource));
+        com.pulseflow.boot.web.CampaignAccess access = org.mockito.Mockito.mock(com.pulseflow.boot.web.CampaignAccess.class);
+        // Unrestricted supervisor read; a plain mock would otherwise default to a numeric owner filter.
+        org.mockito.Mockito.when(access.ownerFilter()).thenReturn(null);
+        service = new AgentMetricService(new NamedParameterJdbcTemplate(dataSource), access);
         jdbc.execute("INSERT INTO delivery_task (id,campaign_id,user_id,dedup_key,channel) VALUES "
                 + "(101,9,1001,'agent-test-101','PUSH'),"
                 + "(102,9,1002,'agent-test-102','PUSH'),"

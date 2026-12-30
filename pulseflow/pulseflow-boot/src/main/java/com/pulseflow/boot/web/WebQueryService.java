@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.pulseflow.campaign.exception.CampaignForbiddenException;
+import com.pulseflow.campaign.draft.CampaignDraft;
 import com.pulseflow.campaign.analytics.PerformanceSummaryCalculator;
 import com.pulseflow.campaign.analytics.CampaignPerformanceSummary;
 import com.pulseflow.campaign.exception.CampaignResourceNotFoundException;
@@ -80,28 +81,31 @@ public class WebQueryService {
      */
     public WebDtos.DashboardSummary dashboardSummary() {
         LocalDateTime start = LocalDate.now().atStartOfDay();
-        long todayEvents = count("SELECT COUNT(*) FROM user_event WHERE effective_event_time >= ?", start);
+        LocalDateTime end = start.plusDays(1);
+        long todayEvents = count("SELECT COUNT(*) FROM user_event WHERE effective_event_time >= ? AND effective_event_time < ?", start, end);
         long activeUsers = count("SELECT COUNT(DISTINCT user_id) FROM user_event "
                 + "WHERE effective_event_time >= ? AND effective_event_time < ? "
-                + "AND event_type IN ('CONTENT_VIEW','ADD_CART')", start, start.plusDays(1));
+                + "AND event_type IN ('CONTENT_VIEW','ADD_CART')", start, end);
         long runningCampaigns = campaignMapper.selectCount(
                 new LambdaQueryWrapper<Campaign>().eq(Campaign::getStatus, "ACTIVE"));
-        long todayDeliveries = count(
-                "SELECT COUNT(*) FROM delivery_task WHERE status = 'SENT' AND sent_at >= ?", start);
-        long delivered = count(
-                "SELECT COUNT(*) FROM delivery_task WHERE status = 'SENT' AND sent_at >= ?", start);
-        long todayClicks = count("SELECT COUNT(*)" + ClickEventMapper.VALID_FROM
-                + "WHERE" + ClickEventMapper.VALID_WHERE + "AND c.click_time >= ?", start);
-        long todayConversions = count("SELECT COUNT(*)" + AttributionRecordMapper.VALID_FROM
-                + "WHERE" + ClickEventMapper.VALID_WHERE + "AND a.credited_at >= ?", start);
-        long todayAttributions = todayConversions;
+        long todayAttempts = count("SELECT COUNT(*) FROM delivery_task "
+                + "WHERE first_send_attempt_at >= ? AND first_send_attempt_at < ?", start, end);
+        long todayDelivered = count("SELECT COUNT(*) FROM delivery_task "
+                + "WHERE status = 'SENT' AND sent_at IS NOT NULL "
+                + "AND first_send_attempt_at >= ? AND first_send_attempt_at < ?", start, end);
+        long todayClicks = count("SELECT COUNT(DISTINCT c.user_id)" + ClickEventMapper.VALID_FROM
+                + "WHERE" + ClickEventMapper.VALID_WHERE + "AND c.click_time >= ? AND c.click_time < ?", start, end);
+        long todayConversions = count("SELECT COUNT(DISTINCT a.user_id)" + AttributionRecordMapper.VALID_FROM
+                + "WHERE" + ClickEventMapper.VALID_WHERE + "AND a.credited_at >= ? AND a.credited_at < ?", start, end);
+        long todayAttributions = count("SELECT COUNT(*)" + AttributionRecordMapper.VALID_FROM
+                + "WHERE" + ClickEventMapper.VALID_WHERE + "AND a.credited_at >= ? AND a.credited_at < ?", start, end);
 
         return new WebDtos.DashboardSummary(
                 todayEvents,
                 activeUsers,
                 runningCampaigns,
-                todayDeliveries,
-                ratio(delivered, todayDeliveries),
+                todayDelivered,
+                PerformanceSummaryCalculator.rate(todayDelivered, todayAttempts),
                 todayClicks,
                 todayConversions,
                 todayAttributions);
@@ -121,8 +125,9 @@ public class WebQueryService {
                 hourStart,
                 24);
         List<WebDtos.TrendPoint> deliveries = dailyTrend(
-                "SELECT DATE_FORMAT(sent_at, '%Y-%m-%d') AS bucket, COUNT(*) AS value "
-                        + "FROM delivery_task WHERE status = 'SENT' AND sent_at >= ? GROUP BY bucket ORDER BY bucket",
+                "SELECT DATE_FORMAT(first_send_attempt_at, '%Y-%m-%d') AS bucket, COUNT(*) AS value "
+                        + "FROM delivery_task WHERE status = 'SENT' AND sent_at IS NOT NULL "
+                        + "AND first_send_attempt_at >= ? GROUP BY bucket ORDER BY bucket",
                 dayStart.atStartOfDay(),
                 safeDays);
         List<WebDtos.TrendPoint> conversions = dailyTrend(
@@ -139,7 +144,7 @@ public class WebQueryService {
      */
     public WebDtos.PageResponse<WebDtos.CampaignListItem> listCampaigns(
             int page, int pageSize, String keyword, String status,
-            Long createdBy, String startTime, String endTime) {
+            Long createdBy, String startTime, String endTime, Long ownerFilter) {
         int safePage = safePage(page);
         int safeSize = safePageSize(pageSize);
         LocalDateTime from = parseDateTime(startTime);
@@ -149,6 +154,7 @@ public class WebQueryService {
                 new LambdaQueryWrapper<Campaign>()
                         .like(hasText(keyword), Campaign::getName, trim(keyword))
                         .eq(hasText(status), Campaign::getStatus, trim(status))
+                        .eq(ownerFilter != null, Campaign::getCreatedBy, ownerFilter)
                         .eq(createdBy != null, Campaign::getCreatedBy, createdBy)
                         .ge(from != null, Campaign::getCreatedAt, from)
                         .le(to != null, Campaign::getCreatedAt, to)
@@ -160,7 +166,9 @@ public class WebQueryService {
                     return new WebDtos.CampaignListItem(
                             campaign.getId(), campaign.getName(), campaign.getStatus(),
                             campaign.getTriggerType(), campaign.getChannel(), p.audience(),
-                            p.sent(), p.clicked(), p.converted(), campaign.getCreatedAt(), campaign.getCreatedBy());
+                            p.sent(), p.delivered(), p.clicked(), p.converted(),
+                            p.deliveryRate(), p.clickRate(), p.conversionRate(),
+                            campaign.getCreatedAt(), campaign.getCreatedBy());
                 })
                 .toList();
         return page(items, result.getTotal(), safePage, safeSize);
@@ -169,8 +177,8 @@ public class WebQueryService {
     /**
      * 加载 Campaign、按优先级排列的规则和绩效摘要，组合人群与归因展示信息；当前实现不使用 operatorId 过滤。
      */
-    public WebDtos.CampaignDetail campaignDetail(Long campaignId, Long operatorId) {
-        Campaign campaign = findCampaign(campaignId);
+    public WebDtos.CampaignDetail campaignDetail(Long campaignId, Long ownerFilter) {
+        Campaign campaign = findCampaignScoped(campaignId, ownerFilter);
         List<WebDtos.RuleView> rules = campaignRuleMapper.selectList(
                         new LambdaQueryWrapper<CampaignRule>()
                                 .eq(CampaignRule::getCampaignId, campaignId)
@@ -179,11 +187,16 @@ public class WebQueryService {
                 .map(this::toRuleView)
                 .toList();
         PerformanceNumbers p = performanceNumbers(campaignId);
+        CampaignDraft source = draftSource(campaign);
         WebDtos.AudienceView audience = new WebDtos.AudienceView(
-                p.audience(), null, "AUTHORITATIVE", List.of());
+                source == null ? null : source.getEstimatedAudienceCount(),
+                source == null ? null : source.getProfileDataVersion(),
+                source == null ? null : source.getPreviewAt(),
+                source == null || source.getEstimatedAudienceCount() == null ? "UNKNOWN" : "ESTIMATE",
+                List.of());
         WebDtos.DeliverySummary deliverySummary = p.toDeliverySummary();
         WebDtos.AttributionSummary attributionSummary = new WebDtos.AttributionSummary(
-                p.converted(), "CLICK_LAST_TOUCH", 24);
+                p.converted(), p.attributedRecords(), "CLICK_LAST_TOUCH", 24);
         return new WebDtos.CampaignDetail(
                 toCampaignView(campaign), rules, audience, deliverySummary, attributionSummary);
     }
@@ -191,16 +204,16 @@ public class WebQueryService {
     /**
      * 先确认 Campaign 存在，再将预计算或降级统计转换为绩效视图。
      */
-    public WebDtos.PerformanceView campaignPerformance(Long campaignId) {
-        findCampaign(campaignId);
-        return performanceNumbers(campaignId).toView(campaignId);
+    public WebDtos.PerformanceView campaignPerformance(Long campaignId, Long ownerFilter) {
+        Campaign campaign = findCampaignScoped(campaignId, ownerFilter);
+        return performanceNumbers(campaignId).toView(campaign, draftSource(campaign));
     }
 
     /**
      * 查询指定 Campaign 一至三十天内成功发送的日计数；缺失日期或统计查询失败时相应时间桶为零。
      */
-    public List<WebDtos.TrendPoint> campaignDeliveryTrend(Long campaignId, int days) {
-        findCampaign(campaignId);
+    public List<WebDtos.TrendPoint> campaignDeliveryTrend(Long campaignId, Long ownerFilter, int days) {
+        findCampaignScoped(campaignId, ownerFilter);
         int safeDays = Math.min(Math.max(days, 1), 30);
         LocalDate start = LocalDate.now().minusDays(safeDays - 1L);
         Map<String, Long> values;
@@ -229,8 +242,8 @@ public class WebQueryService {
      * 确认 Campaign 存在后复用触达分页查询，将结果限制在该 Campaign 下。
      */
     public WebDtos.PageResponse<WebDtos.DeliveryListItem> campaignDeliveries(
-            Long campaignId, int page, int pageSize, String userId, String channel, String status) {
-        findCampaign(campaignId);
+            Long campaignId, Long ownerFilter, int page, int pageSize, String userId, String channel, String status) {
+        findCampaignScoped(campaignId, ownerFilter);
         return listDeliveries(campaignId, page, pageSize, userId, channel, status, null, null);
     }
 
@@ -238,8 +251,8 @@ public class WebQueryService {
      * 确认 Campaign 存在后复用归因分页查询。
      */
     public WebDtos.PageResponse<WebDtos.AttributionView> campaignAttributions(
-            Long campaignId, int page, int pageSize) {
-        findCampaign(campaignId);
+            Long campaignId, Long ownerFilter, int page, int pageSize) {
+        findCampaignScoped(campaignId, ownerFilter);
         return listAttributions(campaignId, page, pageSize, null, null, null);
     }
 
@@ -448,7 +461,10 @@ public class WebQueryService {
                 campaign.getCronExpression(), campaign.getDelaySeconds(), campaign.getUserDailyLimit(),
                 campaign.getCampaignWeeklyLimit(), campaign.getStartTime(), campaign.getEndTime(),
                 campaign.getNextTriggerAt(), campaign.getLastTriggerAt(), campaign.getCreatedAt(),
-                campaign.getUpdatedAt(), campaign.getCreatedBy());
+                campaign.getUpdatedAt(), campaign.getCreatedBy(), campaign.getSourceDraftId(),
+                campaign.getBusinessVersion(), campaign.getApprovalStatus(), campaign.getApprovedVersion(),
+                campaign.getReviewedBy(), campaign.getReviewedAt(), campaign.getReviewReason(),
+                campaign.getMessageTemplate());
     }
 
     /**
@@ -550,23 +566,31 @@ public class WebQueryService {
      */
     private PerformanceNumbers performanceNumbers(Long campaignId) {
         CampaignPerformanceSummary s = performanceCalculator.readCurrent(campaignId);
-        return new PerformanceNumbers(s.getTargetAudienceCount(), s.getSentCount(), s.getDeliveredCount(),
-                s.getClickedCount(), s.getConvertedCount(), s.getUnsubscribeCount(), s.getDeliveryRate(),
-                s.getClickRate(), s.getConversionRate(), s.getUnsubscribeRate(), s.getCalculatedAt());
+        long attributedRecords = attributionRecordMapper.countValidAttributions(campaignId);
+        return new PerformanceNumbers(nz(s.getTargetAudienceCount()), nz(s.getSentCount()),
+                nz(s.getDeliveredCount()), nz(s.getClickedCount()), nz(s.getConvertedCount()),
+                attributedRecords, nz(s.getUnsubscribeCount()),
+                s.getDeliveryRate(), s.getClickRate(), s.getConversionRate(), s.getUnsubscribeRate(),
+                s.getCalculatedAt());
     }
 
-    /**
-     * 从最近确认的草稿读取预估人群数；草稿不存在或查询失败时返回零。
-     */
-    private long audienceFromDraft(Long campaignId) {
-        try {
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT estimated_audience_count FROM campaign_ai_draft "
-                            + "WHERE confirmed_campaign_id = ? ORDER BY confirmed_at DESC LIMIT 1", campaignId);
-            return rows.isEmpty() ? 0 : number(rows.get(0).get("estimated_audience_count"));
-        } catch (DataAccessException e) {
-            return 0;
-        }
+    private static long nz(Long value) {
+        return value == null ? 0L : value;
+    }
+
+    private CampaignDraft draftSource(Campaign campaign) {
+        if (campaign.getSourceDraftId() == null) return null;
+        return jdbcTemplate.query("SELECT * FROM campaign_ai_draft WHERE id = ?", rs -> {
+            if (!rs.next()) return null;
+            CampaignDraft draft = new CampaignDraft();
+            draft.setId(rs.getLong("id"));
+            long estimate = rs.getLong("estimated_audience_count");
+            draft.setEstimatedAudienceCount(rs.wasNull() ? null : estimate);
+            draft.setProfileDataVersion(rs.getString("profile_data_version"));
+            java.sql.Timestamp preview = rs.getTimestamp("preview_at");
+            draft.setPreviewAt(preview == null ? null : preview.toLocalDateTime());
+            return draft;
+        }, campaign.getSourceDraftId());
     }
 
     /**
@@ -575,6 +599,15 @@ public class WebQueryService {
     private Campaign findCampaign(Long campaignId) {
         Campaign campaign = campaignMapper.selectById(campaignId);
         if (campaign == null) {
+            throw new CampaignResourceNotFoundException("Campaign not found: " + campaignId);
+        }
+        return campaign;
+    }
+
+    /** Operators only see their own campaigns; a null owner filter is reserved for reviewers. */
+    private Campaign findCampaignScoped(Long campaignId, Long ownerFilter) {
+        Campaign campaign = findCampaign(campaignId);
+        if (ownerFilter != null && !ownerFilter.equals(campaign.getCreatedBy())) {
             throw new CampaignResourceNotFoundException("Campaign not found: " + campaignId);
         }
         return campaign;
@@ -867,6 +900,7 @@ public class WebQueryService {
             long delivered,
             long clicked,
             long converted,
+            long attributedRecords,
             long unsubscribed,
             BigDecimal deliveryRate,
             BigDecimal clickRate,
@@ -874,20 +908,18 @@ public class WebQueryService {
             BigDecimal unsubscribeRate,
             LocalDateTime calculatedAt
     ) {
-        /**
-         * 将当前绩效计数和比率裁剪为触达摘要。
-         */
         private WebDtos.DeliverySummary toDeliverySummary() {
             return new WebDtos.DeliverySummary(sent, delivered, clicked, converted,
                     deliveryRate, clickRate, conversionRate);
         }
 
-        /**
-         * 将当前绩效计数、比率和计算时间绑定到指定 Campaign 的完整绩效视图。
-         */
-        private WebDtos.PerformanceView toView(Long campaignId) {
-            return new WebDtos.PerformanceView(campaignId, audience, sent, delivered, clicked, converted,
-                    unsubscribed, deliveryRate, clickRate, conversionRate, unsubscribeRate, calculatedAt);
+        private WebDtos.PerformanceView toView(Campaign campaign, CampaignDraft source) {
+            return new WebDtos.PerformanceView(campaign.getId(), audience, sent, delivered, clicked, converted,
+                    unsubscribed, attributedRecords,
+                    source == null ? null : source.getEstimatedAudienceCount(),
+                    source == null ? null : source.getPreviewAt(),
+                    campaign.getApprovalStatus(),
+                    deliveryRate, clickRate, conversionRate, unsubscribeRate, calculatedAt);
         }
     }
 }

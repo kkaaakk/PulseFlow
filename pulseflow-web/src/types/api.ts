@@ -41,14 +41,21 @@ export interface CampaignListItem {
   triggerType: string
   channel: string
   audience: number
+  /** 有首次发送尝试时间的任务数（含失败） */
   sent: number
+  /** 成功发送任务数 status=SENT 且 sentAt 非空 */
+  delivered: number
   clicked: number
   converted: number
+  deliveryRate: number
+  clickRate: number
+  conversionRate: number
   createdAt?: string
   createdBy?: number
 }
 
 export interface CampaignView {
+  messageTemplate?: string | null
   id: number
   name: string
   description?: string
@@ -67,6 +74,13 @@ export interface CampaignView {
   createdAt?: string
   updatedAt?: string
   createdBy?: number
+  sourceDraftId?: number | null
+  businessVersion?: number | null
+  approvalStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null
+  approvedVersion?: number | null
+  reviewedBy?: number | null
+  reviewedAt?: string | null
+  reviewReason?: string | null
 }
 
 export interface RuleView {
@@ -79,8 +93,9 @@ export interface RuleView {
 }
 
 export interface AudienceView {
-  estimatedCount: number
-  dataVersion?: string
+  estimatedCount: number | null
+  dataVersion?: string | null
+  previewAt?: string | null
   calculationMode?: string
   warnings: string[]
 }
@@ -96,7 +111,10 @@ export interface DeliverySummary {
 }
 
 export interface AttributionSummary {
-  attributedConversions: number
+  /** 有效归因去重转化人数 */
+  convertedUsers: number
+  /** 有效归因记录数 */
+  attributionRecords: number
   model?: string
   windowHours?: number
 }
@@ -117,6 +135,10 @@ export interface PerformanceView {
   clickedCount: number
   convertedCount: number
   unsubscribeCount: number
+  attributedRecordCount: number
+  estimatedAudienceCount?: number | null
+  previewAt?: string | null
+  approvalStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null
   deliveryRate: number
   clickRate: number
   conversionRate: number

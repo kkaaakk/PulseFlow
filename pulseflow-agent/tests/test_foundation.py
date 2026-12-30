@@ -16,7 +16,7 @@ from pulseflow_agent.agent.growth_investigator import (
 from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
 from pulseflow_agent.config import AgentSettings
 from pulseflow_agent.main import create_app
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail, PiiBlockedError
+from pulseflow_agent.security.pii_guardrail import PiiBlockedError, PiiGuardrail
 
 
 # 生成基础 Agent 测试配置，支持按案例覆盖依赖设置。
@@ -31,19 +31,9 @@ def settings(real: bool = False, **overrides: object) -> AgentSettings:
     if real:
         values.update(
             pulseflow_agent_api_key=SecretStr("fake-model-key"),
-            azure_language_endpoint="https://example.cognitiveservices.azure.com",
-            azure_language_key=SecretStr("fake-azure-key"),
         )
     values.update(overrides)
     return AgentSettings.model_validate(values)
-
-
-# 构造 Azure PII 契约形状的模拟返回。
-def azure_response(entities: list[dict[str, object]] | None = None) -> dict[str, object]:
-    return {
-        "kind": "PiiEntityRecognitionResults",
-        "results": {"documents": [{"id": "1", "entities": entities or []}], "errors": []},
-    }
 
 
 # 验证离线 Agent 结构化输出与调用预算限制。
@@ -55,7 +45,7 @@ async def test_offline_agent_structured_output_and_usage_limit(
     async with httpx.AsyncClient() as client:
         agent = GrowthInvestigator(
             config,
-            AzurePiiGuardrail(config, client),
+            PiiGuardrail(),
             PulseFlowApiClient(config, client),
             model=TestModel(
                 call_tools=[],
@@ -82,114 +72,48 @@ async def test_offline_agent_structured_output_and_usage_limit(
         assert limited.diagnosis.summary == "Investigation stopped at its usage budget."
 
 
-# 验证受禁业务字段在 Azure 和模型调用之前即被阻断。
-@pytest.mark.asyncio
-async def test_local_fields_block_before_azure_or_model() -> None:
-    requests: list[httpx.Request] = []
+def test_local_fields_block_before_model() -> None:
+    guardrail = PiiGuardrail()
+    blocked: list[object] = [
+        {field: "secret"}
+        for field in (
+            "userId",
+            "userIds",
+            "mobile",
+            "phone",
+            "email",
+            "address",
+            "idCard",
+            "idNumber",
+            "deviceId",
+            "imei",
+            "rawEvents",
+            "orderDetails",
+            "behaviourLogs",
+            "fullName",
+            "realName",
+        )
+    ] + [
+        {"nested": [{"rawEvents": [1]}]},
+        "给 userId 123456 的用户发送优惠券",
+        "USERID 123",
+        "根据 orderDetails 推送",
+    ]
 
-    # 记录不应被调用的 Azure 请求，证明本地字段边界先执行。
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, json=azure_response())
+    class Payload(BaseModel):
+        nested: list[dict[str, str]]
 
-    config = settings(real=True)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        guardrail = AzurePiiGuardrail(config, client)
-        blocked: list[object] = [
-            {field: "secret"}
-            for field in (
-                "userId",
-                "userIds",
-                "mobile",
-                "phone",
-                "email",
-                "address",
-                "idCard",
-                "idNumber",
-                "deviceId",
-                "imei",
-                "rawEvents",
-                "orderDetails",
-                "behaviourLogs",
-                "fullName",
-                "realName",
-            )
-        ] + [
-            {"nested": [{"rawEvents": [1]}]},
-            "给 userId 123456 的用户发送优惠券",
-            "USERID 123",
-            "根据 orderDetails 推送",
-        ]
+    blocked.append(Payload(nested=[{"deviceId": "secret"}]))
 
-        class Payload(BaseModel):
-            nested: list[dict[str, str]]
+    class AliasedPayload(BaseModel):
+        identifier: str = Field(alias="userId")
 
-        blocked.append(Payload(nested=[{"deviceId": "secret"}]))
-
-        class AliasedPayload(BaseModel):
-            identifier: str = Field(alias="userId")
-
-        blocked.append(AliasedPayload(userId="secret"))
-        for item in blocked:
-            with pytest.raises(PiiBlockedError) as error:
-                await guardrail.check(item)
-            assert "123456" not in str(error.value)
-        assert requests == []
-        await guardrail.check("customerUserIdAlias")
-        assert len(requests) == 1
-
-
-# 验证 Azure 返回失败时守卫不放行内容。
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("response", "reason"),
-    [
-        (httpx.Response(200, json=azure_response()), None),
-        *[
-            # Category-only records are malformed, not evidence of a valid PII span.
-            (
-                httpx.Response(200, json=azure_response([{"category": category}])),
-                "pii_provider_unavailable",
-            )
-            for category in ("PhoneNumber", "Person", "Address", "Email", "BankAccountNumber")
-        ],
-        (httpx.Response(500), "pii_provider_unavailable"),
-        (httpx.Response(200, json=None), "pii_provider_unavailable"),
-        (httpx.Response(200, json={"results": None}), "pii_provider_unavailable"),
-    ],
-)
-async def test_azure_fail_closed(response: httpx.Response, reason: str | None) -> None:
-    config = settings(real=True)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        guardrail = AzurePiiGuardrail(config, client)
-        if reason is None:
-            await guardrail.check("筛选最近7天活跃不少于5天的用户")
-        else:
-            with pytest.raises(PiiBlockedError) as error:
-                await guardrail.check("给手机号13800138000的用户发送优惠")
-            assert error.value.reason == reason
-            assert "13800138000" not in str(error.value)
-
-
-# 验证 Azure 超时拒绝继续，空输入按约定避免无意义调用。
-@pytest.mark.asyncio
-async def test_azure_timeout_and_blank_input() -> None:
-    calls = 0
-
-    # 为超时与空输入测试模拟 Azure 传输行为。
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        raise httpx.ReadTimeout("sensitive text", request=request)
-
-    config = settings(real=True)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        guardrail = AzurePiiGuardrail(config, client)
-        await guardrail.check("  ")
-        assert calls == 0
-        with pytest.raises(PiiBlockedError, match="pii_provider_unavailable") as error:
-            await guardrail.check("普通活动文案")
-        assert "sensitive" not in str(error.value)
+    blocked.append(AliasedPayload(userId="secret"))
+    for item in blocked:
+        with pytest.raises(PiiBlockedError) as error:
+            guardrail.check(item)
+        assert "123456" not in str(error.value)
+    guardrail.check("customerUserIdAlias")
 
 
 # 验证被阻断的问题绝不会进入模型。
@@ -197,9 +121,7 @@ async def test_azure_timeout_and_blank_input() -> None:
 async def test_blocked_prompt_never_reaches_model(monkeypatch: pytest.MonkeyPatch) -> None:
     config = settings()
     async with httpx.AsyncClient() as client:
-        agent = GrowthInvestigator(
-            config, AzurePiiGuardrail(config, client), PulseFlowApiClient(config, client)
-        )
+        agent = GrowthInvestigator(config, PiiGuardrail(), PulseFlowApiClient(config, client))
         model_run = AsyncMock()
         monkeypatch.setattr(agent._agent, "run", model_run)
         with pytest.raises(PiiBlockedError):
@@ -212,12 +134,12 @@ def test_health_and_invalid_real_configuration() -> None:
     with TestClient(create_app(settings())) as client:
         assert client.get("/health/live").json() == {"status": "live"}
         assert client.get("/health/ready").json() == {"status": "ready"}
-    with pytest.raises(ValidationError):
-        settings(real=True, azure_language_key=None)
+    with pytest.raises(ValidationError, match="real model API key is required"):
+        settings(real=True, pulseflow_agent_api_key=None)
     with pytest.raises(ValidationError):
         settings(pulseflow_agent_env="production")
-    with pytest.raises(ValidationError):
-        settings(real=True, azure_language_endpoint="http://example.com")
+    with TestClient(create_app(settings(real=True))) as client:
+        assert client.get("/health/ready").json() == {"status": "ready"}
     with pytest.raises(ValueError, match="Java internal token"):
         with TestClient(create_app(settings(pulseflow_agent_internal_token=None))):
             pass
@@ -286,3 +208,31 @@ def test_internal_investigation_auth_and_pii_are_fail_closed() -> None:
             json={"question": "设计召回", "owner_id": 1024, "promotion_facts": []},
         )
         assert proposal.status_code == 409  # no supported Diagnosis in offline mode
+
+
+def test_unknown_model_wire_usage_enforces_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openai.types.chat import ChatCompletion
+    from pydantic_ai.exceptions import UsageLimitExceeded
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.usage import RequestUsage, RunUsage
+
+    monkeypatch.setattr(OpenAIChatModel, "_map_usage", lambda *_: RequestUsage())
+    config = settings(real=True)
+    model = create_model(config)
+    assert isinstance(model, OpenAIChatModel)
+    response = ChatCompletion.model_validate(
+        {
+            "id": "probe",
+            "model": "sample-model",
+            "created": 1,
+            "object": "chat.completion",
+            "choices": [],
+            "usage": {"prompt_tokens": 6100, "completion_tokens": 30, "total_tokens": 6130},
+        }
+    )
+    usage = RunUsage()
+    usage.incr(model._map_usage(response))
+    usage.incr(model._map_usage(response))
+    assert (usage.input_tokens, usage.output_tokens) == (12200, 60)
+    with pytest.raises(UsageLimitExceeded):
+        create_usage_limits(config).check_tokens(usage)

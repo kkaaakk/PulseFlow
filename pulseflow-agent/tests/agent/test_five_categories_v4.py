@@ -1,4 +1,4 @@
-"""Five-category scope, lexical phone boundaries and strict aggregate tool data."""
+"""Lexical phone boundaries and strict aggregate tool data."""
 
 import json
 from pathlib import Path
@@ -8,11 +8,9 @@ import pytest
 
 from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
 from pulseflow_agent.domain.contracts import QueryResponse, ToolMetadata, UnsafeToolValueError
-from pulseflow_agent.security.pii_entities import CORE_TYPES
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail, PiiBlockedError
+from pulseflow_agent.security.pii_guardrail import PiiBlockedError, PiiGuardrail
 from pulseflow_agent.security.structured_pii import StructuredPiiDetector
-from tests.agent.test_pii_hardening import entity
-from tests.test_foundation import azure_response, settings
+from tests.test_foundation import settings
 from tests.tools.test_pulseflow_api import args, query_response
 
 IDENTIFIERS = [
@@ -28,16 +26,10 @@ IDENTIFIERS = [
 ]
 
 
-# 验证 Azure 误报电话时业务标识仍不被本地校验认定为电话。
 @pytest.mark.parametrize("text", IDENTIFIERS)
-async def test_business_identifiers_are_not_phones_even_when_azure_claims_phone(text: str) -> None:
+def test_business_identifiers_are_not_phones(text: str) -> None:
     assert not StructuredPiiDetector().detect(text)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, json=azure_response([entity("PhoneNumber", text)]))
-        )
-    ) as http:
-        await AzurePiiGuardrail(settings(real=True), http).check(text)
+    PiiGuardrail().check(text)
 
 
 # 验证普通电话号码格式仍被安全边界阻断。
@@ -52,27 +44,18 @@ async def test_business_identifiers_are_not_phones_even_when_azure_claims_phone(
         "📞+86-138-0013-8000",
     ],
 )
-async def test_ordinary_phone_notation_is_still_blocked(text: str) -> None:
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=azure_response()))
-    ) as http:
-        with pytest.raises(PiiBlockedError, match="pii_detected"):
-            await AzurePiiGuardrail(settings(real=True), http).check(text)
+def test_ordinary_phone_notation_is_still_blocked(text: str) -> None:
+    with pytest.raises(PiiBlockedError):
+        PiiGuardrail().check(text)
 
 
-# 验证仅五类实体触发实体阻断，同时保留受禁地址字段约束。
-async def test_only_five_categories_block_and_address_keys_are_still_forbidden() -> None:
-    assert CORE_TYPES == {"NAME", "PHONE", "EMAIL", "GOVERNMENT_ID_CN", "BANK_CARD"}
+# 验证受禁地址字段约束。
+def test_address_keys_are_forbidden() -> None:
     text = "合成住处为测试路八号三栋六室"
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, json=azure_response([entity("Address", text)]))
-        )
-    ) as http:
-        guard = AzurePiiGuardrail(settings(real=True), http)
-        await guard.check(text)
-        with pytest.raises(PiiBlockedError, match="blocked_business_field"):
-            await guard.check({"nested": [{"address": text}]})
+    guard = PiiGuardrail()
+    guard.check(text)
+    with pytest.raises(PiiBlockedError, match="blocked_business_field"):
+        guard.check({"nested": [{"address": text}]})
 
 
 # 验证地址文本无法通过合法维度字段混入模型输入。

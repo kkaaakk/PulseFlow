@@ -15,4 +15,8 @@ public interface AttributionRecordMapper extends BaseMapper<AttributionRecord> {
     @org.apache.ibatis.annotations.Select("SELECT COUNT(DISTINCT a.user_id)" + VALID_FROM
             + "WHERE" + ClickEventMapper.VALID_WHERE + "AND a.campaign_id = #{campaignId}")
     long countValidConverters(@org.apache.ibatis.annotations.Param("campaignId") Long campaignId);
+
+    @org.apache.ibatis.annotations.Select("SELECT COUNT(*)" + VALID_FROM
+            + "WHERE" + ClickEventMapper.VALID_WHERE + "AND a.campaign_id = #{campaignId}")
+    long countValidAttributions(@org.apache.ibatis.annotations.Param("campaignId") Long campaignId);
 }

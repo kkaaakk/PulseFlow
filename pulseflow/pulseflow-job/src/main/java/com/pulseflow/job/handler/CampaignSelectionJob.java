@@ -3,6 +3,7 @@ package com.pulseflow.job.handler;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.pulseflow.campaign.decision.DecisionEngine;
+import com.pulseflow.campaign.delivery.DeliveryEligibility;
 import com.pulseflow.common.enums.CampaignStatus;
 import com.pulseflow.common.enums.ExecutionStatus;
 import com.pulseflow.common.enums.TriggerType;
@@ -34,6 +35,7 @@ public class CampaignSelectionJob {
     private final CampaignMapper campaignMapper;
     private final CampaignExecutionMapper campaignExecutionMapper;
     private final DecisionEngine decisionEngine;
+    private final DeliveryEligibility eligibility;
     private final UserProfileMapper userProfileMapper;
     private final ProfileService profileService;
     private final TransactionTemplate transactionTemplate;
@@ -58,6 +60,9 @@ public class CampaignSelectionJob {
                 new LambdaQueryWrapper<Campaign>()
                         .eq(Campaign::getStatus, CampaignStatus.ACTIVE.name())
                         .eq(Campaign::getTriggerType, TriggerType.SCHEDULED.name())
+                        .eq(Campaign::getApprovalStatus, "APPROVED")
+                        .isNotNull(Campaign::getSourceDraftId)
+                        .apply("business_version = approved_version")
                         .le(Campaign::getNextTriggerAt, now)
                         .and(q -> q.isNull(Campaign::getStartTime).or().le(Campaign::getStartTime, now))
                         .and(q -> q.isNull(Campaign::getEndTime).or().ge(Campaign::getEndTime, now)));
@@ -138,9 +143,13 @@ public class CampaignSelectionJob {
      */
     private void createExecutionInstance(Campaign campaign) {
         LocalDateTime scheduledAt = campaign.getNextTriggerAt();
+        // Serialize the slot claim with supersession. The existing optimistic lock
+        // still rejects stale scans and the insert is in this same transaction.
+        Campaign current = campaignMapper.selectForSummaryUpdate(campaign.getId());
+        if (!eligibility.authorizedSchedule(current, scheduledAt, LocalDateTime.now())) return;
 
         // Optimistic lock: advance next_trigger_at (cron-based) + bump version
-        LocalDateTime nextTriggerAt = computeNextTriggerAt(campaign, scheduledAt);
+        LocalDateTime nextTriggerAt = computeNextTriggerAt(current, scheduledAt);
         int updated = campaignMapper.update(null,
                 new LambdaUpdateWrapper<Campaign>()
                         .eq(Campaign::getId, campaign.getId())
@@ -211,8 +220,9 @@ public class CampaignSelectionJob {
         try {
             Campaign campaign = campaignMapper.selectById(execution.getCampaignId());
             int scanned = 0;
-            if (campaign != null && CampaignStatus.ACTIVE.name().equals(campaign.getStatus())
-                    && TriggerType.SCHEDULED.name().equals(campaign.getTriggerType())) {
+            if (!eligibility.authorizedSchedule(campaign, execution.getScheduledAt(), LocalDateTime.now())) {
+                throw new DeliveryEligibility.ScheduleRevokedException();
+            }
                 Long highWatermark = userProfileMapper.selectHighWatermark();
                 long lastId = 0L;
                 while (highWatermark != null && lastId < highWatermark) {
@@ -226,7 +236,6 @@ public class CampaignSelectionJob {
                     lastId = page.get(page.size() - 1).getId();
                     if (page.size() < PAGE_SIZE) break;
                 }
-            }
             int completed = campaignExecutionMapper.update(null, ownedAttempt(execution)
                     .set(CampaignExecution::getStatus, ExecutionStatus.DONE.name())
                     .set(CampaignExecution::getFinishedAt, LocalDateTime.now())
@@ -234,6 +243,11 @@ public class CampaignSelectionJob {
             if (completed == 1) {
                 log.info("Campaign execution {} finished: scanned={} users", execution.getId(), scanned);
             }
+        } catch (DeliveryEligibility.ScheduleRevokedException e) {
+            campaignExecutionMapper.update(null, ownedAttempt(execution)
+                    .set(CampaignExecution::getStatus, ExecutionStatus.FAILED.name())
+                    .set(CampaignExecution::getFinishedAt, LocalDateTime.now())
+                    .set(CampaignExecution::getLastError, "CAMPAIGN_NOT_AUTHORIZED"));
         } catch (WindowMetricsUnavailableException e) {
             int deferred = campaignExecutionMapper.update(null, ownedAttempt(execution)
                     .set(CampaignExecution::getStatus, ExecutionStatus.PENDING.name())

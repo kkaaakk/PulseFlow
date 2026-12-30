@@ -1,14 +1,34 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref, toRaw } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
-import { listCampaigns } from '@/api/campaigns'
+import {
+  decideCampaign,
+  listCampaignDrafts,
+  listCampaigns,
+  refreshCampaignDraftPreview,
+  submitCampaignDraft,
+  updateCampaignDraft,
+} from '@/api/campaigns'
 import StatusTag from '@/components/StatusTag.vue'
+import { useAuthStore } from '@/stores/auth'
 import type { CampaignListItem, PageResponse } from '@/types/api'
+import type { CampaignDraft, CampaignDsl } from '@/types/investigation'
+import { conditionText } from '@/utils/audience'
 import { formatDateTime, formatNumber, formatPercent } from '@/utils/format'
+import { approvalTone, draftStatusLabel } from '@/utils/status'
+
+const REMINDERS = [
+  '澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。',
+  '欢迎回到澄露护肤，探索适合你的日常护理方案。',
+]
 
 const router = useRouter()
+const auth = useAuthStore()
+const isReviewer = computed(() => auth.session?.role === 'ADMIN')
+
+const tab = ref<'campaigns' | 'drafts'>('campaigns')
 const loading = ref(false)
 const keyword = ref('')
 const status = ref('')
@@ -16,71 +36,382 @@ const page = ref(1)
 const pageSize = ref(10)
 const result = ref<PageResponse<CampaignListItem>>({ items: [], page: 1, pageSize: 10, total: 0, totalPages: 0 })
 
+const drafts = ref<CampaignDraft[]>([])
+const draftsLoading = ref(false)
+const busyDraftId = ref<number | null>(null)
+
+const editVisible = ref(false)
+const editTarget = ref<CampaignDraft | null>(null)
+const editRequestId = ref('')
+const editForm = reactive({
+  campaignName: '',
+  activeDays: 2,
+  messageContent: REMINDERS[0],
+  sendAt: '',
+})
+const editableMinimum = computed(() => {
+  const conditions = editTarget.value?.dsl.audience.conditions.filter(
+    condition => condition.field === 'activeDays7d' && condition.operator === 'GTE'
+  )
+  return conditions?.length === 1 ? conditions[0] : undefined
+})
+const hasPromotion = computed(() => Boolean(editTarget.value?.dsl.promotionFacts.length))
+
 /**
- * 按当前分页、关键词和状态加载 Campaign 列表，并维护错误提示及加载状态。
+ * 把接口状态映射为固定中文提示，不直接暴露后端内部异常文本。
  */
-const load = async () => {
+const reportError = (cause: unknown) => {
+  const statusCode = (cause as { response?: { status?: number } })?.response?.status
+  if (statusCode === 409) ElMessage.error('方案版本或状态已变化，已刷新列表，请重新确认后操作。')
+  else if (statusCode === 403) ElMessage.error('当前账号无权执行该操作。')
+  else if (statusCode === 404) ElMessage.error('目标方案不存在或无权访问。')
+  else if (statusCode === 400) ElMessage.error('请求内容不符合要求，请检查输入。')
+  else ElMessage.error('操作未完成，请稍后重试。')
+}
+
+/**
+ * 按当前分页、关键词和状态加载活动列表。
+ */
+const loadCampaigns = async () => {
   loading.value = true
   try {
     result.value = await listCampaigns({ page: page.value, pageSize: pageSize.value, keyword: keyword.value || undefined, status: status.value || undefined })
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : 'Campaign 数据加载失败')
+    reportError(error)
   } finally {
     loading.value = false
   }
 }
 
 /**
- * 提交筛选时重置至第一页，再加载符合条件的 Campaign。
+ * 加载当前账号可见的草稿与审批队列。
  */
-const filter = () => { page.value = 1; load() }
+const loadDrafts = async () => {
+  draftsLoading.value = true
+  try {
+    drafts.value = await listCampaignDrafts()
+  } catch (error) {
+    reportError(error)
+  } finally {
+    draftsLoading.value = false
+  }
+}
+
+/**
+ * 切换标签页时刷新对应数据集。
+ */
+const switchTab = (name: string | number) => {
+  tab.value = name === 'drafts' ? 'drafts' : 'campaigns'
+  void (tab.value === 'drafts' ? loadDrafts() : loadCampaigns())
+}
+
+/**
+ * 提交筛选时重置至第一页，再加载符合条件的活动。
+ */
+const filter = () => { page.value = 1; void loadCampaigns() }
 /**
  * 切换页码并保留当前筛选条件重新查询。
  */
-const changePage = (value: number) => { page.value = value; load() }
+const changePage = (value: number) => { page.value = value; void loadCampaigns() }
 /**
- * 跳转到指定数值 ID 的 Campaign 详情页。
+ * 跳转到指定数值 ID 的活动详情页。
  */
 const openCampaign = (id: number) => router.push(`/campaigns/${id}`)
 /**
- * 从表格行提取 Campaign ID，复用统一的详情跳转方法。
+ * 从表格行提取活动 ID，复用统一的详情跳转方法。
  */
 const openCampaignRow = (row: CampaignListItem) => openCampaign(row.id)
 
-onMounted(load)
+/**
+ * 将 DSL 条件转换为运营可读的业务描述。
+ */
+const audienceText = (dsl: CampaignDsl) => ['账号启用', ...dsl.audience.conditions.map(conditionText)].join(' · ')
+
+/**
+ * 把 datetime-local 输入按 Asia/Shanghai（+08:00）转换为带偏移的时间文本。
+ */
+const toSendAt = (value: string) => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? `${value}:00+08:00` : value)
+/**
+ * 把后端 sendAt 转换为 datetime-local 可编辑的本地格式。
+ */
+const toLocalInput = (value?: string) => {
+  if (!value) return ''
+  const instant = Date.parse(value)
+  return Number.isFinite(instant) ? new Date(instant + 8 * 60 * 60 * 1000).toISOString().slice(0, 16) : ''
+}
+
+/**
+ * 打开编辑对话框并生成本次修改意图的幂等请求号。
+ */
+const openEdit = (item: CampaignDraft) => {
+  editTarget.value = item
+  editRequestId.value = globalThis.crypto.randomUUID()
+  const activeDays = editableMinimum.value?.value
+  editForm.campaignName = item.dsl.campaignName
+  editForm.activeDays = typeof activeDays === 'number' ? activeDays : 2
+  editForm.messageContent = item.dsl.messageContent || REMINDERS[0]
+  editForm.sendAt = toLocalInput(item.dsl.schedule.sendAt)
+  editVisible.value = true
+}
+
+/**
+ * 以当前表单组装受控 DSL 并提交为新版本；关键内容修改由服务端使旧审批失效。
+ */
+const saveEdit = async () => {
+  if (!editTarget.value || !editForm.campaignName.trim() || !editForm.sendAt) {
+    ElMessage.warning('请填写方案名称与执行时间。')
+    return
+  }
+  if (!hasPromotion.value && !REMINDERS.includes(editForm.messageContent)) {
+    ElMessage.warning('触达文案只能从已核准的无优惠提醒中选择。')
+    return
+  }
+  const original = toRaw(editTarget.value.dsl)
+  const minimum = toRaw(editableMinimum.value)
+  const activeDays = Math.min(7, Math.max(0, Math.round(Number(editForm.activeDays) || 0)))
+  const dsl: CampaignDsl = {
+    ...original,
+    campaignName: editForm.campaignName.trim(),
+    audience: {
+      ...original.audience,
+      conditions: original.audience.conditions.map(condition => condition === minimum
+        ? { ...condition, value: activeDays }
+        : condition),
+    },
+    messageContent: hasPromotion.value ? original.messageContent : editForm.messageContent,
+    schedule: {
+      ...original.schedule,
+      sendAt: editForm.sendAt === toLocalInput(original.schedule.sendAt)
+        ? original.schedule.sendAt
+        : toSendAt(editForm.sendAt),
+    },
+  }
+  busyDraftId.value = editTarget.value.draftId
+  try {
+    const saved = await updateCampaignDraft(editTarget.value.draftId, editRequestId.value, dsl)
+    editVisible.value = false
+    ElMessage.success(`已生成新版本 v${saved.revision ?? ''}，原审批授权已失效，请重新提交审批。`)
+    await loadDrafts()
+  } catch (error) {
+    reportError(error)
+    await loadDrafts()
+  } finally {
+    busyDraftId.value = null
+  }
+}
+
+/**
+ * 重新计算最新草稿的人群预估并刷新展示。
+ */
+const rePreview = async (item: CampaignDraft) => {
+  if (busyDraftId.value !== null) return
+  busyDraftId.value = item.draftId
+  try {
+    const updated = await refreshCampaignDraftPreview(item.draftId)
+    ElMessage.success(updated.estimatedAudienceCount === null ? '预估暂不可用，请稍后重试。' : '已重新预估当前版本人群。')
+    await loadDrafts()
+  } catch (error) {
+    reportError(error)
+    await loadDrafts()
+  } finally {
+    busyDraftId.value = null
+  }
+}
+
+/**
+ * 提交当前版本供主管审批；重复点击由 busy 状态与服务端幂等共同保护。
+ */
+const submitDraft = async (item: CampaignDraft) => {
+  if (busyDraftId.value !== null) return
+  try {
+    await ElMessageBox.confirm(
+      '提交后当前版本将进入主管审批，审批通过前不会执行；再次修改会生成新版本并使本次提交失效。',
+      '提交审批',
+      { confirmButtonText: '提交审批', cancelButtonText: '返回检查' },
+    )
+  } catch { return }
+  busyDraftId.value = item.draftId
+  try {
+    await submitCampaignDraft(item.draftId)
+    ElMessage.success(item.approvalStatus === 'PENDING' ? '该版本已在审批中。' : '已提交审批，等待主管处理。')
+    await loadDrafts()
+  } catch (error) {
+    reportError(error)
+    await loadDrafts()
+  } finally {
+    busyDraftId.value = null
+  }
+}
+
+/**
+ * 审批人批准当前业务版本；批准与激活由 Java 在同一事务内完成。
+ */
+const approveDraft = async (item: CampaignDraft) => {
+  if (!item.campaignId || busyDraftId.value !== null) return
+  try {
+    await ElMessageBox.confirm('批准后活动将立即激活，并在计划时间由系统执行；批准绑定当前业务版本。', '批准并激活', { confirmButtonText: '批准并激活', cancelButtonText: '取消' })
+  } catch { return }
+  busyDraftId.value = item.draftId
+  try {
+    await decideCampaign(item.campaignId, item.revision ?? 1, true, '核对通过')
+    ElMessage.success('已批准并激活，等待计划时间执行。')
+    await loadDrafts()
+  } catch (error) {
+    reportError(error)
+    await loadDrafts()
+  } finally {
+    busyDraftId.value = null
+  }
+}
+
+/**
+ * 审批人驳回当前版本，必须填写驳回原因；驳回后该版本不能再次批准，需修改生成新版本。
+ */
+const rejectDraft = async (item: CampaignDraft) => {
+  if (!item.campaignId || busyDraftId.value !== null) return
+  let reason = ''
+  try {
+    const result = await ElMessageBox.prompt('请填写驳回原因，运营需修改方案后重新提交审批。', '驳回方案', {
+      confirmButtonText: '确认驳回',
+      cancelButtonText: '取消',
+      inputValidator: (value: string) => (value && value.trim().length > 0 && value.trim().length <= 256) || '请填写 1-256 字的驳回原因',
+    })
+    reason = result.value.trim()
+  } catch { return }
+  busyDraftId.value = item.draftId
+  try {
+    await decideCampaign(item.campaignId, item.revision ?? 1, false, reason)
+    ElMessage.success('已驳回当前版本。')
+    await loadDrafts()
+  } catch (error) {
+    reportError(error)
+    await loadDrafts()
+  } finally {
+    busyDraftId.value = null
+  }
+}
+
+/**
+ * 让审批人打开已提交方案所属活动的详情继续查看。
+ */
+const openDraftCampaign = (item: CampaignDraft) => {
+  if (item.campaignId) router.push(`/campaigns/${item.campaignId}`)
+}
+
+onMounted(() => { void loadCampaigns() })
 </script>
 
 <template>
   <div class="page-heading">
-    <div><h1>Campaigns</h1><p>围绕人群、规则和触达结果管理运营活动。</p></div>
+    <div><h1>Campaigns</h1><p>活动工作台：管理活动效果、方案草稿与人工审批，统一口径查看营销结果。</p></div>
   </div>
 
   <section class="panel table-panel">
     <div class="table-toolbar">
       <div class="filter-row">
-        <el-input v-model="keyword" clearable placeholder="搜索 Campaign 名称" style="width: 230px" @keyup.enter="filter" @clear="filter" />
-        <el-select v-model="status" clearable placeholder="全部状态" style="width: 145px" @change="filter">
-          <el-option label="运行中" value="ACTIVE" /><el-option label="草稿" value="DRAFT" /><el-option label="已暂停" value="PAUSED" /><el-option label="已结束" value="CLOSED" />
-        </el-select>
-        <button class="secondary-button" @click="filter">筛选</button>
+        <el-radio-group :model-value="tab" @update:model-value="switchTab">
+          <el-radio-button value="campaigns">活动列表</el-radio-button>
+          <el-radio-button value="drafts">{{ isReviewer ? '草稿与审批' : '我的方案草稿' }}</el-radio-button>
+        </el-radio-group>
+        <template v-if="tab === 'campaigns'">
+          <el-input v-model="keyword" clearable placeholder="搜索活动名称" style="width: 210px" @keyup.enter="filter" @clear="filter" />
+          <el-select v-model="status" clearable placeholder="全部状态" style="width: 135px" @change="filter">
+            <el-option label="运行中" value="ACTIVE" /><el-option label="草稿" value="DRAFT" /><el-option label="已暂停" value="PAUSED" /><el-option label="已结束" value="CLOSED" /><el-option label="已取消" value="CANCELLED" />
+          </el-select>
+          <button class="secondary-button" @click="filter">筛选</button>
+        </template>
       </div>
-      <span class="panel-subtitle">共 {{ formatNumber(result.total) }} 个 Campaign</span>
+      <span v-if="tab === 'campaigns'" class="panel-subtitle">共 {{ formatNumber(result.total) }} 个活动</span>
+      <button v-else class="secondary-button" :disabled="draftsLoading" @click="loadDrafts">刷新</button>
     </div>
-    <div v-loading="loading" class="table-scroll">
-      <el-table v-if="result.items.length" :data="result.items" row-key="id" @row-click="openCampaignRow">
-        <el-table-column prop="name" label="Campaign" min-width="235" />
-        <el-table-column label="状态" width="105"><template #default="scope"><StatusTag :status="scope.row.status" /></template></el-table-column>
-        <el-table-column label="触发" width="105"><template #default="scope">{{ scope.row.triggerType }}</template></el-table-column>
-        <el-table-column label="渠道" width="100"><template #default="scope">{{ scope.row.channel }}</template></el-table-column>
-        <el-table-column label="人群" width="110"><template #default="scope">{{ formatNumber(scope.row.audience) }}</template></el-table-column>
-        <el-table-column label="已发送" width="110"><template #default="scope">{{ formatNumber(scope.row.sent) }}</template></el-table-column>
-        <el-table-column label="点击率" width="105"><template #default="scope">{{ scope.row.sent ? formatPercent(scope.row.clicked / scope.row.sent) : '—' }}</template></el-table-column>
-        <el-table-column label="转化" width="105"><template #default="scope">{{ formatNumber(scope.row.converted) }}</template></el-table-column>
-        <el-table-column label="创建时间" min-width="150"><template #default="scope">{{ formatDateTime(scope.row.createdAt) }}</template></el-table-column>
-        <el-table-column label="" width="54"><template #default="scope"><button class="text-button" :aria-label="`打开 ${scope.row.name}`" @click.stop="openCampaign(scope.row.id)">→</button></template></el-table-column>
-      </el-table>
-      <div v-else class="empty-state"><span>暂无符合条件的 Campaign</span></div>
-    </div>
-    <div class="pagination-row"><el-pagination background layout="prev, pager, next" :current-page="page" :page-size="pageSize" :total="result.total" @current-change="changePage" /></div>
+
+    <template v-if="tab === 'campaigns'">
+      <div v-loading="loading" class="table-scroll">
+        <el-table v-if="result.items.length" :data="result.items" row-key="id" @row-click="openCampaignRow">
+          <el-table-column prop="name" label="活动" min-width="220" />
+          <el-table-column label="状态" width="96"><template #default="scope"><StatusTag :status="scope.row.status" /></template></el-table-column>
+          <el-table-column label="触发" width="100"><template #default="scope">{{ scope.row.triggerType }}</template></el-table-column>
+          <el-table-column label="渠道" width="90"><template #default="scope">{{ scope.row.channel }}</template></el-table-column>
+          <el-table-column label="发送尝试" width="100"><template #default="scope">{{ formatNumber(scope.row.sent) }}</template></el-table-column>
+          <el-table-column label="成功发送" width="100"><template #default="scope">{{ formatNumber(scope.row.delivered) }}</template></el-table-column>
+          <el-table-column label="有效点击" width="100"><template #default="scope">{{ formatNumber(scope.row.clicked) }}</template></el-table-column>
+          <el-table-column label="点击率" width="96"><template #default="scope">{{ formatPercent(scope.row.clickRate) }}</template></el-table-column>
+          <el-table-column label="点击后归因转化率" width="150"><template #default="scope">{{ formatPercent(scope.row.conversionRate) }}</template></el-table-column>
+          <el-table-column label="创建时间" min-width="145"><template #default="scope">{{ formatDateTime(scope.row.createdAt) }}</template></el-table-column>
+          <el-table-column label="" width="50"><template #default="scope"><button class="text-button" :aria-label="`打开 ${scope.row.name}`" @click.stop="openCampaign(scope.row.id)">→</button></template></el-table-column>
+        </el-table>
+        <div v-else class="empty-state"><span>暂无符合条件的活动</span></div>
+      </div>
+      <div class="pagination-row"><el-pagination background layout="prev, pager, next" :current-page="page" :page-size="pageSize" :total="result.total" @current-change="changePage" /></div>
+    </template>
+
+    <template v-else>
+      <div v-loading="draftsLoading" class="table-scroll">
+        <el-table v-if="drafts.length" :data="drafts" row-key="draftId">
+          <el-table-column label="方案" min-width="210">
+            <template #default="scope">
+              <div>{{ scope.row.dsl.campaignName }}</div>
+              <small class="muted">v{{ scope.row.revision ?? 1 }} · {{ audienceText(scope.row.dsl) }}</small>
+            </template>
+          </el-table-column>
+          <el-table-column label="审批状态" width="120">
+            <template #default="scope">
+              <span class="status-tag" :class="scope.row.current === false ? 'neutral' : approvalTone(scope.row.approvalStatus)">{{ draftStatusLabel(scope.row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="预估人数" width="105">
+            <template #default="scope">{{ scope.row.estimatedAudienceCount === null || scope.row.estimatedAudienceCount === undefined ? '未知' : formatNumber(scope.row.estimatedAudienceCount) }}</template>
+          </el-table-column>
+          <el-table-column label="预估时间" width="130"><template #default="scope">{{ formatDateTime(scope.row.previewAt) }}</template></el-table-column>
+          <el-table-column label="计划执行时间" width="165"><template #default="scope">{{ scope.row.dsl.schedule.sendAt || '—' }}</template></el-table-column>
+          <el-table-column label="渠道" width="90"><template #default="scope">{{ scope.row.dsl.channel }}</template></el-table-column>
+          <el-table-column label="触达文案" min-width="200"><template #default="scope">{{ scope.row.dsl.messageContent || (scope.row.campaignId ? '见活动详情' : '未填写') }}</template></el-table-column>
+          <el-table-column v-if="isReviewer" label="审批说明" min-width="150"><template #default="scope">{{ scope.row.reviewReason || '—' }}</template></el-table-column>
+          <el-table-column label="操作" width="260" fixed="right">
+            <template #default="scope">
+              <template v-if="!isReviewer">
+                <button v-if="scope.row.own && scope.row.current !== false && !scope.row.approvalStatus" class="text-button" :disabled="busyDraftId === scope.row.draftId" @click="openEdit(scope.row)">修改方案</button>
+                <button v-if="scope.row.own && scope.row.current !== false && !scope.row.approvalStatus" class="text-button" :disabled="busyDraftId === scope.row.draftId" @click="rePreview(scope.row)">重新预估</button>
+                <button v-if="scope.row.own && scope.row.current !== false && !scope.row.approvalStatus && scope.row.status === 'VALIDATED' && !scope.row.campaignId" class="text-button" :disabled="busyDraftId === scope.row.draftId" @click="submitDraft(scope.row)">提交审批</button>
+                <button v-if="scope.row.own && scope.row.current !== false && (scope.row.campaignId || scope.row.approvalStatus === 'REJECTED' || scope.row.approvalStatus === 'APPROVED' || scope.row.approvalStatus === 'PENDING')" class="text-button" :disabled="busyDraftId === scope.row.draftId" @click="openEdit(scope.row)">修改并生成新版本</button>
+                <button v-if="scope.row.campaignId" class="text-button" @click="openDraftCampaign(scope.row)">查看活动</button>
+              </template>
+              <template v-else>
+                <button v-if="scope.row.approvalStatus === 'PENDING' && scope.row.current !== false && scope.row.campaignStatus === 'DRAFT'" class="text-button" :disabled="busyDraftId === scope.row.draftId" @click="approveDraft(scope.row)">批准</button>
+                <button v-if="scope.row.approvalStatus === 'PENDING' && scope.row.current !== false && scope.row.campaignStatus === 'DRAFT'" class="text-button" :disabled="busyDraftId === scope.row.draftId" @click="rejectDraft(scope.row)">驳回</button>
+                <button v-if="scope.row.campaignId" class="text-button" @click="openDraftCampaign(scope.row)">查看活动</button>
+              </template>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div v-else class="empty-state"><span>{{ isReviewer ? '暂无待审批或已提交的方案' : '暂无方案草稿，可在增长调查中生成方案后创建草稿' }}</span></div>
+      </div>
+      <p class="muted" style="padding: 0 16px 12px">修改任一关键配置都会生成新版本并使旧审批失效；已开始执行的活动不能直接修改，需复制为新方案。审批状态：待审批 / 已批准 / 已驳回。</p>
+    </template>
   </section>
+
+  <el-dialog v-model="editVisible" title="修改方案（生成新版本）" width="min(560px, 94vw)">
+    <form @submit.prevent="saveEdit">
+      <label for="draft-name">方案名称</label>
+      <input id="draft-name" v-model="editForm.campaignName" maxlength="128" placeholder="例如：澄露护肤定时召回" />
+      <template v-if="editableMinimum">
+        <label for="draft-active-days">近 7 天最少活跃天数（0-7）</label>
+        <input id="draft-active-days" v-model.number="editForm.activeDays" type="number" min="0" max="7" step="1" />
+      </template>
+      <p v-if="editTarget" class="muted">原人群条件 {{ audienceText(editTarget.dsl) }} · 渠道 {{ editTarget.dsl.channel }}</p>
+      <template v-if="!hasPromotion">
+        <label for="draft-message">触达文案（仅限已核准的无优惠提醒）</label>
+        <select id="draft-message" v-model="editForm.messageContent">
+          <option v-for="text in REMINDERS" :key="text" :value="text">{{ text }}</option>
+        </select>
+      </template>
+      <label for="draft-send-at">计划执行时间（Asia/Shanghai）</label>
+      <input id="draft-send-at" v-model="editForm.sendAt" type="datetime-local" />
+      <p class="muted">修改后将重新校验并预估人群，原版本审批授权立即失效，需要重新提交审批。</p>
+      <div class="form-actions">
+        <button type="button" class="secondary-button" :disabled="busyDraftId !== null" @click="editVisible = false">返回</button>
+        <button type="submit" class="primary-button" :disabled="busyDraftId !== null">保存为新版本</button>
+      </div>
+    </form>
+  </el-dialog>
 </template>

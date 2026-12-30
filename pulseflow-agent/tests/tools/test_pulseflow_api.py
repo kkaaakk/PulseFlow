@@ -72,7 +72,8 @@ async def test_query_has_only_internal_token_and_typed_aggregate_response() -> N
 # 验证 HTTP 故障映射为不包含响应原文的稳定错误。
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,expected", [(400, "java_tool_rejected_arguments"),
-                                              (401, "java_tool_rejected_arguments"),
+                                              (401, "java_tool_unauthorized"),
+                                              (403, "java_tool_unauthorized"),
                                               (500, "java_tool_unavailable")])
 async def test_http_failures_have_content_free_errors(status: int, expected: str) -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(

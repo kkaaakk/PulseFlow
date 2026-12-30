@@ -20,7 +20,7 @@ import java.util.List;
  *   <li>{@code schedule.type} = ONCE</li>
  *   <li>{@code channel} ∈ existing ChannelType enum</li>
  *   <li>{@code frequencyCap.maxTimes} &gt; 0 and {@code windowHours} &gt; 0</li>
- *   <li>{@code promotionFacts} may be empty only when status=NEEDS_CONFIRMATION</li>
+ *   <li>{@code promotionFacts} may be empty for an approved reminder template</li>
  * </ul>
  */
 @Data
@@ -47,6 +47,9 @@ public class CampaignDsl {
     private FrequencyCap frequencyCap;
 
     private List<PromotionFact> promotionFacts;
+
+    /** Exact operator-visible text of an approved no-offer reminder. */
+    private String messageContent;
 
     /** Missing fields requiring operator confirmation. */
     private List<String> missingFields;

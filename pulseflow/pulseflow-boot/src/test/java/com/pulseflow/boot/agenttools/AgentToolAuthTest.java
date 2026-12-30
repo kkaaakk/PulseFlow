@@ -18,7 +18,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class AgentToolAuthTest {
     private final AgentMetricService metrics = mock(AgentMetricService.class);
     private final AgentToolService business = mock(AgentToolService.class);
-    private final AgentToolController controller = new AgentToolController(metrics, business);
+    private final AgentToolController controller = new AgentToolController(metrics, business, mock(AgentReadScope.class), org.mockito.Mockito.mock(com.pulseflow.boot.web.CampaignAccess.class));
 
     /**
      * 构造带内部令牌过滤器的 MockMvc，隔离验证鉴权与业务调用顺序。
@@ -51,7 +51,8 @@ class AgentToolAuthTest {
     void correctTokenPassesAndUnconfiguredApiFailsClosed() throws Exception {
         when(business.performance(7L)).thenReturn(new PerformanceResponse(
                 AgentMetricService.metadata("campaign-summary", List.of()), 7L, false,
-                null, null, null, null, null, null, null, null, null));
+                null, null, null, null, null, null, null, null, null,
+                null, null, null, null, 0L, 0L, "DRAFT", "PROVISIONAL"));
         mvc("a-long-internal-machine-token")
                 .perform(get("/internal/v1/agent-tools/campaigns/7/performance")
                         .header(AgentToolAuthFilter.HEADER, "a-long-internal-machine-token"))

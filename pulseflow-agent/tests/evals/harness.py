@@ -17,6 +17,7 @@ BASELINE = {
     "toExclusive": "2026-08-31T00:00:00+08:00",
 }
 FAMILIES = {
+    "lookup_campaign": "lookup",
     "query_metric": "query",
     "compare_metric": "comparison",
     "breakdown_metric": "breakdown",
@@ -152,7 +153,7 @@ class FixtureServer:
             }
         elif path.endswith("/audience/preview"):
             body = {
-                "metadata": metadata("audience-preview"),
+                "metadata": {**metadata("audience-preview"), "dataVersion": "window-20260926-0800"},
                 "estimatedCount": 42,
                 "validation": {
                     "valid": True,

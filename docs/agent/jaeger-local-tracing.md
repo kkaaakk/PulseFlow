@@ -34,7 +34,7 @@ docker compose --env-file .env.jaeger.local `
 
 ## 离线验收的含义
 
-`verify` 只允许运行中的 Agent 使用 `test` 模型，普通离线验收不会调用收费模型或 Azure。它先对运行中的 Agent 发起真实 HTTP Investigation。默认 `TestModel` 不调用业务 Tool，返回 `INSUFFICIENT_EVIDENCE`，这一步不能证明 Python → Java → MySQL。
+`verify` 只允许运行中的 Agent 使用 `test` 模型，普通离线验收不会调用收费模型。它先对运行中的 Agent 发起真实 HTTP Investigation。默认 `TestModel` 不调用业务 Tool，返回 `INSUFFICIENT_EVIDENCE`，这一步不能证明 Python → Java → MySQL。
 
 随后一次性 `trace-check` 容器复用 `tests/evals/harness.py` 的 `OfflinePolicy` / 官方 `FunctionModel`，启动同一个 `create_app` FastAPI，在测试进程的既有模型注入点替换模型。**Java API、机器 Token 校验、PII guardrail、业务 Service、MySQL、HTTPX、OTLP exporter 均真实执行**，没有 MockTransport 或伪造业务响应。运行中的 Agent 模型与代码不变。测试只读取 Java 聚合事实，并在专用 Agent 数据库保存合成 Investigation；业务数据库没有数据写入或 fixture 灌入。
 
@@ -110,7 +110,7 @@ docker compose --env-file .env.jaeger.local -f testing/docker-compose.test.yml `
 - `verify` 失败：检查输出的非敏感断言名、Agent readiness、Java `/actuator/health` 和 Jaeger `/api/services`。不会把容器启动成功当作验收通过。
 - Docker Hub 下载失败：检查 Docker Desktop 代理/网络。此次认证端点曾超时，公共 `mirror.gcr.io/library/...` 缓存最终提供了相同固定版本的 Python、JRE、Maven 基础镜像；随后原始 Dockerfile 的完整构建和默认 `start` 命令均成功。已有镜像时可用 `start -NoBuild`；没有修改项目 Dockerfile 或引入非官方基础镜像。
 - XXL-JOB admin 未启动：本地可能出现注册失败日志；不妨碍这次只读 Investigation/JDBC 验收，未额外部署调度平台。
-- 真实模型：本次环境未配置 Provider/Azure 凭据，真实模型端到端 **NOT_RUN**。如要补充，先安全配置已有 `PULSEFLOW_AGENT_MODEL`、Provider API Key、Azure PII endpoint/key 和机器 Token，再通过已有登录后的 `/api/investigations` 或 Web 控制台执行。保留所有 PII 和权限检查，可能产生模型/Azure 费用。`REAL_AGENT_EVAL` 使用 fixture Java 数据，仍不能替代真实 Java 联调。
+- 真实模型：本次环境未配置 Provider 凭据，真实模型端到端 **NOT_RUN**。如要补充，先安全配置已有 `PULSEFLOW_AGENT_MODEL`、Provider API Key 和机器 Token，再通过已有登录后的 `/api/investigations` 或 Web 控制台执行。保留所有 PII 和权限检查，可能产生模型费用。`REAL_AGENT_EVAL` 使用 fixture Java 数据，仍不能替代真实 Java 联调。
 
 ```powershell
 # 无须 Docker daemon 的 Compose 契约检查

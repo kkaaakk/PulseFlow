@@ -32,7 +32,11 @@ Phase 02.4 的 100 线程短压中，每组 3 轮，每轮 1,600 个事件。下
 
 Python + Pydantic AI Agent Service 已在 Java 服务外建立基础，并通过 [内部业务 Tool API](docs/agent/agent-tool-contract.md) 自主调查、记录 Evidence、Hypothesis、Diagnosis 并持久化 CampaignProposal。[类型化 Campaign Proposal 与人工确认](docs/agent/campaign-proposal-approval.md)由 Java 的登录归属、DSL 校验和草稿服务控制。Agent owns reasoning. Java owns deterministic business writes.
 
-**Phase 6/7 链路为 Evidence-backed Proposal → 用户点击生成 Java Draft → 人工确认。** 评测边界见 [Agent Evaluation](docs/agent/agent-evaluation.md)，运行方法见 [Agent README](pulseflow-agent/README.md)。Java 不包含 LLM Provider、Prompt Runtime、模型输出解析器或 AI Review。PII 要求见 [PII Guardrail Contract](docs/agent/pii-guardrail-contract.md)。
+**Phase 02 工作台** 支持营销查询、人群预估、结构化提案与复盘。运营从提案创建草稿并确认提交，另一位主管批准当前版本后才激活。Java 在调度与发送前复核授权和资格。
+
+演示与评测仅使用合成数据。真实与离线模型共用本地敏感信息规则、嵌套字段禁用清单和工具返回白名单。Java 用机器令牌与短期授权范围限制聚合读取。检测异常会阻断请求，日志与 Trace 排除原文和凭据。自由文本姓名、地址和上下文身份存在漏检风险。详见 [Phase 02 实施与验收](docs/ai-delivery/02-ai-solution-and-integration.md#13-phase-02-实施记录2026-12-29)。
+
+ 评测边界见 [Agent Evaluation](docs/agent/agent-evaluation.md)，运行方法见 [Agent README](pulseflow-agent/README.md)。Java 不包含 LLM Provider、Prompt Runtime、模型输出解析器或 AI Review。PII 要求见 [PII Guardrail Contract](docs/agent/pii-guardrail-contract.md)。
 
 ```text
 Python Growth Investigation Agent

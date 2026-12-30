@@ -22,7 +22,7 @@ import static org.mockito.Mockito.when;
 
 class AgentMetricServiceTest {
     private final NamedParameterJdbcTemplate jdbc = mock(NamedParameterJdbcTemplate.class);
-    private final AgentMetricService service = new AgentMetricService(jdbc);
+    private final AgentMetricService service = new AgentMetricService(jdbc, org.mockito.Mockito.mock(com.pulseflow.boot.web.CampaignAccess.class));
     private final TimeRange period = new TimeRange(OffsetDateTime.parse("2026-09-01T00:00:00+08:00"),
             OffsetDateTime.parse("2026-09-08T00:00:00+08:00"));
 

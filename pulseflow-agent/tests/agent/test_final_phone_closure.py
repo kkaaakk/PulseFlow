@@ -9,10 +9,9 @@ from pydantic_ai.models.function import FunctionModel
 
 from pulseflow_agent.agent.growth_investigator import GrowthInvestigator
 from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail, PiiBlockedError
+from pulseflow_agent.security.pii_guardrail import PiiBlockedError, PiiGuardrail
 from pulseflow_agent.security.structured_pii import StructuredPiiDetector
-from tests.agent.test_pii_hardening import entity
-from tests.test_foundation import azure_response, settings
+from tests.test_foundation import settings
 
 POSITIVE = [
     "Contact - 13800138000",
@@ -44,26 +43,16 @@ NEGATIVE = [
 ]
 
 
-# 验证完整联系方式标签在 Azure 漏检时仍由本地电话验证阻断。
 @pytest.mark.parametrize("text", POSITIVE)
-async def test_complete_contact_labels_still_block_without_azure_hit(text: str) -> None:
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=azure_response()))
-    ) as http:
-        with pytest.raises(PiiBlockedError, match="pii_detected"):
-            await AzurePiiGuardrail(settings(real=True), http).check(text)
+def test_complete_contact_labels_still_block(text: str) -> None:
+    with pytest.raises(PiiBlockedError):
+        PiiGuardrail().check(text)
 
 
-# 验证业务代码中的标签片段不能使不可靠 Azure 电话声明被信任。
 @pytest.mark.parametrize("text", NEGATIVE)
-async def test_label_fragments_inside_codes_do_not_trust_azure_phone_claim(text: str) -> None:
+def test_label_fragments_inside_codes(text: str) -> None:
     assert not StructuredPiiDetector().detect(text)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, json=azure_response([entity("PhoneNumber", text)]))
-        )
-    ) as http:
-        await AzurePiiGuardrail(settings(real=True), http).check(text)
+    PiiGuardrail().check(text)
 
 
 # 验证含联系方式的问题在真实 Agent 调用模型前被阻断。
@@ -71,17 +60,15 @@ async def test_contact_prompt_stops_actual_agent_before_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = settings(real=True)
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=azure_response()))
-    ) as http:
+    async with httpx.AsyncClient() as http:
         investigator = GrowthInvestigator(
             config,
-            AzurePiiGuardrail(config, http),
+            PiiGuardrail(),
             PulseFlowApiClient(config, http),
             model=FunctionModel(lambda _m, _i: ModelResponse(parts=[])),
         )
         mock_model = AsyncMock()
         monkeypatch.setattr(investigator._agent, "run", mock_model)
-        with pytest.raises(PiiBlockedError, match="pii_detected"):
+        with pytest.raises(PiiBlockedError):
             await investigator.run("Contact - 13800138000")
         mock_model.assert_not_awaited()

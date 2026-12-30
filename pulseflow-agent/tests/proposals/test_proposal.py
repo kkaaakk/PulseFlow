@@ -6,7 +6,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from pydantic import SecretStr
-from pydantic_ai import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -14,9 +14,15 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from pulseflow_agent.agent.growth_investigator import GrowthInvestigator
 from pulseflow_agent.clients.pulseflow_api import PulseFlowApiClient
 from pulseflow_agent.config import AgentSettings
-from pulseflow_agent.domain.contracts import CampaignPerformanceArgs, PromotionFact, ToolMetadata
+from pulseflow_agent.domain.campaign_proposal import CampaignProposal
+from pulseflow_agent.domain.contracts import (
+    CampaignPerformanceArgs,
+    PreviewAudienceArgs,
+    PromotionFact,
+    ToolMetadata,
+)
 from pulseflow_agent.domain.investigation import Diagnosis, InvestigationWorkspace
-from pulseflow_agent.security.pii_guardrail import AzurePiiGuardrail
+from pulseflow_agent.security.pii_guardrail import PiiGuardrail
 from pulseflow_agent.workspace.repository import SqlAlchemyInvestigationRepository
 from pulseflow_agent.workspace.service import InvestigationService
 
@@ -117,7 +123,7 @@ async def test_proposal_is_durable_and_java_write_is_absent(database_url: str) -
         return httpx.Response(500)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(java)) as http:
-        guardrail = AzurePiiGuardrail(config, http)
+        guardrail = PiiGuardrail()
         investigator = GrowthInvestigator(
             config, guardrail, PulseFlowApiClient(config, http),
             model=FunctionModel(ProposalModel(evidence_id).respond),
@@ -152,7 +158,7 @@ async def test_agent_cannot_invent_promotion_facts(database_url: str) -> None:
     investigation_id, evidence_id = await seed(repo)
     config = settings(database_url)
     async with httpx.AsyncClient() as http:
-        guardrail = AzurePiiGuardrail(config, http)
+        guardrail = PiiGuardrail()
         investigator = GrowthInvestigator(
             config, guardrail, PulseFlowApiClient(config, http),
             model=FunctionModel(ProposalModel(evidence_id).respond),
@@ -162,4 +168,64 @@ async def test_agent_cannot_invent_promotion_facts(database_url: str) -> None:
                 investigation_id, "设计召回方案", 1024, []
             )
     assert (await repo.load(investigation_id)).proposals == []
+    await engine.dispose()
+
+
+async def test_proposal_uses_latest_preview_rules_after_followup(database_url: str) -> None:
+    engine = create_async_engine(database_url)
+    repo = SqlAlchemyInvestigationRepository(engine)
+    investigation_id, _ = await seed(repo)
+    await repo.begin_followup(investigation_id)
+    ws = InvestigationWorkspace(goal="Investigate recall", id=investigation_id, repository=repo)
+    plan = CampaignProposal.model_validate(proposal(str(uuid4())))
+    evidence = await ws.add_evidence(
+        "preview_audience",
+        ToolMetadata.model_validate(
+            {
+                "queryId": str(uuid4()),
+                "generatedAt": "2026-09-26T00:00:00Z",
+                "dataVersion": "window-20260926-0800",
+                "source": "audience-preview",
+                "warnings": [],
+            }
+        ),
+        "estimatedCount=2",
+        PreviewAudienceArgs(dsl=plan.to_dsl()),
+    )
+    await ws.finish(
+        "COMPLETED",
+        Diagnosis(
+            status="DIAGNOSED",
+            summary="Two candidates",
+            findings=[],
+            evidence_ids=[evidence.id],
+            unresolved_questions=[],
+            confidence="medium",
+            recommended_next_action=None,
+        ),
+    )
+    responder = ProposalModel(evidence.id)
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        assert (
+            first.instructions
+            and '"field":"activeDays7d","operator":"GTE","value":5' in first.instructions
+        )
+        return await responder.respond(messages, info)
+
+    config = settings(database_url)
+    async with httpx.AsyncClient() as http:
+        guard = PiiGuardrail()
+        agent = GrowthInvestigator(
+            config, guard, PulseFlowApiClient(config, http), model=FunctionModel(model)
+        )
+        result = await InvestigationService(repo, agent, guard).propose(
+            investigation_id,
+            "针对刚才的人群制定方案",
+            1024,
+            plan.promotion_facts,
+        )
+        assert result.proposals[-1].proposal.target_audience.conditions[0].value == 5
     await engine.dispose()

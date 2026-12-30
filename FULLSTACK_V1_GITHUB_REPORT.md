@@ -140,7 +140,7 @@ Natural Language
 - operatorId 由 Sa-Token server context 决定，不信任前端请求体。
 - Draft/Campaign ownership 真实验证通过。
 - DSL Validator 和 promotion facts 仍由后端决定。
-- 前端没有 AI API key、Azure key、数据库密码或 session secret。
+- 前端没有 AI API key、数据库密码或 session secret。
 - 未提交的用户原有 docs/testing/Maven 修改没有进入 PR。
 
 ## 15. Merge and Current Main

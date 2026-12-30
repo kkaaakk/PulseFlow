@@ -165,6 +165,24 @@ class AudienceGroup(WireModel):
     conditions: list[AudienceCondition] = Field(min_length=1, max_length=10)
 
 
+class RecallCondition(WireModel):
+    field: Literal["activeDays7d", "orderCount30d"]
+    operator: Literal["EQ", "GT", "GTE", "LT", "LTE"]
+    value: int = Field(strict=True, ge=0, le=7)
+    value_type: Literal["INTEGER"]
+
+    @model_validator(mode="after")
+    def paid_orders(self) -> "RecallCondition":
+        if self.field == "orderCount30d" and (self.operator != "EQ" or self.value != 0):
+            raise ValueError("only zero paid orders is supported")
+        return self
+
+
+class RecallAudience(WireModel):
+    logic: Literal["AND"]
+    conditions: list[RecallCondition] = Field(min_length=1, max_length=10)
+
+
 class CampaignSchedule(WireModel):
     type: Literal["ONCE"]
     send_at: str
@@ -189,7 +207,8 @@ class CampaignDsl(WireModel):
     schema_version: Literal[1] = 1
     campaign_name: str = Field(min_length=1, max_length=128)
     objective: Literal["CONVERSION", "RETENTION", "ACTIVATION", "BRANDING"]
-    audience: AudienceGroup
+    audience: RecallAudience
+    message_content: str | None = Field(default=None, max_length=256)
     channel: Literal["IN_APP", "PUSH", "EMAIL"]
     schedule: CampaignSchedule
     frequency_cap: FrequencyCap
@@ -204,6 +223,22 @@ class CampaignPerformanceArgs(WireModel):
     campaign_id: int = Field(gt=0)
 
 
+class CampaignLookupArgs(WireModel):
+    campaign_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    draft_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    name: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[^\r\n]+$")
+    recent: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def exactly_one_selector(self) -> "CampaignLookupArgs":
+        selectors = (self.campaign_id, self.draft_id, self.name, self.recent)
+        if sum(v is not None for v in selectors) != 1:
+            raise ValueError("Select by campaign ID, draft ID, exact name or recent.")
+        if self.name is not None and not self.name.strip():
+            raise ValueError("Campaign name required")
+        return self
+
+
 class ToolMetadata(WireModel):
     query_id: UUID
     generated_at: AwareDatetime
@@ -214,6 +249,7 @@ class ToolMetadata(WireModel):
         "attribution-record",
         "audience-preview",
         "campaign-draft",
+        "campaign-lookup",
     ]
     warnings: list[
         Literal[
@@ -223,6 +259,7 @@ class ToolMetadata(WireModel):
             "summary_unavailable",
             "preview_warning",
             "preview_unavailable",
+            "preview_truncated",
             "validation_failed",
         ]
     ]
@@ -235,12 +272,25 @@ class ToolMetadata(WireModel):
         if value is None:
             return value
         # Match Java AgentToolService/SqlAudiencePreviewService version formats.
-        if re.fullmatch(r"profile-(?:v[0-9]+|[0-9]{8}-[0-9]{4})", value):
+        if len(value) > 64:
+            raise UnsafeToolValueError("blocked_tool_value")
+        if re.fullmatch(r"profile-v[0-9]+", value):
             return value
+        if re.fullmatch(r"(?:profile|window)-[0-9]{8}-[0-9]{4}", value):
+            try:
+                datetime.strptime(value.split("-", 1)[1], "%Y%m%d-%H%M")
+                return value
+            except ValueError:
+                raise UnsafeToolValueError("blocked_tool_value") from None
         if value.startswith("campaign-summary:"):
             suffix = value.removeprefix("campaign-summary:")
             if re.fullmatch(r"v[0-9]+", suffix):
                 return value
+            if not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})", suffix
+            ):
+                raise UnsafeToolValueError("blocked_tool_value")
             try:
                 parsed = datetime.fromisoformat(suffix.replace("Z", "+00:00"))
                 if parsed.tzinfo is not None:
@@ -285,6 +335,23 @@ class CompareResponse(WireModel):
     sample_size: int = Field(ge=0)
 
 
+class CampaignCandidate(WireModel):
+    campaign_id: int | None = Field(default=None, gt=0)
+    draft_id: int | None = Field(default=None, gt=0)
+    name: str = Field(min_length=1, max_length=128, pattern=r"^[^\r\n]+$")
+    channel: Literal["IN_APP", "PUSH", "EMAIL"]
+    scheduled_at: AwareDatetime | None = None
+    status: str = Field(pattern=r"^[A-Z_]{1,32}$")
+    approval_status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
+    revision: int | None = Field(default=None, ge=1)
+    execution_status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
+
+
+class CampaignLookupResponse(WireModel):
+    metadata: ToolMetadata
+    candidates: list[CampaignCandidate] = Field(max_length=5)
+
+
 class PerformanceResponse(WireModel):
     metadata: ToolMetadata
     campaign_id: int = Field(gt=0)
@@ -298,6 +365,14 @@ class PerformanceResponse(WireModel):
     click_rate: Decimal | None
     conversion_rate: Decimal | None
     calculated_at: AwareDatetime | None
+    estimated_audience_count: int | None = Field(default=None, ge=0)
+    preview_at: AwareDatetime | None = None
+    execution_status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
+    approval_status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
+    attributed_conversions: int | None = Field(default=None, ge=0)
+    task_count: int | None = Field(default=None, ge=0)
+    status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
+    maturity: Literal["PROVISIONAL"] = "PROVISIONAL"
 
 
 class AttributionRow(WireModel):
@@ -316,26 +391,43 @@ class AttributionResponse(WireModel):
 class AudienceValidation(WireModel):
     valid: bool
     needs_confirmation: bool
-    errors: list[str]
-    missing_fields: list[str]
+    errors: list[Literal["invalid_campaign_dsl"]]
+    missing_fields: list[Literal["promotionFacts", "schedule.sendAt", "messageContent"]]
 
 
 class AudienceResponse(WireModel):
     metadata: ToolMetadata
-    estimated_count: int | None = Field(ge=0)
+    estimated_count: int | None = Field(strict=True, ge=0, le=50_000)
     validation: AudienceValidation
+
+    @model_validator(mode="after")
+    def check_preview(self) -> "AudienceResponse":
+        if self.metadata.source != "audience-preview":
+            raise ValueError("unexpected preview source")
+        failed = {"preview_unavailable", "preview_truncated", "validation_failed"}
+        if self.estimated_count is not None and (
+            not self.metadata.data_version
+            or self.metadata.data_version.startswith("campaign-summary:")
+            or failed.intersection(self.metadata.warnings)
+            or self.validation.errors
+        ):
+            raise ValueError("inconsistent estimate")
+        return self
 
 
 ToolResponse = (
     QueryResponse | CompareResponse | PerformanceResponse | AttributionResponse | AudienceResponse
+    | CampaignLookupResponse
 )
 
 
 def safe_query(args: WireModel) -> dict[str, Any]:
     """Store only typed aggregate selectors, never a full free-text Campaign DSL."""
+    if isinstance(args, CampaignLookupArgs) and args.name is not None:
+        return {"exactNameLookup": True}
     if isinstance(args, PreviewAudienceArgs):
         return {
-            "audience_conditions": len(args.dsl.audience.conditions),
+            "audience": args.dsl.audience.model_dump(mode="json", by_alias=True),
             "channel": args.dsl.channel,
             "objective": args.dsl.objective,
         }
