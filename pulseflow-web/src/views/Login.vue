@@ -10,7 +10,8 @@ const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
 const loading = ref(false)
-const form = reactive({ operatorId: 1024, password: 'pulseflow-local' })
+const workBuddy = import.meta.env.MODE === 'workbuddy'
+const form = reactive({ operatorId: 1024, password: workBuddy ? '' : 'pulseflow-local' })
 
 /**
  * 验证账号和密码非空后登录，成功跳转至 redirect 或总览页，失败显示提示并恢复按钮状态。
@@ -63,7 +64,11 @@ const submit = async () => {
             <el-icon v-if="!loading"><ArrowRight /></el-icon>
           </button>
         </el-form>
-        <div class="local-hint">本地演示默认身份：Operator ID <strong>1024</strong>，访问口令 <strong>pulseflow-local</strong>。真实部署请通过环境变量替换。</div>
+        <div v-if="workBuddy" class="local-hint">
+          请打开启动窗口中「Operator and admin」指向的 <strong>accounts.json</strong>，复制对应的口令。<br />
+          运营（1024）使用 <strong>operator.password</strong>，审批管理员（1）使用 <strong>admin.password</strong>。
+        </div>
+        <div v-else class="local-hint">本地演示默认身份：Operator ID <strong>1024</strong>，访问口令 <strong>pulseflow-local</strong>。真实部署请通过环境变量替换。</div>
       </div>
     </section>
   </div>

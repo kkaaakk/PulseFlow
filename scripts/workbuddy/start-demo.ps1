@@ -45,7 +45,7 @@ try {
     }
     $env:VITE_DEMO_MODE = 'false'
     $env:VITE_API_BASE_URL = '/api'
-    npm.cmd run build
+    npm.cmd run build -- --mode workbuddy
     if ($LASTEXITCODE -ne 0) { throw 'Web build failed. Check Node and npm errors above.' }
 } finally {
     $env:VITE_DEMO_MODE = $oldDemo
