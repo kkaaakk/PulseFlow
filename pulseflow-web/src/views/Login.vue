@@ -44,14 +44,14 @@ const submit = async () => {
       </div>
       <div class="login-copy">
         <h1>让每一次行为，<br />都成为下一步动作。</h1>
-        <p>从事件、画像到 Campaign 和归因，在同一个运营工作台里看见完整链路。</p>
+        <p>从事件、画像到营销活动和归因，在同一个运营工作台里看见完整链路。</p>
         <div class="login-flow" aria-hidden="true"><span /><span /><span /></div>
       </div>
     </section>
     <section class="login-form-wrap">
       <div class="login-form">
         <h2>登录 PulseFlow</h2>
-        <p class="login-form-intro">使用本地 Operator 身份进入智能运营控制台。</p>
+        <p class="login-form-intro">使用本地账号进入智能运营控制台。</p>
         <el-form label-position="top" @submit.prevent="submit">
           <el-form-item label="Operator ID">
             <el-input v-model.number="form.operatorId" size="large" type="number" autocomplete="username" placeholder="1024" />

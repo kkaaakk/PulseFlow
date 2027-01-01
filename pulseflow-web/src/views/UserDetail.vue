@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { businessLabel } from '@/utils/format'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -25,7 +26,7 @@ const windowMetrics = computed(() => user.value?.windowMetrics ?? {})
  */
 const load = async () => {
   loading.value = true
-  try { user.value = await getUser(userId.value) } catch (error) { ElMessage.error(error instanceof Error ? error.message : 'User 360 加载失败') } finally { loading.value = false }
+  try { user.value = await getUser(userId.value) } catch (error) { ElMessage.error(error instanceof Error ? error.message : '用户详情 加载失败') } finally { loading.value = false }
 }
 
 /**
@@ -40,10 +41,10 @@ onMounted(load)
 </script>
 
 <template>
-  <div v-if="loading" class="panel empty-state">正在加载 User 360…</div>
+  <div v-if="loading" class="panel empty-state">正在加载 用户详情…</div>
   <template v-else-if="user && profile">
     <div class="page-heading">
-      <div><button class="text-button" @click="router.push('/users')"><el-icon><ArrowLeft /></el-icon>返回 Users</button><div class="profile-summary" style="margin-top:16px"><span class="profile-avatar">{{ initials }}</span><div><h1 class="detail-title">{{ profile.nickname || `用户 #${profile.userId}` }}</h1><div class="profile-id">User ID #{{ profile.userId }} · 最近活跃 {{ formatDateTime(user.lastActiveAt) }}</div></div></div></div>
+      <div><button class="text-button" @click="router.push('/users')"><el-icon><ArrowLeft /></el-icon>返回用户列表</button><div class="profile-summary" style="margin-top:16px"><span class="profile-avatar">{{ initials }}</span><div><h1 class="detail-title">{{ profile.nickname || `用户 #${profile.userId}` }}</h1><div class="profile-id">用户编号 #{{ profile.userId }} · 最近活跃 {{ formatDateTime(user.lastActiveAt) }}</div></div></div></div>
     </div>
 
     <section class="panel">
@@ -74,7 +75,7 @@ onMounted(load)
       </div>
     </section>
 
-    <section class="panel" style="margin-top:16px"><div class="panel-header"><h2 class="panel-title">Event Timeline</h2><span class="panel-subtitle">最近 {{ user.recentEvents.items.length }} 条行为</span></div><div class="panel-body"><div v-if="user.recentEvents.items.length" class="timeline"><button v-for="event in user.recentEvents.items" :key="event.eventId" class="timeline-row" style="border:0;border-bottom:1px solid var(--pf-border);background:transparent;text-align:left" @click="openEvent(event)"><span class="timeline-time">{{ eventTime(event) }}</span><span class="timeline-dot" /><span><span class="timeline-type">{{ event.eventType }}</span><span class="timeline-sub">Event {{ event.eventId }}<span v-if="event.targetId"> · Target {{ event.targetId }}</span></span></span><span class="text-button">查看属性</span></button></div><div v-else class="empty-state">暂无最近行为</div></div></section>
-    <JsonDrawer v-model="drawerVisible" :title="selectedEvent ? `Event · ${selectedEvent.eventType}` : 'Event 属性'" :value="selectedEvent" />
+    <section class="panel" style="margin-top:16px"><div class="panel-header"><h2 class="panel-title">行为时间线</h2><span class="panel-subtitle">最近 {{ user.recentEvents.items.length }} 条行为</span></div><div class="panel-body"><div v-if="user.recentEvents.items.length" class="timeline"><button v-for="event in user.recentEvents.items" :key="event.eventId" class="timeline-row" style="border:0;border-bottom:1px solid var(--pf-border);background:transparent;text-align:left" @click="openEvent(event)"><span class="timeline-time">{{ eventTime(event) }}</span><span class="timeline-dot" /><span><span class="timeline-type">{{ businessLabel(event.eventType) }}</span><span class="timeline-sub">事件 {{ event.eventId }}<span v-if="event.targetId"> · 目标 {{ event.targetId }}</span></span></span><span class="text-button">查看属性</span></button></div><div v-else class="empty-state">暂无最近行为</div></div></section>
+    <JsonDrawer v-model="drawerVisible" :title="selectedEvent ? `事件 · ${businessLabel(selectedEvent.eventType)}` : '事件属性'" :value="selectedEvent" />
   </template>
 </template>

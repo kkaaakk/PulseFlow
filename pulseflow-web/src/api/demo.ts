@@ -122,7 +122,7 @@ export const demoData = {
   /**
    * 返回固定的演示运营指标，不代表真实业务查询结果。
    */
-  dashboardSummary: (): DashboardSummary => ({ todayEvents: 12842168, activeUsers: 356789, runningCampaigns: 23, todayDeliveries: 2156789, deliverySuccessRate: 0.986, todayClicks: 215678, todayConversions: 32456, todayAttributions: 32456 }),
+  dashboardSummary: (): DashboardSummary => ({ todayEvents: 12842168, activeUsers: 356789, runningCampaigns: 23, todayDeliveries: 2156789, todayAttempts: 2187413, deliverySuccessRate: 0.986, todayClicks: 215678, todayConversions: 32456, todayAttributions: 32456 }),
   /**
    * 生成二十四点事件曲线与固定七点触达、转化演示序列。
    */

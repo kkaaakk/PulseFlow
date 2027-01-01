@@ -25,6 +25,20 @@ const open = () => { const wrapper = mount(Investigations, { global: { plugins: 
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(api.getInvestigation).mockResolvedValue(structuredClone(sample)); vi.mocked(api.proposeCampaign).mockResolvedValue(structuredClone(proposed)); vi.mocked(api.createDraft).mockResolvedValue({ draftId: 77 }); vi.mocked(api.getDraft).mockResolvedValue(structuredClone(draft)); vi.mocked(api.confirmDraft).mockResolvedValue({ campaignId: 99 }) })
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.restoreAllMocks() })
 describe('Investigation workspace', () => {
+  it.each([{ current: false }, { expiresAt: '2001-01-01T00:00:00' }])('disables stale draft actions %o', async state => {
+    const item = structuredClone(proposed)
+    item.proposals[0].draftId = draft.draftId
+    vi.mocked(api.getInvestigation).mockResolvedValue(item)
+    vi.mocked(api.getDraft).mockResolvedValue({ ...draft, ...state })
+    const wrapper = open()
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text().includes('查看草稿'))!.trigger('click')
+    await flushPromises()
+    for (const action of ['重新预估人群', '提交审批']) {
+      const button = wrapper.findAll('button').find(b => b.text() === action)!
+      expect(button.attributes('disabled')).toBeDefined()
+    }
+  })
   it('shows visible evidence, hypotheses and diagnosis, and preserves scope in follow-up', async () => {
     const wrapper = open(); await flushPromises()
     expect(wrapper.text()).toContain('聚合转化率 2%')
@@ -39,13 +53,13 @@ describe('Investigation workspace', () => {
   it('blocks proposal generation for insufficient or historical evidence', async () => {
     vi.mocked(api.getInvestigation).mockResolvedValue({ ...structuredClone(sample), status: 'INSUFFICIENT_EVIDENCE', evidence: [] })
     const wrapper = open(); await flushPromises()
-    const button = wrapper.findAll('button').find(button => button.text() === '生成 Campaign Proposal')!
+    const button = wrapper.findAll('button').find(button => button.text() === '生成营销方案')!
     expect(button.attributes('disabled')).toBeDefined()
     expect(api.proposeCampaign).not.toHaveBeenCalled()
   })
   it('shows a persisted proposal and creates a draft only after a separate click', async () => {
     const wrapper = open(); await flushPromises()
-    await wrapper.findAll('button').find(button => button.text() === '生成 Campaign Proposal')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '生成营销方案')!.trigger('click')
     await flushPromises()
     await wrapper.findAll('form').find(form => form.find('#proposal-question').exists())!.trigger('submit')
     await flushPromises()

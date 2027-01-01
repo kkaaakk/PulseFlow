@@ -27,7 +27,7 @@ class WebQueryControllerTest {
     @Test
     void dashboardUsesTheUnifiedApiResponseEnvelope() {
         WebDtos.DashboardSummary summary = new WebDtos.DashboardSummary(
-                10, 3, 2, 4, BigDecimal.ONE, 1, 1, 1);
+                10, 3, 2, 4, 4, BigDecimal.ONE, 1, 1, 1);
         when(queryService.dashboardSummary()).thenReturn(summary);
 
         ApiResponse<WebDtos.DashboardSummary> response = controller.dashboardSummary();

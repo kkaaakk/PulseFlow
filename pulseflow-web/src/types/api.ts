@@ -17,6 +17,7 @@ export interface DashboardSummary {
   activeUsers: number
   runningCampaigns: number
   todayDeliveries: number
+  todayAttempts: number
   deliverySuccessRate: number
   todayClicks: number
   todayConversions: number
@@ -34,11 +35,18 @@ export interface DashboardTrends {
   conversions: TrendPoint[]
 }
 
-export interface CampaignListItem {
-  id: number
-  name: string
+export interface CampaignState {
   status: string
   triggerType: string
+  startTime?: string | null
+  endTime?: string | null
+  approvalStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null
+  progress?: { executionStatus: string | null; taskCount: number; openTaskCount: number } | null
+}
+
+export interface CampaignListItem extends CampaignState {
+  id: number
+  name: string
   channel: string
   audience: number
   /** 有首次发送尝试时间的任务数（含失败） */
@@ -54,21 +62,17 @@ export interface CampaignListItem {
   createdBy?: number
 }
 
-export interface CampaignView {
+export interface CampaignView extends CampaignState {
   messageTemplate?: string | null
   id: number
   name: string
   description?: string
-  status: string
-  triggerType: string
   channel: string
   eventTypes?: string
   cronExpression?: string
   delaySeconds?: number
   userDailyLimit?: number
   campaignWeeklyLimit?: number
-  startTime?: string
-  endTime?: string
   nextTriggerAt?: string
   lastTriggerAt?: string
   createdAt?: string
@@ -76,7 +80,6 @@ export interface CampaignView {
   createdBy?: number
   sourceDraftId?: number | null
   businessVersion?: number | null
-  approvalStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null
   approvedVersion?: number | null
   reviewedBy?: number | null
   reviewedAt?: string | null

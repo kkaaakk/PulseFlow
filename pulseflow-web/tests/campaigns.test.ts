@@ -123,10 +123,10 @@ describe('Campaigns workbench', () => {
     expect(text).toContain('活动工作台')
     expect(text).toContain('发送尝试')
     expect(text).toContain('成功发送')
-    expect(text).toContain('20.0%')
-    expect(text).toContain('30.0%')
-    // clicked/sent would be 5.0%; the list must not compute it locally.
-    expect(text).not.toContain('5.0%')
+    expect(text).toContain('20.00%')
+    expect(text).toContain('30.00%')
+    // clicked/sent would be 5.00%; the list must not compute it locally.
+    expect(text).not.toContain('5.00%')
   })
 
   it('operator sees own drafts and can submit approval but never sees approval buttons', async () => {
@@ -139,6 +139,24 @@ describe('Campaigns workbench', () => {
     expect(wrapper.text()).toContain('待审批')
     expect(findButton(wrapper, '批准')).toBeUndefined()
     expect(findButton(wrapper, '驳回')).toBeUndefined()
+  })
+
+  it('hides expired draft actions but keeps the approval status of submitted versions', async () => {
+    const expiresAt = '2020-01-01T12:00:00'
+    vi.mocked(api.listCampaignDrafts).mockResolvedValue([
+      { ...structuredClone(editableDraft), expiresAt },
+      { ...structuredClone(pendingDraft), expiresAt },
+    ])
+    const wrapper = mountWithRole(Campaigns, 'OPERATOR')
+    await flushPromises()
+    await wrapper.findAll('input[type="radio"]')[1].setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('已过期')
+    expect(wrapper.text()).toContain('待审批')
+    for (const action of ['修改方案', '重新预估', '提交审批', '修改并生成新版本']) {
+      expect(findButton(wrapper, action)).toBeUndefined()
+    }
+    wrapper.unmount()
   })
 
   it('operator edits an editable draft into a new version with an idempotent request id', async () => {
@@ -218,9 +236,9 @@ describe('Campaign detail', () => {
     expect(text).toContain('发送尝试')
     expect(text).toContain('成功发送')
     expect(text).toContain('发送成功率')
-    expect(text).toContain('85.7%')
-    expect(text).toContain('20.0%')
-    expect(text).toContain('25.0%')
+    expect(text).toContain('85.71%')
+    expect(text).toContain('20.00%')
+    expect(text).toContain('25.00%')
     expect(text).toContain('待审批')
     expect(text).toContain('归因转化人数')
     expect(text).toContain('归因记录数')

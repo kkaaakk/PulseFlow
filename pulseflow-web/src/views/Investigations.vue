@@ -5,6 +5,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { cancelInvestigation, confirmDraft, createDraft, followUpInvestigation, getDraft, getInvestigation, proposeCampaign, refreshDraft, startInvestigation, watchInvestigation } from '@/api/investigations'
 import { isDemoMode } from '@/api/demo'
 import type { CampaignDraft, Investigation, PromotionFact } from '@/types/investigation'
+import { businessLabel, formatDateTime, frequencyLabel } from '@/utils/format'
+import { draftStatusLabel, isDraftExpired } from '@/utils/status'
 import { conditionText } from '@/utils/audience'
 
 const route = useRoute()
@@ -16,6 +18,11 @@ const busy = ref(false)
 const error = ref('')
 const streamNotice = ref('')
 const draft = ref<CampaignDraft | null>(null)
+const now = ref(Date.now())
+const clock = window.setInterval(() => { now.value = Date.now() }, 30_000)
+onBeforeUnmount(() => window.clearInterval(clock))
+const canUpdateDraft = computed(() => draft.value && draft.value.current !== false &&
+  !draft.value.approvalStatus && draft.value.status !== 'CONFIRMED' && !isDraftExpired(draft.value, now.value))
 const proposalDialog = ref(false)
 const proposalQuestion = ref('根据当前证据，为调查目标生成一个改进活动方案。')
 const offerDescription = ref('')
@@ -184,7 +191,7 @@ async function rePreview() {
  */
 async function confirm() {
   if (!draft.value || draft.value.errors.length || campaignId.value) return
-  try { await ElMessageBox.confirm('确认将当前版本方案提交主管审批？提交后由有审批权限的人员批准才会激活并按计划时间执行。', '提交方案审批', { confirmButtonText: '提交审批', cancelButtonText: '返回检查' }) }
+  try { await ElMessageBox.confirm('确认将当前版本方案提交主管审批？提交后由有审批权限的人员批准才会激活，实际执行以调度记录为准。', '提交方案审批', { confirmButtonText: '提交审批', cancelButtonText: '返回检查' }) }
   catch { return }
   busy.value = true
   try { campaignId.value = (await confirmDraft(draft.value.draftId)).campaignId; draft.value.status = 'CONFIRMED'; draft.value.approvalStatus = 'PENDING'; ElMessage.success('已提交审批，等待主管处理') }
@@ -196,20 +203,20 @@ async function confirm() {
 <template>
   <section class="investigation-page">
     <div class="investigation-heading">
-      <div><span class="eyebrow">GROWTH WORKSPACE</span><h1>增长调查</h1><p>围绕业务问题收集证据，验证假设，再决定下一步。</p></div>
+      <div><span class="eyebrow">营销分析工作台</span><h1>增长调查</h1><p>围绕业务问题收集证据，验证假设，再决定下一步。</p></div>
       <el-button v-if="investigation" @click="router.push('/investigations')">新建调查</el-button>
     </div>
     <el-alert v-if="isDemoMode" title="演示模式 · 未连接业务数据，结果仅用于展示调查流程" type="info" :closable="false" />
     <el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
     <div class="investigation-grid">
       <section class="workspace-card conversation-card" aria-label="调查对话">
-        <div class="card-heading"><h2>Conversation</h2><el-tag v-if="investigation" :type="running ? 'primary' : 'info'">{{ statusLabels[investigation.status] || investigation.status }}</el-tag></div>
+        <div class="card-heading"><h2>调查对话</h2><el-tag v-if="investigation" :type="running ? 'primary' : 'info'">{{ statusLabels[investigation.status] || investigation.status }}</el-tag></div>
         <div class="conversation" aria-live="polite">
           <div v-if="!investigation" class="empty-conversation"><span class="empty-mark">↗</span><h3>从一个问题开始</h3><p>例如：最近 7 天的召回活动转化下降，主要发生在哪个渠道？</p><el-button text @click="question = '最近 7 天的召回活动转化下降，主要发生在哪个渠道？'">使用这个问题</el-button></div>
-          <article v-for="(message, index) in investigation?.messages" :key="index" class="message" :class="message.role.toLowerCase()"><span class="message-role">{{ message.role === 'USER' ? '你' : 'Growth Investigator' }}</span><p>{{ message.content }}</p></article>
+          <article v-for="(message, index) in investigation?.messages" :key="index" class="message" :class="message.role.toLowerCase()"><span class="message-role">{{ message.role === 'USER' ? '你' : '增长分析助手' }}</span><p>{{ message.content }}</p></article>
           <div v-if="running" class="running-note" role="status">正在收集证据与验证假设…</div>
         </div>
-        <div v-if="investigation?.tool_trajectory.length" class="tool-activity"><h3>Tool activity</h3><span v-for="(tool, index) in investigation.tool_trajectory" :key="index" class="tool-chip">{{ tool }}</span></div>
+        <div v-if="investigation?.tool_trajectory.length" class="tool-activity"><h3>已调用工具</h3><span v-for="(tool, index) in investigation.tool_trajectory" :key="index" class="tool-chip">{{ tool }}</span></div>
         <div v-if="streamNotice" class="muted">{{ streamNotice }}</div>
         <form class="question-form" @submit.prevent="submit">
           <label for="question">{{ investigation ? '继续追问' : '调查问题' }}</label>
@@ -220,35 +227,35 @@ async function confirm() {
         </form>
       </section>
       <aside class="workspace-card investigation-details" aria-label="调查工作区">
-        <div class="card-heading"><h2>Investigation</h2><span class="muted">{{ investigation ? `范围 v${investigation.scope_version}` : '等待问题' }}</span></div>
-        <h3>Goal</h3><p>{{ investigation?.goal || '调查目标将在这里显示。' }}</p>
-        <h3>Scope</h3><p>{{ investigation?.scope || '整体业务范围' }}</p>
-        <div class="section-heading"><h3>Evidence</h3><span class="count">{{ investigation?.evidence.length || 0 }}</span></div>
+        <div class="card-heading"><h2>调查详情</h2><span class="muted">{{ investigation ? `范围 v${investigation.scope_version}` : '等待问题' }}</span></div>
+        <h3>目标</h3><p>{{ investigation?.goal || '调查目标将在这里显示。' }}</p>
+        <h3>范围</h3><p>{{ investigation?.scope || '整体业务范围' }}</p>
+        <div class="section-heading"><h3>证据</h3><span class="count">{{ investigation?.evidence.length || 0 }}</span></div>
         <p v-if="!investigation?.evidence.length" class="muted">暂无业务证据。结论需要可追溯的聚合查询支持。</p>
         <article v-for="(item, index) in investigation?.evidence" :id="`evidence-${item.id}`" :key="item.id" class="evidence-card" :class="{ historical: item.scope_version !== investigation?.scope_version }">
-          <div><strong>E{{ index + 1 }}</strong><span class="evidence-source">{{ item.source }}</span><el-tag v-if="item.scope_version !== investigation?.scope_version" size="small" type="info">历史背景</el-tag></div><p>{{ item.observation }}</p><small>版本 {{ item.data_version || '未知' }} · {{ new Date(item.collected_at).toLocaleString() }}</small><details><summary>来源与警告</summary><p>Query {{ item.java_query_id }}</p><p v-for="warning in item.warnings" :key="warning">{{ warning }}</p></details>
+          <div><strong>E{{ index + 1 }}</strong><span class="evidence-source">{{ item.source }}</span><el-tag v-if="item.scope_version !== investigation?.scope_version" size="small" type="info">历史背景</el-tag></div><p>{{ item.observation }}</p><small>版本 {{ item.data_version || '未知' }} · {{ formatDateTime(item.collected_at) }}</small><details><summary>来源与警告</summary><p>查询编号 {{ item.java_query_id }}</p><p v-for="warning in item.warnings" :key="warning">{{ warning }}</p></details>
         </article>
-        <div class="section-heading"><h3>Hypotheses</h3><span class="count">{{ investigation?.hypotheses.length || 0 }}</span></div>
+        <div class="section-heading"><h3>待检验假设</h3><span class="count">{{ investigation?.hypotheses.length || 0 }}</span></div>
         <p v-if="!investigation?.hypotheses.length" class="muted">尚未提出待验证假设。</p>
         <article v-for="item in investigation?.hypotheses" :key="item.id" class="hypothesis-card"><el-tag size="small" :type="item.status === 'SUPPORTED' ? 'success' : 'info'">{{ statusLabels[item.status] }}</el-tag><p>{{ item.statement }}</p><small>{{ item.reason }}</small><div><a v-for="id in [...item.supporting_evidence_ids, ...item.contradicting_evidence_ids]" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div></article>
-        <h3>Open questions</h3><ul v-if="diagnosis?.unresolved_questions.length"><li v-for="item in diagnosis.unresolved_questions" :key="item">{{ item }}</li></ul><p v-else class="muted">调查中的未解问题将在这里显示。</p>
+        <h3>待核实问题</h3><ul v-if="diagnosis?.unresolved_questions.length"><li v-for="item in diagnosis.unresolved_questions" :key="item">{{ item }}</li></ul><p v-else class="muted">调查中的未解问题将在这里显示。</p>
       </aside>
     </div>
     <section class="workspace-card diagnosis-card" aria-label="调查诊断">
-      <div class="card-heading"><h2>Diagnosis</h2><span v-if="diagnosis" class="muted">置信度：{{ { low: '低', medium: '中', high: '高' }[diagnosis.confidence] }}</span></div>
+      <div class="card-heading"><h2>分析结论</h2><span v-if="diagnosis" class="muted">置信度：{{ { low: '低', medium: '中', high: '高' }[diagnosis.confidence] }}</span></div>
       <p v-if="!diagnosis" class="muted">调查完成后，展示证据支持的结论与尚未解决的问题。</p>
       <template v-else><p v-if="running" class="muted">上一轮诊断，当前追问尚未完成。</p><p class="diagnosis-summary">{{ diagnosis.summary }}</p><article v-for="finding in diagnosis.findings" :key="finding.claim" class="finding"><p>{{ finding.claim }}</p><a v-for="id in finding.evidence_ids" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></article><p v-if="diagnosis.recommended_next_action"><strong>建议下一步：</strong>{{ diagnosis.recommended_next_action }}</p></template>
-      <div class="form-actions"><el-button :disabled="!diagnosis || running || busy" @click="improve">生成改进方案</el-button><el-button type="primary" :disabled="!canPropose" @click="proposalDialog = true">生成 Campaign Proposal</el-button></div>
+      <div class="form-actions"><el-button :disabled="!diagnosis || running || busy" @click="improve">生成改进方案</el-button><el-button type="primary" :disabled="!canPropose" @click="proposalDialog = true">生成营销方案</el-button></div>
       <p v-if="!canPropose" class="muted">形成有当前范围证据支持的诊断后，可生成活动方案。</p>
-      <div v-if="investigation?.proposals.length" class="proposal-list"><h3>Campaign Proposals</h3><article v-for="item in investigation.proposals" :key="item.id"><h3>{{ item.proposal.campaignName }}</h3><p>{{ item.proposal.rationale }}</p><p>目标 {{ item.proposal.objective }} · 渠道 {{ item.proposal.channel }} · 状态 {{ item.status }}</p><p>计划 {{ item.proposal.schedule.sendAt }} · 每 {{ item.proposal.frequencyCap.windowHours }} 小时最多 {{ item.proposal.frequencyCap.maxTimes }} 次</p><p>目标人群（近期活跃未支付用户）：{{ item.proposal.targetAudience.conditions.map(conditionText).join('、') }}</p><p>触达文案：{{ item.proposal.messageContent || '未填写' }}</p><p>优惠事实：{{ item.proposal.promotionFacts.length ? item.proposal.promotionFacts.map(f => f.description || f.type).join('、') : '无（不编造优惠权益）' }}</p><div><a v-for="id in item.proposal.supportingEvidenceIds" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div><span v-if="item.scopeVersion !== investigation.scope_version" class="muted">历史范围方案</span><el-button v-if="item.status === 'GENERATED'" :disabled="busy" type="primary" @click="generateDraft(item.id)">创建草稿</el-button><el-button v-if="item.draftId" :disabled="busy" @click="review(item.draftId)">查看草稿 #{{ item.draftId }}</el-button></article></div>
+      <div v-if="investigation?.proposals.length" class="proposal-list"><h3>营销方案</h3><article v-for="item in investigation.proposals" :key="item.id"><h3>{{ item.proposal.campaignName }}</h3><p>{{ item.proposal.rationale }}</p><p>目标 {{ businessLabel(item.proposal.objective) }} · 渠道 {{ businessLabel(item.proposal.channel) }} · 状态 {{ businessLabel(item.status) }}</p><p>计划 {{ formatDateTime(item.proposal.schedule.sendAt) }}（上海） · {{ frequencyLabel(item.proposal.frequencyCap) }}</p><p>目标人群（近期活跃未支付用户）：{{ item.proposal.targetAudience.conditions.map(conditionText).join('、') }}</p><p>触达文案：{{ item.proposal.messageContent || '未填写' }}</p><p>优惠事实：{{ item.proposal.promotionFacts.length ? item.proposal.promotionFacts.map(f => f.description || f.type).join('、') : '无（不编造优惠权益）' }}</p><div><a v-for="id in item.proposal.supportingEvidenceIds" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div><span v-if="item.scopeVersion !== investigation.scope_version" class="muted">历史范围方案</span><el-button v-if="item.status === 'GENERATED'" :disabled="busy" type="primary" @click="generateDraft(item.id)">创建草稿</el-button><el-button v-if="item.draftId" :disabled="busy" @click="review(item.draftId)">查看草稿 #{{ item.draftId }}</el-button></article></div>
     </section>
     <section v-if="draft" class="workspace-card draft-card" aria-label="草稿审核">
-      <div class="card-heading"><h2>方案草稿 · #{{ draft.draftId }}<small v-if="draft.revision"> · v{{ draft.revision }}</small></h2><el-tag>{{ draft.approvalStatus === 'PENDING' ? '待审批' : draft.approvalStatus === 'APPROVED' ? '已批准' : draft.approvalStatus === 'REJECTED' ? '已驳回' : draft.status === 'CONFIRMED' ? '已提交审核' : '待提交审批' }}</el-tag></div>
-      <h3>{{ draft.dsl.campaignName }}</h3><div class="draft-facts"><p><strong>目标</strong>{{ draft.dsl.objective }}</p><p><strong>渠道</strong>{{ draft.dsl.channel }}</p><p><strong>计划</strong>{{ draft.dsl.schedule.type }} {{ draft.dsl.schedule.sendAt }} {{ draft.dsl.schedule.timezone }}</p><p><strong>频控</strong>每 {{ draft.dsl.frequencyCap.windowHours }} 小时最多 {{ draft.dsl.frequencyCap.maxTimes }} 次</p><p><strong>预估人群</strong>{{ draft.estimatedAudienceCount === null ? '暂不可用' : draft.estimatedAudienceCount.toLocaleString() }} · 数据时间 {{ draft.dataVersion || '未知' }}<template v-if="draft.previewAt"> · 预估于 {{ new Date(draft.previewAt).toLocaleString() }}</template></p><p><strong>触达文案</strong>{{ draft.dsl.messageContent || '未填写' }}</p></div>
+      <div class="card-heading"><h2>方案草稿 · #{{ draft.draftId }}<small v-if="draft.revision"> · v{{ draft.revision }}</small></h2><el-tag>{{ draftStatusLabel(draft, now) }}</el-tag></div>
+      <h3>{{ draft.dsl.campaignName }}</h3><div class="draft-facts"><p><strong>目标</strong>{{ businessLabel(draft.dsl.objective) }}</p><p><strong>渠道</strong>{{ businessLabel(draft.dsl.channel) }}</p><p><strong>计划</strong>{{ formatDateTime(draft.dsl.schedule.sendAt) }}（上海，单次）</p><p><strong>频控</strong>{{ frequencyLabel(draft.dsl.frequencyCap) }}</p><p><strong>预估人群</strong>{{ draft.estimatedAudienceCount === null ? '暂不可用' : draft.estimatedAudienceCount.toLocaleString() }} · 数据时间 {{ draft.dataVersion || '未知' }}<template v-if="draft.previewAt"> · 预估于 {{ formatDateTime(draft.previewAt) }}</template></p><p><strong>触达文案</strong>{{ draft.dsl.messageContent || '未填写' }}</p></div>
       <h3>目标人群 · 账号启用 · {{ draft.dsl.audience.logic === 'AND' ? '同时满足' : '满足任一' }}</h3><ul><li v-for="(condition, index) in draft.dsl.audience.conditions" :key="index">{{ conditionText(condition) }}</li></ul><h3>优惠事实</h3><p v-if="!draft.dsl.promotionFacts?.length">无优惠承诺</p><p v-for="(fact, index) in draft.dsl.promotionFacts" :key="index">{{ fact.type }} · {{ fact.description }} {{ fact.discount }}</p><el-alert v-for="warning in draft.warnings" :key="warning" :title="warning" type="warning" :closable="false" /><el-alert v-for="item in draft.errors" :key="item" :title="item" type="error" :closable="false" />
-      <p class="muted">确认后仅提交审批，不会立即发送；主管批准后活动才会激活。修改方案请前往活动工作台的“我的方案草稿”，修改会产生新版本并需重新审批。</p><div class="form-actions"><el-button :disabled="busy || draft.status === 'CONFIRMED'" @click="rePreview">重新预估人群</el-button><el-button type="primary" :disabled="busy || !!draft.errors.length || draft.status === 'CONFIRMED'" @click="confirm">提交审批</el-button><router-link v-if="campaignId" :to="`/campaigns/${campaignId}`">查看待审批活动 #{{ campaignId }} →</router-link></div>
+      <p class="muted">确认后仅提交审批，不会立即发送；主管批准后活动才会激活。修改方案请前往活动工作台的“我的方案草稿”，修改会产生新版本并需重新审批。</p><div class="form-actions"><el-button :disabled="busy || !canUpdateDraft" @click="rePreview">重新预估人群</el-button><el-button type="primary" :disabled="busy || !canUpdateDraft || !!draft.errors.length || draft.status !== 'VALIDATED'" @click="confirm">提交审批</el-button><router-link v-if="campaignId" :to="`/campaigns/${campaignId}`">查看待审批活动 #{{ campaignId }} →</router-link></div>
     </section>
-    <el-dialog v-model="proposalDialog" title="生成活动方案" width="min(560px, 94vw)"><form @submit.prevent="propose"><label for="proposal-question">方案要求</label><textarea id="proposal-question" v-model="proposalQuestion" rows="3" maxlength="4000" /><p class="muted">仅提供已批准的优惠事实；留空表示没有优惠承诺。</p><label for="offer-description">已批准的优惠说明（可选）</label><input id="offer-description" v-model="offerDescription" maxlength="1000" placeholder="如：活动期间可使用的已批准优惠券" /><label for="offer-amount">优惠金额（可选）</label><input id="offer-amount" v-model.number="offerAmount" type="number" min="0" step="0.01" /><div class="form-actions"><el-button :disabled="busy" @click="proposalDialog = false">返回</el-button><el-button type="primary" native-type="submit" :loading="busy" :disabled="!proposalQuestion.trim()" @click.prevent="propose">生成 Proposal</el-button></div></form></el-dialog>
+    <el-dialog v-model="proposalDialog" title="生成活动方案" width="min(560px, 94vw)"><form @submit.prevent="propose"><label for="proposal-question">方案要求</label><textarea id="proposal-question" v-model="proposalQuestion" rows="3" maxlength="4000" /><p class="muted">仅提供已批准的优惠事实；留空表示没有优惠承诺。</p><label for="offer-description">已批准的优惠说明（可选）</label><input id="offer-description" v-model="offerDescription" maxlength="1000" placeholder="如：活动期间可使用的已批准优惠券" /><label for="offer-amount">优惠金额（可选）</label><input id="offer-amount" v-model.number="offerAmount" type="number" min="0" step="0.01" /><div class="form-actions"><el-button :disabled="busy" @click="proposalDialog = false">返回</el-button><el-button type="primary" native-type="submit" :loading="busy" :disabled="!proposalQuestion.trim()" @click.prevent="propose">生成方案</el-button></div></form></el-dialog>
   </section>
 </template>
 
