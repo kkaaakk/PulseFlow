@@ -2,19 +2,19 @@
 
 ## User workflow
 
-Open **Investigations** after Java login. Start a question, then use the persistent investigation URL to
+Open **增长调查** after Java login. Start a question, then use the persistent investigation URL to
 return to its visible conversation, scope, tool activity, Evidence, Hypotheses and Diagnosis. Follow-ups
 keep the same investigation ID. Changing scope makes older evidence historical background. A running
 investigation can be cancelled and later resumed.
 
-An evidence-supported completed Diagnosis enables **生成 Campaign Proposal**. The operator provides
+An evidence-supported completed Diagnosis enables **生成营销方案**. The operator provides
 only approved promotion facts. Agent persists the evidence-backed Proposal and stops. A separate
-**生成 Campaign Draft** click asks Java to load that stored Proposal, validate ownership, Evidence and
+**创建草稿** click asks Java to load that stored Proposal, validate ownership, Evidence and
 DSL, preview the audience, then save a Draft.
 The review panel shows audience conditions, channel, schedule, frequency cap, facts, warnings and data
-version. **确认创建 Campaign** opens a separate confirmation dialog. Cancelling that dialog performs
-no confirm request. Confirming uses the existing Java user-authenticated draft endpoint and creates a
-Campaign in **DRAFT** status; it does not activate or deliver it.
+version. **提交审批** opens a separate confirmation dialog. Confirming submits the current draft
+through the Java user-authenticated endpoint and creates a **DRAFT** campaign. A different
+administrator opens **营销活动 → 草稿与审批** and approves the current revision before activation.
 
 Demo mode is visibly labelled and returns insufficient evidence, with no invented business data.
 

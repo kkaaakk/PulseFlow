@@ -8,6 +8,15 @@ For the independent WorkBuddy stdio adapter, follow the [Windows demo and accept
 After `uv sync --locked`, the client runs the virtual environment's Python with
 `-I -m pulseflow_agent.mcp_server`. It needs only `PULSEFLOW_MCP_URL` (loopback HTTP with port)
 and `PULSEFLOW_MCP_TOKEN_FILE` (absolute path to a restricted Java credential).
+WorkBuddy and the investigation Agent use marketing SOP 2027-01-01.1. Build Skill 1.1.1
+from the repository root with `.\scripts\workbuddy\build-skill.ps1`, verify it with
+`-Check`, then import the generated ZIP in WorkBuddy. Java reads operator-bound client
+scopes for every call. The demo client starts read-only and draft writes require
+`draft:write`. Both entry points use the stored execution deadline for schedule status,
+and neither entry point can approve or dispatch an activity.
+Release the new Java and Python versions together. For a staged rollout, upgrade and check
+readiness of the Python investigation service first. Keep WorkBuddy MCP disconnected during
+the demo upgrade and reconnect it after startup. An old Python process rejects the new fields.
 The following database, internal service and model settings apply to the investigation service.
 
 ```powershell
