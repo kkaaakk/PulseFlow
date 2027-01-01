@@ -84,10 +84,10 @@ def next_step(state: CampaignState) -> str:
         return "已驳回，请在 PulseFlow 后台查看原因并修改。"
     if state.approval_status == "PENDING":
         return "等待另一位管理员在 PulseFlow 后台审批。"
-    if state.execution_status or state.campaign_status == "CLOSED":
+    if state.execution_id or state.execution_status or state.campaign_status == "CLOSED":
         return "核对执行状态，使用 review_campaign 查询当前累计绩效。"
     if state.campaign_status == "ACTIVE" and state.approval_status == "APPROVED":
-        return "已批准并激活，按计划由 Java 复核执行，实际发送以绩效为准。"
+        return "已批准并激活，尚无执行实例。计划时间不代表已发送，未执行时不评价效果。"
     return "请运营在 PulseFlow 后台核对当前版本和审批流程。"
 
 

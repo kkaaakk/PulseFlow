@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from secrets import token_hex
 from threading import Thread
 from uuid import UUID, uuid4
 
@@ -20,7 +21,7 @@ PERIOD = {
     "toExclusive": "2026-12-21T00:00:00+08:00",
 }
 QUERY = {"timeRange": PERIOD, "metric": "CLICKS"}
-TOKEN = uuid4().hex
+TOKEN = token_hex(32)
 PRIVATE = "private-sentinel@example.com"
 
 
@@ -102,7 +103,7 @@ async def test_real_sdk_stdio(api: HTTPServer, tmp_path: Path) -> None:
                 assert tool.outputSchema and tool.outputSchema["additionalProperties"] is False
                 assert tool.annotations and tool.annotations.readOnlyHint == (tool.name != WRITE)
             assert (await session.call_tool("query_metrics", QUERY)).isError
-            credential.write_text(uuid4().hex)
+            credential.write_text(token_hex(32))
             assert (await session.call_tool("query_metrics", QUERY)).isError
             credential.write_text(TOKEN)
             invalid_cases: list[dict[str, object]] = [
@@ -128,12 +129,14 @@ async def test_real_sdk_stdio(api: HTTPServer, tmp_path: Path) -> None:
             result = await session.call_tool("query_metrics", QUERY)
             assert not result.isError and result.structuredContent
             assert float(result.structuredContent["rows"][0]["value"]) == 2
+            query_id = result.structuredContent["metadata"]["queryId"]
     content = log.read_text()
     assert all(key not in content for key in (TOKEN, PRIVATE, "Traceback", "CLICKS", "userId"))
     records = [json.loads(line) for line in content.splitlines()]
     assert records[0]["result"] == "configuration_error"
     assert records[1]["result"] == "unauthorized"
     assert records[-1]["result"] == "ok"
+    assert records[-1]["queryId"] == query_id != records[-1]["traceId"]
     assert all(UUID(record["traceId"]) and record["elapsedMs"] >= 0 for record in records)
 
 

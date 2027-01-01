@@ -82,6 +82,8 @@ class ToolObservation(BaseModel):
     evidence_id: str | None
     observation: str
     warnings: list[str] = Field(default_factory=list)
+    source: str | None = None
+    generated_at: datetime | None = None
 
 
 class InvestigationResult(BaseModel):

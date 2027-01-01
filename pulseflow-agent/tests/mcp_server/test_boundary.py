@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from pathlib import Path
+from secrets import token_hex
 from typing import Any
 from uuid import uuid4
 
@@ -51,7 +52,7 @@ BAD_DSL: list[dict[str, Any]] = [
     {"frequencyCap": {"windowHours": 1, "maxTimes": 1}},
 ]
 TIME = "2026-12-23T12:00:00+08:00"
-SECRET = uuid4().hex
+SECRET = token_hex(32)
 
 
 @pytest.fixture(autouse=True)
@@ -237,3 +238,43 @@ async def test_connection_failed_unknown_instead_of_zero() -> None:
 
     result = await call("estimate_audience", {"audience": AUDIENCE}, unavailable)
     assert result.isError and result.structuredContent is None
+
+
+async def test_approved_without_execution_and_empty_lookup() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/status"):
+            return httpx.Response(
+                200,
+                json={
+                    "campaignId": 7303,
+                    "draftId": 7403,
+                    "revision": 1,
+                    "latest": True,
+                    "name": "澄露护肤·会员召回第3期",
+                    "campaignStatus": "ACTIVE",
+                    "approvalStatus": "APPROVED",
+                    "scheduledAt": "2027-01-01T10:00:00+08:00",
+                    "executionId": None,
+                    "executionStatus": None,
+                },
+            )
+        assert request.url.path.endswith("/campaigns/lookup")
+        return httpx.Response(
+            200,
+            json={
+                "metadata": {
+                    "source": "campaign-lookup",
+                    "queryId": str(uuid4()),
+                    "generatedAt": TIME,
+                    "warnings": [],
+                    "dataVersion": None,
+                },
+                "candidates": [],
+            },
+        )
+
+    state = await call("get_campaign", {"objectType": "DRAFT", "objectId": 7403}, handler)
+    assert state.structuredContent and "尚无执行实例" in state.structuredContent["nextStep"]
+    assert state.structuredContent["executionId"] is None
+    missing = await call("lookup_campaign", {"name": "不存在的场次"}, handler)
+    assert missing.structuredContent and missing.structuredContent["match"] == "NO_MATCH"
