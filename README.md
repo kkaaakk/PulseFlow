@@ -1,6 +1,8 @@
 # PulseFlow
 
-PulseFlow 是事件驱动的用户行为指标与 Campaign 平台。Java 服务负责权威数据、规则决策、频控、触达、归因，以及确定性 Campaign 规划能力。
+PulseFlow 把事件采集、用户画像、召回策略、人工审批、触达与支付归因连接到同一套 Java 营销系统。运营可以在自有 AI 工作台或 WorkBuddy 里查找表现差异、预估人群、拟定站内信计划，再回到后台核对和送审。结果可按活动追踪，汇总差异不证明营销增量。
+
+[企业案例与业务需求](docs/ai-delivery/01-enterprise-case-and-requirements.md) · [架构、部署与授权](docs/ai-delivery/02-ai-solution-and-integration.md) · [验收报告与复验指南](docs/ai-delivery/03-acceptance-report.md)
 
 ## 业务链路
 
@@ -34,7 +36,7 @@ Python + Pydantic AI Agent Service 已在 Java 服务外建立基础，并通过
 
 **Phase 02 工作台** 支持营销查询、人群预估、结构化提案与复盘。运营从提案创建草稿并确认提交，另一位主管批准当前版本后才激活。Java 在调度与发送前复核授权和资格。
 
-演示与评测仅使用合成数据。真实与离线模型共用本地敏感信息规则、嵌套字段禁用清单和工具返回白名单。Java 用机器令牌与短期授权范围限制聚合读取。检测异常会阻断请求，日志与 Trace 排除原文和凭据。自由文本姓名、地址和上下文身份存在漏检风险。详见 [Phase 02 实施与验收](docs/ai-delivery/02-ai-solution-and-integration.md#13-phase-02-实施记录2026-12-29)。
+演示与评测仅使用合成数据。真实与离线模型共用本地敏感信息规则、嵌套字段禁用清单和工具返回白名单。Java 用机器令牌与短期授权范围限制聚合读取。检测异常会阻断请求，日志与 Trace 排除原文和凭据。自由文本姓名、地址和上下文身份存在漏检风险。详见 [验收证据与限制](docs/ai-delivery/03-acceptance-report.md)。
 
  评测边界见 [Agent Evaluation](docs/agent/agent-evaluation.md)，运行方法见 [Agent README](pulseflow-agent/README.md)。Java 不包含 LLM Provider、Prompt Runtime、模型输出解析器或 AI Review。PII 要求见 [PII Guardrail Contract](docs/agent/pii-guardrail-contract.md)。
 
@@ -61,9 +63,11 @@ Java 登录用户 → 生成 Draft → 人工确认草稿 → Campaign / Campaig
 .\scripts\workbuddy\check-demo.ps1
 ```
 
-打开 [Campaigns](http://127.0.0.1:18304/campaigns)。账号、SQL 摘要和 MCP 配置分别在 `runtime\workbuddy-demo\` 下的 `accounts.json`、`summary.json`、`mcp.json`。只把 mcp.json 复制到新建空项目的 `.workbuddy\` 下，用 WorkBuddy 打开该项目，上传并启用 `runtime\skills\pulseflow-marketing.zip`。新建会话问「请查询上一完整自然周的营销指标，解释尝试发送、成功发送和有效点击人数」。
-
-默认只读。验收建稿时执行 `.\scripts\workbuddy\start-demo.ps1 -EnableDraft`。运营在「我的方案草稿」提交审批，独立管理员在「草稿与审批」批准。演示未启动 XXL-JOB Admin。使用 `.\scripts\workbuddy\stop-demo.ps1` 停止并保留数据。详见 [WorkBuddy 安装、权限和逐轮人工验收](docs/ai-delivery/02-ai-solution-and-integration.md#14-phase-03-workbuddy-接入与验收)。
+1. 在本机查看 `runtime\workbuddy-demo\accounts.json` 的 operator 和 admin 账号。仅将生成的 `runtime\workbuddy-demo\mcp.json` 中的 pulseflow 节点合并到 WorkBuddy 用户级 MCP 配置，保留其他服务。上传并启用 `runtime\skills\pulseflow-marketing.zip`，新建会话核对八个工具。测试数据见同一演示目录的 `summary.json`。
+2. 问「请对比澄露护肤·会员召回第1期和第2期的尝试、成功、点击与归因，区分事实与假设」，再预估近七天至少活跃两天、近三十天无支付的账号。MCP 复用 Java 规则和同源 SOP，默认演示客户端仅可读取。
+3. 管理员打开 [系统管理](http://127.0.0.1:18304/system) → MCP 客户端 → WorkBuddy → 修改授权，按需勾选「创建与修改草稿」。下一请求生效。先让 WorkBuddy 展示方案，明确确认后建稿。在同一页面取消勾选即可撤销，无需重启或重新导入。凭证轮换后用 `.\scripts\workbuddy\update-token.ps1` 隐藏输入新值。
+4. 在 [营销活动](http://127.0.0.1:18304/campaigns) 由运营在「我的方案草稿」确认送审，另一位管理员在「草稿与审批」批准。回到 WorkBuddy 查询状态。MCP 无权送审、激活、直接发送或导出个人明细。演示不启动 XXL-JOB Admin，不承诺到点自动执行。
+5. 执行 `.\scripts\workbuddy\stop-demo.ps1` 停止，保留数据与权限。跨上海自然日重新启动刷新合成画像。脚本不会安装 Skill、修改用户级 MCP 配置或恢复已撤销的权限。
 
 ## 模块
 

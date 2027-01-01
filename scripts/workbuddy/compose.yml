@@ -31,6 +31,6 @@ services:
     image: nginx:1.27-alpine
     volumes:
       - ../scripts/workbuddy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - ../pulseflow-web/dist:/usr/share/nginx/html:ro
+      - ../runtime/${WB_DIR}/web:/usr/share/nginx/html:ro
     ports: ["127.0.0.1:${WB_WEB_PORT}:80"]
     depends_on: [java]

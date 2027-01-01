@@ -1,7 +1,10 @@
 """Synthetic history only. Executed by start-demo, never by the MCP server."""
 
 import argparse
+import hashlib
 import json
+import re
+import secrets
 from datetime import datetime, timedelta, timezone
 
 from demo import compose, directory
@@ -45,7 +48,11 @@ def synthetic_rows(monday, today):
         # Fixtures are constants and computed dates, never external tools or user parameters.
         fields = ",".join(values)
         data = ",".join(map(encode, values.values()))
-        updated = [k for k, v in values.items() if isinstance(v, datetime) or k == "dsl_json"]
+        updated = [
+            k
+            for k, v in values.items()
+            if isinstance(v, datetime) or k in {"dsl_json", "user_daily_limit", "message_template"}
+        ]
         update = ",".join(f"{k}=VALUES({k})" for k in updated)
         statements.append(
             f"INSERT INTO {table}({fields}) VALUES({data})"
@@ -92,14 +99,26 @@ def synthetic_rows(monday, today):
             "audience": {
                 "logic": "AND",
                 "conditions": [
-                    {"field": field, "operator": op, "value": value, "valueType": "INTEGER"}
-                    for field, op, value in [("activeDays7d", "GTE", 2), ("orderCount30d", "EQ", 0)]
+                    {
+                        "field": field,
+                        "operator": op,
+                        "value": value,
+                        "valueType": "INTEGER",
+                    }
+                    for field, op, value in [
+                        ("activeDays7d", "GTE", 2),
+                        ("orderCount30d", "EQ", 0),
+                    ]
                 ],
             },
             "messageContent": MESSAGE,
             "channel": "IN_APP",
             "promotionFacts": [],
-            "schedule": {"type": "ONCE", "sendAt": at.isoformat(), "timezone": "Asia/Shanghai"},
+            "schedule": {
+                "type": "ONCE",
+                "sendAt": at.isoformat(),
+                "timezone": "Asia/Shanghai",
+            },
             "frequencyCap": {"maxTimes": 1, "windowHours": 24},
         }
         insert(
@@ -124,6 +143,8 @@ def synthetic_rows(monday, today):
             name=name,
             trigger_type="SCHEDULED",
             channel="IN_APP",
+            user_daily_limit=dsl["frequencyCap"]["maxTimes"],
+            message_template=dsl["messageContent"],
             created_by=1024,
             source_draft_id=did,
             business_version=1,
@@ -198,7 +219,13 @@ def synthetic_rows(monday, today):
             for n in range(purchases[index]):
                 paid = at + timedelta(minutes=20 + n)
                 order = f"wb-paid-{task}-{n}"
-                event(order, user, "ORDER_PAID", paid, properties={"orderId": order, "amount": 0})
+                event(
+                    order,
+                    user,
+                    "ORDER_PAID",
+                    paid,
+                    properties={"orderId": order, "amount": 0},
+                )
                 insert(
                     "attribution_record",
                     click_event_id=task,
@@ -240,6 +267,17 @@ FROM user_profile p
 JOIN user_behavior_summary a ON a.user_id=p.user_id AND a.metric_type='active_days_7d'
 JOIN user_behavior_summary b ON b.user_id=p.user_id AND b.metric_type='order_count_30d'
 WHERE p.user_id BETWEEN 71001 AND 71012;
+-- Calculate the weekly baseline independently, including cross-campaign deduplication.
+SELECT COUNT(*), COALESCE(SUM(status='SENT' AND sent_at IS NOT NULL),0),
+       (SELECT COUNT(DISTINCT e.user_id) FROM click_event e
+          JOIN delivery_task x ON x.id=e.task_id WHERE x.campaign_id IN (7301,7302)
+          AND e.click_time>=DATE('{start}') AND e.click_time<DATE('{end}')),
+       (SELECT COUNT(DISTINCT user_id) FROM attribution_record WHERE campaign_id IN (7301,7302)
+          AND credited_at>=DATE('{start}') AND credited_at<DATE('{end}')),
+       (SELECT COUNT(*) FROM attribution_record WHERE campaign_id IN (7301,7302)
+          AND credited_at>=DATE('{start}') AND credited_at<DATE('{end}'))
+FROM delivery_task WHERE campaign_id IN (7301,7302)
+  AND first_send_attempt_at>=DATE('{start}') AND first_send_attempt_at<DATE('{end}');
 SELECT c.id,c.name,c.start_time,d.estimated_audience_count,COUNT(*),
        SUM(t.first_send_attempt_at IS NOT NULL),SUM(t.status='SENT' AND t.sent_at IS NOT NULL),
        (SELECT COUNT(DISTINCT e.user_id) FROM click_event e JOIN delivery_task x
@@ -252,7 +290,55 @@ WHERE c.id IN (7301,7302) GROUP BY c.id,d.id ORDER BY c.id;
 """
 
 
+def bootstrap_client(test):
+    """Only provision an empty demo directory. Never re-enable or re-grant an existing client."""
+    path = directory(test) / "mcp.token"
+    if query(test, "SELECT COUNT(*) FROM mcp_client;") != [["0"]]:
+        if not path.is_file():
+            raise SystemExit(
+                "Missing mcp.token. Rotate the client in System and run update-token.ps1."
+            )
+        return
+    # On V14 upgrades keep the existing local 256-bit secret. Never import the old write grant.
+    if not path.exists():
+        with path.open("x", encoding="ascii") as file:
+            file.write(secrets.token_hex(32))
+    value = path.read_text(encoding="utf-8-sig").strip()
+    if not re.fullmatch("[a-f0-9]{64}", value):
+        raise SystemExit(
+            "Cannot import this mcp.token. Preserve the file and check the demo directory."
+        )
+    digest = hashlib.sha256(value.encode("ascii")).hexdigest()
+    query(
+        test,
+        f"""
+        INSERT INTO mcp_client
+            (client_name,operator_id,token_hash,scopes,enabled,created_by,updated_by)
+        SELECT 'WorkBuddy',1024,'{digest}','metrics:read,audience:estimate,campaign:read',1,1,1
+        WHERE NOT EXISTS (SELECT 1 FROM mcp_client);
+    """,
+    )
+    print("Initialized read-only WorkBuddy demo client for operator 1024.")
+
+
 def seed(test):
+    # Refuse to replace a real plan if an operator has reused a reserved fixture identifier.
+    collision = query(
+        test,
+        """
+        SELECT COUNT(*) FROM campaign_ai_draft
+        WHERE (id IN (7401,7402) OR request_id IN ('wb-fixture-1','wb-fixture-2'))
+          AND NOT (id IN (7401,7402) AND request_id=CONCAT('wb-fixture-', id-7400)
+                   AND confirmed_campaign_id <=> id-100 AND operator_id <=> 1024);
+        SELECT COUNT(*) FROM campaign c LEFT JOIN campaign_ai_draft d ON c.source_draft_id=d.id
+        WHERE c.id IN (7301,7302)
+          AND NOT (c.status='CLOSED' AND (d.id <=> c.id+100)
+                   AND (d.request_id <=> CONCAT('wb-fixture-', c.id-7300)));
+    """,
+    )
+    if collision != [["0"], ["0"]]:
+        raise SystemExit("Reserved fixture IDs in use by non-demo records. Nothing was seeded.")
+    bootstrap_client(test)
     now = datetime.now(ZONE)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     monday = today - timedelta(days=7 + today.weekday())
@@ -261,41 +347,49 @@ def seed(test):
         "SET time_zone='+08:00'; START TRANSACTION;\n"
         + synthetic_rows(monday, today)
         + WINDOWS
-        + REPORT
+        + REPORT.format(start=monday.date(), end=(monday + timedelta(days=7)).date())
         + "COMMIT;",
     )
     users, audience = map(int, rows[0])
     campaigns = []
-    for key, name, at, *counts in rows[1:]:
+    weekly = dict(
+        zip(
+            ("sent", "delivered", "clicks", "conversions", "records"),
+            map(int, rows[1]),
+            strict=True,
+        )
+    )
+    for key, name, at, *counts in rows[2:]:
         estimate, tasks, sent, delivered, clicks, conversions, records = map(int, counts)
         campaigns.append(
-            dict(
-                id=int(key),
-                name=name,
-                at=at.replace(" ", "T") + "+08:00",
-                estimated=estimate,
-                tasks=tasks,
-                sent=sent,
-                delivered=delivered,
-                clicks=clicks,
-                conversions=conversions,
-                records=records,
-                deliveryRate=round(delivered / sent, 4),
-                ctr=round(clicks / delivered, 4),
-                conversionRate=round(conversions / clicks, 4),
-            )
+            {
+                "id": int(key),
+                "name": name,
+                "at": at.replace(" ", "T") + "+08:00",
+                "estimated": estimate,
+                "tasks": tasks,
+                "sent": sent,
+                "delivered": delivered,
+                "clicks": clicks,
+                "conversions": conversions,
+                "records": records,
+                "deliveryRate": round(delivered / sent, 4),
+                "ctr": round(clicks / delivered, 4),
+                "conversionRate": round(conversions / clicks, 4),
+            }
         )
     if (users, audience, len(campaigns)) != (12, 4, 2):
         raise SystemExit("Unexpected demo facts. Inspect the isolated DB and Shanghai date.")
-    summary = dict(
-        source="合成演示历史数据，非实际投放",
-        generatedAt=now.isoformat(),
-        users=users,
-        audience=audience,
-        fromInclusive=monday.isoformat(),
-        toExclusive=(monday + timedelta(days=7)).isoformat(),
-        campaigns=campaigns,
-    )
+    summary = {
+        "source": "合成演示历史数据，非实际投放",
+        "generatedAt": now.isoformat(),
+        "users": users,
+        "audience": audience,
+        "fromInclusive": monday.isoformat(),
+        "toExclusive": (monday + timedelta(days=7)).isoformat(),
+        "weekly": weekly,
+        "campaigns": campaigns,
+    }
     (directory(test) / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )

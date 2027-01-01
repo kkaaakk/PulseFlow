@@ -5,6 +5,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import httpx
@@ -33,8 +34,18 @@ def audience(days):
     return {
         "logic": "AND",
         "conditions": [
-            {"field": "activeDays7d", "operator": "GTE", "value": days, "valueType": "INTEGER"},
-            {"field": "orderCount30d", "operator": "EQ", "value": 0, "valueType": "INTEGER"},
+            {
+                "field": "activeDays7d",
+                "operator": "GTE",
+                "value": days,
+                "valueType": "INTEGER",
+            },
+            {
+                "field": "orderCount30d",
+                "operator": "EQ",
+                "value": 0,
+                "valueType": "INTEGER",
+            },
         ],
     }
 
@@ -69,7 +80,7 @@ async def check_reports(session, facts):
         data = await call(
             session, "query_metrics", metric=metric, timeRange=period, filters=filters
         )
-        assert float(data["rows"][0]["value"]) == first[key] + second[key], metric
+        assert float(data["rows"][0]["value"]) == facts["weekly"][key], metric
         assert data["metadata"]["queryId"]
     # Two equal three-day periods include the Tuesday and Friday fixtures respectively.
     start = datetime.fromisoformat(period["fromInclusive"])
@@ -96,8 +107,11 @@ async def check_reports(session, facts):
         filters=filters,
         timeRange=period,
     )
-    assert [float(r["value"]) for r in groups["rows"]] == [first["clicks"], second["clicks"]]
-    for days, expected in [(2, facts["audience"]), (6, 0)]:
+    assert [float(r["value"]) for r in groups["rows"]] == [
+        first["clicks"],
+        second["clicks"],
+    ]
+    for days, expected in [(2, facts["audience"]), (3, 3), (6, 0)]:
         preview = await call(session, "estimate_audience", audience=audience(days))
         assert preview["estimatedCount"] == expected and preview["validation"]["valid"]
     missing = await call(session, "lookup_campaign", name="合成验证不存在的场次")
@@ -131,7 +145,8 @@ async def check_reports(session, facts):
 
 def login(http, account):
     response = http.post(
-        "/api/auth/login", json={"operatorId": account["id"], "password": account["password"]}
+        "/api/auth/login",
+        json={"operatorId": account["id"], "password": account["password"]},
     )
     # Keep Web sessions separate. Otherwise the last login can authenticate
     # requests intended to carry only an external client credential.
@@ -150,20 +165,28 @@ def counts():
     )
 
 
-def negative_checks(http, directory, payload):
-    route = "/external/v1/mcp"
+CLIENTS = "/api/system/mcp-clients"
+BASE = "/external/v1/mcp"
+READ = ["metrics:read", "audience:estimate", "campaign:read"]
+WRITE = "draft:write"
 
-    def token(name):
-        return {"X-MCP-Token": (directory / (name + ".token")).read_text().strip()}
 
-    auth = token("mcp")
+def success(response):
+    data = response.raise_for_status().json()
+    assert data["code"] == 200
+    return data["data"]
+
+
+def negative_checks(http, auth, payload):
+    route = BASE
     before = counts()
-    for headers in [{}, {"X-MCP-Token": uuid4().hex}, token("revoked")]:
+    for headers in [{}, {"X-MCP-Token": uuid4().hex * 2}]:
         assert http.post(route + "/drafts", headers=headers, json=payload).status_code == 401
-    readonly = token("readonly")
-    assert http.get(route + "/campaigns/lookup?recent=true", headers=readonly).status_code == 200
-    assert http.post(route + "/drafts", headers=readonly, json=payload).status_code == 403
-    for extra in [{"operatorId": 1}, {"approvalStatus": "APPROVED"}, {"estimatedAudienceCount": 9}]:
+    for extra in [
+        {"operatorId": 1},
+        {"approvalStatus": "APPROVED"},
+        {"estimatedAudienceCount": 9},
+    ]:
         assert http.post(route + "/drafts", headers=auth, json=payload | extra).status_code == 400
     for override in [
         {"channel": "EMAIL"},
@@ -182,12 +205,59 @@ def negative_checks(http, directory, payload):
         "/internal/v1/agent-tools/campaigns/lookup?recent=true", headers=auth
     ).status_code in (401, 503)
     assert counts() == before
-    return auth, token("other")
 
 
-async def check_write(session, directory, facts, http):
-    accounts = read(directory / "accounts.json")
-    operator, admin = [login(http, accounts[k]) for k in ("operator", "admin")]
+def settings(name):
+    return {
+        "clientName": name,
+        "operatorId": 1024,
+        "scopes": READ,
+        "enabled": True,
+        "expiresAt": None,
+    }
+
+
+class TestGrant:
+    """Only ever touch a disposable client, never the local WorkBuddy grant."""
+
+    def __init__(self, http, admin, path):
+        self.http, self.admin, self.path = http, admin, path
+        self.plan = settings(
+            "联调" + uuid4().hex.translate(str.maketrans("0123456789", "ghijklmnop"))[:14]
+        )
+        issued = success(http.post(CLIENTS, headers=admin, json=self.plan))
+        self.client = issued["client"]
+        self.url = f"{CLIENTS}/{self.client['id']}"
+        self.token = issued["token"]
+        self.path.write_text(self.token, encoding="ascii")
+
+    def change(self, **updates):
+        plan = self.plan | updates
+        body = plan | {"version": self.client["version"]}
+        self.client = success(self.http.put(self.url, headers=self.admin, json=body))
+        self.plan = plan
+        assert "token" not in self.client and set(self.client["scopes"]) == set(plan["scopes"])
+
+    def rotate(self):
+        issued = success(
+            self.http.post(
+                self.url + "/rotate",
+                headers=self.admin,
+                json={"version": self.client["version"]},
+            )
+        )
+        assert self.token != issued["token"]
+        self.client = issued["client"]
+        self.token = issued["token"]
+
+
+async def denied(session, name, params, error="forbidden"):
+    result = await session.call_tool(name, params)
+    assert result.isError and error in str(result), name
+
+
+async def check_write(session, directory, facts, http, grant, admin):
+    operator = login(http, read(directory / "accounts.json")["operator"])
     when = (datetime.now(SHANGHAI) + timedelta(days=1)).replace(microsecond=0)
     dsl = {
         "schemaVersion": 1,
@@ -195,19 +265,72 @@ async def check_write(session, directory, facts, http):
         "objective": "RETENTION",
         "audience": audience(2),
         "channel": "IN_APP",
-        "schedule": {"type": "ONCE", "sendAt": when.isoformat(), "timezone": "Asia/Shanghai"},
+        "schedule": {
+            "type": "ONCE",
+            "sendAt": when.isoformat(),
+            "timezone": "Asia/Shanghai",
+        },
         "frequencyCap": {"maxTimes": 1, "windowHours": 24},
         "promotionFacts": [],
         "messageContent": "欢迎回到澄露护肤，探索适合你的日常护理方案。",
     }
     payload = {"requestId": str(uuid4()), "dsl": dsl}
-    auth, other = negative_checks(http, directory, payload)
     original = counts()[0]
     tool = "create_campaign_draft"
+    selector = {"recent": True}
+    saved = grant.client["version"]
+    assert http.get(CLIENTS, headers=operator).status_code == 403
+    assert (
+        http.put(grant.url, headers=operator, json=grant.plan | {"version": saved}).status_code
+        == 403
+    )
+    assert (
+        http.post(CLIENTS, headers=admin, json=grant.plan | {"scopes": ["approve"]}).status_code
+        == 400
+    )
+    assert http.post(CLIENTS, headers=admin, json=grant.plan | {"operatorId": 1}).status_code == 400
+    await denied(session, tool, payload)
+    await denied(
+        session,
+        "get_campaign",
+        {"objectType": "REQUEST", "objectId": payload["requestId"]},
+        "not_found",
+    )
+    grant.change(enabled=False)
+    await denied(session, "lookup_campaign", selector, "unauthorized")
+    grant.change(enabled=True, expiresAt=(when - timedelta(days=2)).isoformat())
+    await denied(session, "lookup_campaign", selector, "unauthorized")
+    grant.change(expiresAt=None, scopes=["campaign:read"])
+    await denied(session, "estimate_audience", {"audience": audience(2)})
+    await denied(
+        session,
+        "query_metrics",
+        {
+            "metric": "SENT",
+            "timeRange": {k: facts[k] for k in ("fromInclusive", "toExclusive")},
+        },
+    )
+    await call(session, "lookup_campaign", **selector)
+    grant.rotate()
+    await denied(session, "lookup_campaign", selector, "unauthorized")
+    grant.path.write_text(grant.token, encoding="ascii")
+    await call(session, "lookup_campaign", **selector)
+    auth = {"X-MCP-Token": grant.token}
+    assert http.get(CLIENTS, headers=auth | admin).status_code == 403
+    listing = http.get(CLIENTS, headers=admin)
+    assert "token" not in listing.text.lower() and grant.token not in listing.text
+    grant.change(scopes=[WRITE])
+    await denied(session, "lookup_campaign", selector)
+    assert counts()[0] == original
+    negative_checks(http, auth, payload)
     receipt = await call(session, tool, **payload)
     draft = receipt["draftId"]
     assert not receipt["idempotent"] and not receipt.get("campaignId")
     assert receipt["estimatedAudienceCount"] == facts["audience"] and receipt["revision"] == 1
+    grant.change(scopes=READ)
+    await denied(session, tool, payload)
+    await denied(session, tool, payload | {"requestId": str(uuid4())})
+    grant.change(scopes=READ + [WRITE])
     replay = await call(session, tool, **payload)
     assert replay["idempotent"] and replay["draftId"] == draft
     changed = dsl | {
@@ -218,11 +341,23 @@ async def check_write(session, directory, facts, http):
         session, "get_campaign", objectType="REQUEST", objectId=payload["requestId"]
     )
     assert status["draftId"] == draft and status["latest"]
-    base = "/external/v1/mcp"
-    assert http.get(
-        base + "/status", params={"objectType": "DRAFT", "objectId": draft}, headers=other
-    ).status_code in (403, 404)
-    edit = {"requestId": str(uuid4()), "draftId": draft, "expectedRevision": 1, "dsl": changed}
+    # Same operator, distinct client. A request reference is private to its issuing client.
+    peer = {"X-MCP-Token": (directory / "mcp.token").read_text().strip()}
+    assert (
+        http.get(
+            BASE + "/status",
+            params={"objectType": "REQUEST", "objectId": payload["requestId"]},
+            headers=peer,
+        ).status_code
+        == 404
+    )
+    edit = {
+        "requestId": str(uuid4()),
+        "draftId": draft,
+        "expectedRevision": 1,
+        "dsl": changed,
+    }
+    await denied(session, tool, edit | {"expectedRevision": 2}, "draft_conflict")
     revised = await call(session, tool, **edit)
     current = revised["draftId"]
     assert current != draft and revised["revision"] == 2 and revised["rootId"] == receipt["rootId"]
@@ -243,15 +378,15 @@ async def check_write(session, directory, facts, http):
     decision = f"/api/campaigns/{campaign}/decision"
     approve = {"revision": 2, "approve": True}
     for headers in [auth, operator, auth | admin]:
-        denied = http.post(decision, headers=headers, json=approve)
-        assert denied.status_code in (401, 403), denied.status_code
+        refused = http.post(decision, headers=headers, json=approve)
+        assert refused.status_code in (401, 403), refused.status_code
     assert http.post(decision, headers=admin, json=approve | {"revision": 1}).status_code == 409
-    assert http.get(f"{base}/campaigns/{campaign}/performance", headers=other).status_code in (
-        403,
-        404,
-    )
     http.post(decision, headers=admin, json=approve).raise_for_status()
-    forbidden = edit | {"requestId": str(uuid4()), "draftId": current, "expectedRevision": 2}
+    forbidden = edit | {
+        "requestId": str(uuid4()),
+        "draftId": current,
+        "expectedRevision": 2,
+    }
     assert (await session.call_tool(tool, forbidden)).isError
     active = await call(session, "get_campaign", objectType="CAMPAIGN", objectId=campaign)
     assert active["approvalStatus"] == "APPROVED" and active["campaignStatus"] == "ACTIVE"
@@ -275,16 +410,37 @@ async def run(test, full):
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
         await check_reports(session, facts)
-        if full:
-            assert test and config["env"]["PULSEFLOW_MCP_URL"] == "http://127.0.0.1:18403"
-            with httpx.Client(base_url="http://127.0.0.1:18403", trust_env=False) as http:
-                current = await check_write(session, directory, facts, http)
-    if full:
-        async with stdio_client(params) as streams, ClientSession(*streams) as session:
-            await session.initialize()
-            item = await call(session, "get_campaign", objectType="DRAFT", objectId=current)
-            assert item["approvalStatus"] == "APPROVED"
-            print("PASS persisted approval after client restart", current)
+    if not full:
+        return
+    assert test and config["env"]["PULSEFLOW_MCP_URL"] == "http://127.0.0.1:18403"
+    with (
+        httpx.Client(base_url="http://127.0.0.1:18403", trust_env=False) as http,
+        TemporaryDirectory(dir=directory) as tmp,
+    ):
+        admin = login(http, read(directory / "accounts.json")["admin"])
+        grant = TestGrant(http, admin, Path(tmp) / "client.token")
+        try:
+            config["env"]["PULSEFLOW_MCP_TOKEN_FILE"] = str(grant.path)
+            params = StdioServerParameters(**config, cwd=tmp)
+            async with (
+                stdio_client(params) as streams,
+                ClientSession(*streams) as session,
+            ):
+                await session.initialize()
+                current = await check_write(session, directory, facts, http, grant, admin)
+            async with (
+                stdio_client(params) as streams,
+                ClientSession(*streams) as session,
+            ):
+                await session.initialize()
+                item = await call(session, "get_campaign", objectType="DRAFT", objectId=current)
+                assert item["approvalStatus"] == "APPROVED"
+                print(
+                    "PASS dynamic scopes, rotation, persisted approval after client restart",
+                    current,
+                )
+        finally:
+            grant.change(enabled=False, scopes=[])
 
 
 if __name__ == "__main__":

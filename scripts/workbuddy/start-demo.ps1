@@ -1,4 +1,5 @@
-param([switch]$EnableDraft, [switch]$Test)
+[CmdletBinding()]
+param([switch]$Test)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $dir = if ($Test) { "$root\runtime\workbuddy-test" } else { "$root\runtime\workbuddy-demo" }
@@ -6,9 +7,6 @@ $port = if ($Test) { 18404 } else { 18304 }
 $options = @()
 $flag = ''
 if ($Test) { $options += '--test'; $flag = ' -Test' }
-$mode = 'read only'
-$write = @()
-if ($EnableDraft) { $write += '--write'; $mode = 'draft creation enabled' }
 
 foreach ($tool in 'docker', 'java', 'mvn.cmd', 'node', 'npm.cmd', 'uv') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Install $tool and reopen PowerShell." }
@@ -45,7 +43,7 @@ try {
     }
     $env:VITE_DEMO_MODE = 'false'
     $env:VITE_API_BASE_URL = '/api'
-    npm.cmd run build -- --mode workbuddy
+    npm.cmd run build -- --mode workbuddy --outDir "$dir\web" --emptyOutDir
     if ($LASTEXITCODE -ne 0) { throw 'Web build failed. Check Node and npm errors above.' }
 } finally {
     $env:VITE_DEMO_MODE = $oldDemo
@@ -54,14 +52,15 @@ try {
 }
 
 & "$PSScriptRoot\build-skill.ps1"
-& $python "$PSScriptRoot\demo.py" start @options @write
+& $python "$PSScriptRoot\demo.py" start @options
 if ($LASTEXITCODE -ne 0) { throw "Docker startup failed. Check port conflicts and $dir\compose.log" }
 & $python "$PSScriptRoot\seed.py" @options
 if ($LASTEXITCODE -ne 0) { throw "Synthetic fixture failed. Check migrations and $dir\compose.log" }
 & "$PSScriptRoot\generate-config.ps1" -Test:$Test
 & "$PSScriptRoot\check-demo.ps1" -Test:$Test
 Write-Host @"
-PulseFlow synthetic demo ready ($mode)
+PulseFlow synthetic demo ready. Initial client is read-only.
+Manage scopes as admin in System > MCP clients. Existing grants are preserved.
 Web console             http://127.0.0.1:$port/campaigns
 Operator and admin      $dir\accounts.json
 MCP (import manually)   $dir\mcp.json

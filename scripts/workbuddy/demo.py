@@ -52,18 +52,25 @@ def compose(test, *args, sql=None, capture=False):
         str(HERE / "compose.yml"),
         *args,
     ]
-    return subprocess.run(
+    result = subprocess.run(
         command,
         cwd=ROOT,
         env=env,
-        check=True,
+        check=False,
         input=sql,
         stdout=subprocess.PIPE if capture else None,
         timeout=420,
-    ).stdout
+        # The mysql CLI can echo SQL on failure, including the bootstrap digest.
+        stderr=subprocess.PIPE if sql is not None else None,
+    )
+    if result.returncode:
+        raise SystemExit(
+            f"Docker Compose {args[0]} failed (exit {result.returncode}). See compose.log."
+        )
+    return result.stdout
 
 
-def prepare(test, write):
+def prepare(test):
     folder = directory(test)
     accounts_file = folder / "accounts.json"
     if not accounts_file.exists():
@@ -81,27 +88,7 @@ def prepare(test, write):
     settings = [
         f"PULSEFLOW_{role.upper()}_PASSWORD={entry['password']}" for role, entry in accounts.items()
     ]
-    clients = [("mcp", 1024, write)]
-    env_file = folder / "java.env"
-    previous = env_file.read_text(encoding="ascii").splitlines() if env_file.exists() else []
-    if test:
-        clients += [("readonly", 1024, False), ("other", 1025, False), ("revoked", 1024, False)]
-    for index, (name, operator, can_write) in enumerate(clients):
-        path = folder / (name + ".token")
-        prefix = f"PULSEFLOW_MCP_CLIENTS_{index}_"
-        grant = prefix + "WRITE=" + str(can_write).lower()
-        # Never upgrade a copy of a previously read-only credential.
-        if not path.exists() or grant not in previous:
-            path.write_text(secrets.token_hex(32), encoding="ascii")
-        settings.extend(
-            [
-                prefix + "TOKEN=" + path.read_text(encoding="ascii").strip(),
-                prefix + f"OPERATORID={operator}",
-                grant,
-                prefix + "ENABLED=" + str(name != "revoked").lower(),
-            ]
-        )
-    env_file.write_text("\n".join(settings) + "\n", encoding="ascii")
+    (folder / "java.env").write_text("\n".join(settings) + "\n", encoding="ascii")
     (folder / "compose.env").touch()  # Avoid reading any user .env file.
     jar = ROOT / "pulseflow/pulseflow-boot/target/pulseflow-boot-1.0.0-SNAPSHOT.jar"
     target = folder / "pulseflow.jar"
@@ -109,7 +96,15 @@ def prepare(test, write):
         # Never truncate the jar underneath a running JVM during a rebuild.
         staged = target.with_suffix(".new")
         shutil.copy2(jar, staged)
-        staged.replace(target)
+        try:
+            staged.replace(target)
+        except PermissionError:
+            # Docker Desktop may lock the bind-mounted jar on Windows. Only stop
+            # the Java service in this exact project, and only when upgrading.
+            if not target.exists() or not compose(test, "ps", "-q", "java", capture=True).strip():
+                raise
+            compose(test, "stop", "java")
+            staged.replace(target)
 
 
 def ready(test, timeout):
@@ -133,8 +128,8 @@ def ready(test, timeout):
 SERVICES = ["web", "java", "mysql", "redis", "kafka"]
 
 
-def start(test, write):
-    prepare(test, write)
+def start(test):
+    prepare(test)
     compose(test, "config", "--quiet")
     for offset, service in enumerate(("java", "web")):
         if not compose(test, "ps", "--status", "running", "-q", service, capture=True).strip():
@@ -152,7 +147,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("start", "stop", "check"))
     parser.add_argument("--test", action="store_true")
-    parser.add_argument("--write", action="store_true")
     args = parser.parse_args()
     if args.action == "stop":
         if (directory(args.test) / "pulseflow.jar").exists():
@@ -160,7 +154,7 @@ if __name__ == "__main__":
     else:
         try:
             if args.action == "start":
-                start(args.test, args.write)
+                start(args.test)
             else:
                 running = compose(
                     args.test, "ps", "--status", "running", "--services", capture=True
@@ -172,5 +166,12 @@ if __name__ == "__main__":
         finally:
             if (directory(args.test) / "pulseflow.jar").exists():
                 (directory(args.test) / "compose.log").write_bytes(
-                    compose(args.test, "logs", "--no-color", "--tail=150", *SERVICES, capture=True)
+                    compose(
+                        args.test,
+                        "logs",
+                        "--no-color",
+                        "--tail=150",
+                        *SERVICES,
+                        capture=True,
+                    )
                 )
