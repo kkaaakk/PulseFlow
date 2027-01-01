@@ -49,10 +49,11 @@ class CampaignApprovalMigrationIT {
     }
 
     @Test
-    void freshDatabaseMigratesFromV1ToV14() {
+    void freshDatabaseMigratesFromV1ToLatest() {
         flyway(null).clean();
         int executed = flyway(null).migrate().migrationsExecuted;
-        assertThat(executed).isGreaterThanOrEqualTo(14);
+        assertThat(executed).isGreaterThanOrEqualTo(15);
+        assertThat(count("SELECT COUNT(*) FROM mcp_client")).isZero();
         flyway(null).validate();
         assertThat(count("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() "
                 + "AND table_name='campaign' AND column_name IN ('source_draft_id','business_version',"
@@ -93,6 +94,24 @@ class CampaignApprovalMigrationIT {
         jdbc.update("UPDATE campaign SET status='CANCELLED' WHERE id=9002");
         assertThat(jdbc.queryForObject("SELECT status FROM campaign WHERE id=9002", String.class))
                 .isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void v15CreatesNoImplicitClientAndPreservesLegacyRequestIds() {
+        flyway("14").migrate();
+        var legacy = "mcp:" + java.util.UUID.randomUUID();
+        jdbc.update("INSERT INTO campaign_ai_draft (id,root_id,revision,request_id,source_text,schema_version,"
+                + "dsl_json,validation_status) VALUES (10,10,1,?,'',1,'{}','VALIDATED')", legacy);
+        assertThat(flyway("15").migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(count("SELECT COUNT(*) FROM mcp_client")).isZero();
+        assertThat(jdbc.queryForObject("SELECT request_id FROM campaign_ai_draft WHERE id=10", String.class))
+                .isEqualTo(legacy);
+        String insert = "INSERT INTO mcp_client(client_name,operator_id,token_hash,created_by,updated_by) "
+                + "VALUES (?,1024,?,1,1)";
+        jdbc.update(insert, "test", "0".repeat(64));
+        assertThat(count("SELECT COUNT(*) FROM mcp_client WHERE enabled=0 AND scopes=''")).isOne();
+        assertThatThrownBy(() -> jdbc.update(insert, "test2", "0".repeat(64)))
+                .isInstanceOf(DuplicateKeyException.class);
     }
 
     @Test

@@ -50,11 +50,11 @@ public class McpCampaignService {
 
     /** A failed or empty live preview rolls back the insert in the same transaction. */
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public Receipt create(McpClients.Principal actor, DraftRequest request) {
-        if (!actor.write() || !Long.valueOf(actor.operatorId()).equals(access.ownerFilter())) {
+    public Receipt create(McpClients.Client actor, DraftRequest request) {
+        if (!actor.scopes().contains(McpClients.DRAFT) || !Long.valueOf(actor.operatorId()).equals(access.ownerFilter())) {
             throw new CampaignForbiddenException("draft_write_denied");
         }
-        String key = key(request.requestId());
+        String key = key(actor, request.requestId());
         CampaignDsl dsl = request.dsl();
         if ((request.draftId() == null) != (request.expectedRevision() == null)
                 || (request.draftId() != null && (request.draftId() <= 0 || request.expectedRevision() <= 0))
@@ -95,11 +95,14 @@ public class McpCampaignService {
     }
 
     @Transactional(readOnly = true)
-    public Status status(ObjectType type, String id) {
+    public Status status(McpClients.Client actor, ObjectType type, String id) {
+        if (!actor.scopes().contains(McpClients.CAMPAIGN) || !Long.valueOf(actor.operatorId()).equals(access.ownerFilter())) {
+            throw new CampaignForbiddenException("campaign_read_denied");
+        }
         Campaign campaign = type == ObjectType.CAMPAIGN ? campaign(number(id)) : null;
         CampaignDraft draft = switch (type) {
             case DRAFT -> draftMapper.selectById(number(id));
-            case REQUEST -> draftMapper.byRequest(key(id));
+            case REQUEST -> draftMapper.byRequest(key(actor, id));
             case CAMPAIGN -> campaign.getSourceDraftId() == null ? null : draftMapper.selectById(campaign.getSourceDraftId());
         };
         CampaignDraft latest = null;
@@ -155,9 +158,14 @@ public class McpCampaignService {
         return validName(name) ? name : "名称已隐藏";
     }
 
-    private static String key(String requestId) {
+    private String key(McpClients.Client actor, String requestId) {
         if (!validUuid(requestId)) throw new IllegalArgumentException();
-        return "mcp:" + requestId.toLowerCase(Locale.ROOT);
+        String uuid = requestId.toLowerCase(Locale.ROOT);
+        // V14 had no client id. Only the original operator may recover their previous intent.
+        String legacy = "mcp:" + uuid;
+        CampaignDraft old = draftMapper.byRequest(legacy);
+        if (old != null && Long.valueOf(actor.operatorId()).equals(old.getOperatorId())) return legacy;
+        return "mcp:" + actor.id() + ":" + uuid;
     }
 
     private static Long number(String id) {

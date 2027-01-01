@@ -12,6 +12,11 @@ import com.pulseflow.campaign.exception.CampaignForbiddenException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.servlet.HandlerMapping;
+
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -37,41 +42,62 @@ public class McpController {
     private final AgentToolService business;
     private final McpCampaignService campaigns;
 
+    @Retention(RetentionPolicy.RUNTIME)
+    private @interface Requires { String value(); }
+
     @ModelAttribute
     public void authorize(HttpServletRequest request) {
         var headers = Collections.list(request.getHeaders(McpClients.HEADER));
         var actor = clients.authenticate(headers.size() == 1 ? headers.get(0) : null);
-        request.setAttribute(McpAudit.ACTOR, actor);
+        request.setAttribute(McpAudit.CLIENT, actor);
+        clients.requireActive(actor);
+        Object handler = request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE);
+        Requires scope = handler instanceof HandlerMethod method ? method.getMethodAnnotation(Requires.class) : null;
+        if (scope == null || !actor.scopes().contains(scope.value())) {
+            throw new CampaignForbiddenException("missing_scope");
+        }
+        request.setAttribute(McpAudit.AUTHORIZED, true);
         access.bind(actor.operatorId());
         if ("POST".equals(request.getMethod()) && request.getQueryString() != null) throw new IllegalArgumentException();
     }
 
     @PostMapping("/metrics/query")
+    @Requires(McpClients.METRICS)
     public QueryResponse query(InputStream body) {
         return metrics.query(read(body, QueryRequest.class));
     }
 
     @PostMapping("/metrics/compare")
+    @Requires(McpClients.METRICS)
     public CompareResponse compare(InputStream body) {
         return metrics.compare(read(body, CompareRequest.class));
     }
 
     @PostMapping("/metrics/breakdown")
+    @Requires(McpClients.METRICS)
     public QueryResponse breakdown(InputStream body) {
         return metrics.breakdown(read(body, BreakdownRequest.class));
     }
 
     @PostMapping("/attribution/breakdown")
+    @Requires(McpClients.CAMPAIGN)
     public AttributionResponse attribution(InputStream body) {
-        return metrics.attribution(read(body, AttributionRequest.class));
+        // review_campaign may request the Last-Touch model for one particular campaign only.
+        var input = read(body, AttributionRequest.class);
+        if (input.dimension() != AttributionDimension.MODEL || input.filters() == null || input.filters().size() != 1
+                || input.filters().get(0) == null || input.filters().get(0).field() != FilterField.CAMPAIGN_ID
+                || input.filters().get(0).operator() != Operator.EQ) throw new IllegalArgumentException();
+        return metrics.attribution(input);
     }
 
     @PostMapping("/audience/preview")
+    @Requires(McpClients.AUDIENCE)
     public AudienceResponse audience(InputStream body) {
         return business.externalAudience(read(body, AudienceRequest.class));
     }
 
     @GetMapping("/campaigns/lookup")
+    @Requires(McpClients.CAMPAIGN)
     public LookupResponse lookup(@RequestParam(required = false) Long campaignId,
                                  @RequestParam(required = false) Long draftId,
                                  @RequestParam(required = false) String name,
@@ -87,25 +113,26 @@ public class McpController {
     }
 
     @GetMapping("/campaigns/{campaignId}/performance")
+    @Requires(McpClients.CAMPAIGN)
     public PerformanceResponse performance(@PathVariable Long campaignId, HttpServletRequest request) {
         checkParams(request, Set.of());
         return business.performance(campaignId);
     }
 
     @GetMapping("/status")
-    public McpCampaignService.Status status(@RequestParam McpCampaignService.ObjectType objectType,
+    @Requires(McpClients.CAMPAIGN)
+    public McpCampaignService.Status status(@RequestAttribute(McpAudit.CLIENT) McpClients.Client actor,
+                                             @RequestParam McpCampaignService.ObjectType objectType,
                                              @RequestParam String objectId, HttpServletRequest request) {
         checkParams(request, Set.of("objectType", "objectId"));
-        return campaigns.status(objectType, objectId);
+        return campaigns.status(actor, objectType, objectId);
     }
 
     @PostMapping("/drafts")
-    public McpCampaignService.Receipt create(@RequestAttribute(McpAudit.ACTOR) McpClients.Principal actor,
-                                              InputStream body, HttpServletRequest request) {
-        if (!actor.write()) throw new CampaignForbiddenException("draft_write_denied");
-        var receipt = campaigns.create(actor, read(body, McpCampaignService.DraftRequest.class));
-        request.setAttribute(McpAudit.RECEIPT, receipt);
-        return receipt;
+    @Requires(McpClients.DRAFT)
+    public McpCampaignService.Receipt create(@RequestAttribute(McpAudit.CLIENT) McpClients.Client actor,
+                                              InputStream body) {
+        return campaigns.create(actor, read(body, McpCampaignService.DraftRequest.class));
     }
 
     private static void checkParams(HttpServletRequest request, Set<String> allowed) {
@@ -114,7 +141,7 @@ public class McpController {
         });
     }
 
-    private static <T> T read(InputStream stream, Class<T> type) {
+    static <T> T read(InputStream stream, Class<T> type) {
         try {
             byte[] body = stream.readNBytes(MAX_BYTES + 1);
             if (body.length > MAX_BYTES) throw new IllegalArgumentException();

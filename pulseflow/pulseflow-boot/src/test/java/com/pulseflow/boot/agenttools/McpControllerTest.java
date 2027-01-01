@@ -12,19 +12,14 @@ import com.pulseflow.mapper.CampaignMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.boot.context.properties.bind.Bindable;
-import org.springframework.boot.context.properties.bind.Binder;
-import org.springframework.core.env.StandardEnvironment;
-import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.*;
@@ -35,10 +30,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class McpControllerTest {
     private static final String API = "/external/v1/mcp";
     private static final String HEADER = "X-MCP-Token";
-    private static final String TOKEN = UUID.randomUUID().toString();
+    private static final String TOKEN = McpClients.digest(UUID.randomUUID().toString());
     private static final String REQUEST = UUID.randomUUID().toString();
     private final LocalAuthProperties directory = new LocalAuthProperties();
-    private final McpClients clients = new McpClients(directory);
+    private final McpClients clients = mock(McpClients.class);
     private final CampaignAccess access = new CampaignAccess(directory);
     private final CampaignDraftService drafts = mock(CampaignDraftService.class);
     private final CampaignDraftMapper mapper = mock(CampaignDraftMapper.class);
@@ -55,43 +50,45 @@ class McpControllerTest {
     }
 
     private McpClients.Client client(boolean write) {
-        var client = new McpClients.Client();
-        client.setToken(TOKEN);
-        client.setOperatorId(1024L);
-        client.setWrite(write);
-        clients.setClients(List.of(client));
+        var grants = write ? List.of("draft:write") : List.of("metrics:read", "campaign:read");
+        var client = new McpClients.Client(8L, "demo", 1024L, grants, true, null, null, null, 1, 1, 1, 1);
+        when(clients.authenticate(TOKEN)).thenReturn(client);
+        when(clients.authenticate(null)).thenThrow(new AgentGatewayException(401, "unauthorized"));
         return client;
     }
 
-    @Test
-    void envBindsOperatorAndDefaultsToReadOnly() {
-        var env = new StandardEnvironment();
-        env.getPropertySources().addFirst(new SystemEnvironmentPropertySource("test-systemEnvironment",
-                Map.of("PULSEFLOW_MCP_CLIENTS_0_TOKEN", TOKEN, "PULSEFLOW_MCP_CLIENTS_0_OPERATORID", "1024")));
-        Binder.get(env).bind("pulseflow.mcp", Bindable.ofInstance(clients));
-        var actor = clients.authenticate(TOKEN);
-        assertThat(actor.operatorId()).isEqualTo(1024L);
-        assertThat(actor.write()).isFalse();
+    @ParameterizedTest
+    @ValueSource(strings = {"/metrics/query", "/metrics/breakdown", "/metrics/compare", "/attribution/breakdown",
+            "/audience/preview", "/campaigns/lookup", "/campaigns/1/performance", "/status"})
+    void draftOnlyGrantCannotRead(String route) throws Exception {
+        client(true);
+        var method = route.startsWith("/campaigns/") || route.equals("/status") ? get(API + route) : post(API + route);
+        mvc().perform(method.header(HEADER, TOKEN)).andExpect(status().isForbidden());
+        verifyNoInteractions(metrics, drafts);
     }
 
     @Test
-    void disabledExpiredAdminDuplicateAndRotatedKeysFailClosed() {
-        assertThatThrownBy(() -> clients.authenticate(TOKEN)).isInstanceOf(AgentGatewayException.class);
-        var client = client(true);
-        client.setEnabled(false);
-        assertThatThrownBy(() -> clients.authenticate(TOKEN)).isInstanceOf(AgentGatewayException.class);
-        client.setEnabled(true);
-        client.setExpiresAt(Instant.EPOCH);
-        assertThatThrownBy(() -> clients.authenticate(TOKEN)).isInstanceOf(AgentGatewayException.class);
-        client.setExpiresAt(null);
-        client.setOperatorId(1L);
-        assertThatThrownBy(() -> clients.authenticate(TOKEN)).isInstanceOf(AgentGatewayException.class);
-        client.setOperatorId(1025L);
-        assertThat(clients.authenticate(TOKEN).write()).isFalse();
-        clients.setClients(List.of(client, client));
-        assertThatThrownBy(() -> clients.authenticate(TOKEN)).isInstanceOf(AgentGatewayException.class);
-        client(true).setToken(UUID.randomUUID().toString());
-        assertThatThrownBy(() -> clients.authenticate(TOKEN)).isInstanceOf(AgentGatewayException.class);
+    void stoppingAnOperatorOrChangingTheirDirectoryEntryInvalidatesDelegation() {
+        var gate = new McpClients(directory, mock(JdbcTemplate.class));
+        var actor = client(true);
+        gate.requireActive(actor);
+        directory.setLocalEnabled(false);
+        assertThatThrownBy(() -> gate.requireActive(actor)).isInstanceOf(AgentGatewayException.class);
+        directory.setLocalEnabled(true);
+        directory.setOperatorPassword("");
+        assertThatThrownBy(() -> gate.requireActive(actor)).isInstanceOf(AgentGatewayException.class);
+        directory.setOperatorPassword("restored");
+        directory.setOperatorId(1025L);
+        assertThatThrownBy(() -> gate.requireActive(actor)).isInstanceOf(AgentGatewayException.class);
+    }
+
+    @Test
+    void backendFailureDoesNotDiscloseClaimsOrGrantAccess() throws Exception {
+        when(clients.authenticate(TOKEN)).thenThrow(new org.springframework.dao.DataAccessResourceFailureException(TOKEN));
+        mvc().perform(post(API + "/drafts").header(HEADER, TOKEN))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().json("{\"error\":\"tool_unavailable\"}", true));
+        verifyNoInteractions(drafts);
     }
 
     @Test
@@ -151,7 +148,7 @@ class McpControllerTest {
         var draft = CampaignDraft.builder().id(72L).rootId(72L).revision(1).validationStatus("VALIDATED")
                 .estimatedAudienceCount(replay ? null : 42L).profileDataVersion(replay ? null : "window-20261230-1200")
                 .previewAt(replay ? null : now).build();
-        when(drafts.createDraftResult(eq("mcp:" + REQUEST), eq(1024L), any()))
+        when(drafts.createDraftResult(eq("mcp:8:" + REQUEST), eq(1024L), any()))
                 .thenReturn(new CampaignDraftService.DraftWriteResult(draft, replay));
         String body = """
                 {"requestId":"%s","dsl":{"schemaVersion":1,"campaignName":"澄露护肤·召回","channel":"IN_APP",
@@ -172,6 +169,7 @@ class McpControllerTest {
     @Test
     void statusFollowsOwnershipAndLatestRevisionAndWithholdsFreeText() {
         access.bind(1024L);
+        var actor = client(false);
         var first = CampaignDraft.builder().id(7L).operatorId(1024L).rootId(7L).revision(1)
                 .confirmedCampaignId(21L).validationStatus("CONFIRMED").build();
         when(mapper.byRequest("mcp:" + REQUEST)).thenReturn(first);
@@ -179,20 +177,20 @@ class McpControllerTest {
         var old = Campaign.builder().id(21L).sourceDraftId(7L).createdBy(1024L).approvalStatus("REJECTED")
                 .status("CANCELLED").reviewReason("sensitive").name("operator@example.org").build();
         when(campaigns.selectById(21L)).thenReturn(old);
-        var state = service.status(McpCampaignService.ObjectType.REQUEST, REQUEST);
+        var state = service.status(actor, McpCampaignService.ObjectType.REQUEST, REQUEST);
         assertThat(state.latest()).isFalse();
         assertThat(state.latestDraftId()).isEqualTo(8);
         assertThat(state.campaignStatus()).isEqualTo("CANCELLED");
         assertThat(state.reviewReason()).isEqualTo("REASON_WITHHELD");
         assertThat(state.name()).isEqualTo("名称已隐藏");
         old.setCreatedBy(2048L);
-        assertThatThrownBy(() -> service.status(McpCampaignService.ObjectType.REQUEST, REQUEST))
+        assertThatThrownBy(() -> service.status(actor, McpCampaignService.ObjectType.REQUEST, REQUEST))
                 .isInstanceOf(CampaignResourceNotFoundException.class);
     }
 
     @Test
     void otherOwnersDraftIsInvisible() throws Exception {
-        client(true);
+        client(false);
         when(mapper.selectById(7L)).thenReturn(CampaignDraft.builder().id(7L).operatorId(2048L).build());
         mvc().perform(get(API + "/status?objectType=DRAFT&objectId=7").header(HEADER, TOKEN))
                 .andExpect(status().isNotFound());

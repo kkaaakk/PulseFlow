@@ -13,6 +13,7 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -58,7 +59,7 @@ class CampaignApprovalFlowIT {
     static final String ADMIN_PASSWORD = "integration-admin-password-for-approval-flow";
     static final String OPERATOR_PASSWORD = "pulseflow-local";
     static final String REMINDER = "澄露护肤提醒你，欢迎回来看看近期关注的护肤好物。";
-    static final String MCP_TOKEN = UUID.randomUUID().toString();
+    static final String CLIENTS = "/api/system/mcp-clients";
     static final AtomicLong IDS = new AtomicLong(700_000);
 
     static {
@@ -72,9 +73,6 @@ class CampaignApprovalFlowIT {
     @Container static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.2-alpine").withExposedPorts(6379);
 
     @DynamicPropertySource static void dependencies(DynamicPropertyRegistry r) {
-        r.add("pulseflow.mcp.clients[0].token", () -> MCP_TOKEN);
-        r.add("pulseflow.mcp.clients[0].operator-id", () -> "1024");
-        r.add("pulseflow.mcp.clients[0].write", () -> "true");
         r.add("spring.datasource.url", () -> MYSQL.getJdbcUrl() + "?serverTimezone=Asia/Shanghai");
         r.add("spring.datasource.username", MYSQL::getUsername);
         r.add("spring.datasource.password", MYSQL::getPassword);
@@ -358,16 +356,18 @@ class CampaignApprovalFlowIT {
     }
 
     private void verifyMcpIsolationAndReplay(String admin, long approvedDraft, long approvedCampaign) throws Exception {
+        var firstClient = issue(admin, "召回一", "draft:write", "campaign:read");
+        String mcpToken = firstClient.path("token").asText();
         HttpHeaders mixed = auth(admin);
         mixed.set(HttpHeaders.COOKIE, "token=" + admin);
-        mixed.set("X-MCP-Token", MCP_TOKEN);
+        mixed.set("X-MCP-Token", mcpToken);
         assertThat(http.exchange("/api/campaigns/" + approvedCampaign + "/decision", HttpMethod.POST,
                 new HttpEntity<>(Map.of("revision", 3, "approve", true, "reason", "复核通过"), mixed),
                 JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
 
         String route = "/external/v1/mcp/drafts";
         HttpHeaders headers = auth(null);
-        headers.set("X-MCP-Token", MCP_TOKEN);
+        headers.set("X-MCP-Token", mcpToken);
         String requestId = UUID.randomUUID().toString();
         String time = OffsetDateTime.now(ZoneId.of("Asia/Shanghai")).plusDays(1).format(java.time.format.DateTimeFormatter
                 .ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX"));
@@ -393,6 +393,114 @@ class CampaignApprovalFlowIT {
         assertThat(one.getBody().path("idempotent")).isNotEqualTo(two.getBody().path("idempotent"));
         assertThat(count("SELECT COUNT(*) FROM campaign_ai_draft")).isEqualTo(before + 1);
         assertThat(count("SELECT COUNT(*) FROM delivery_task")).isEqualTo(tasks);
+        long draftId = one.getBody().path("draftId").asLong();
+        String lookup = "/external/v1/mcp/status?objectType=REQUEST&objectId=" + requestId;
+        assertThat(http.exchange(lookup, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class)
+                .getBody().path("draftId").asLong()).isEqualTo(draftId);
+
+        // Same UUID issued by a different client is a separate business intent.
+        var second = issue(admin, "召回二", "draft:write", "campaign:read");
+        var other = auth(null);
+        other.set("X-MCP-Token", second.path("token").asText());
+        assertThat(http.exchange(lookup, HttpMethod.GET, new HttpEntity<>(other), JsonNode.class)
+                .getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        var independent = http.postForEntity(route, new HttpEntity<>(request.getBody(), other), JsonNode.class);
+        assertThat(independent.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(independent.getBody().path("draftId").asLong()).isNotEqualTo(draftId);
+        var stale = Map.of("requestId", UUID.randomUUID().toString(), "dsl", plan, "draftId", draftId, "expectedRevision", 2);
+        assertThat(http.postForEntity(route, new HttpEntity<>(stale, headers), JsonNode.class)
+                .getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        var settings = grant("召回一", "campaign:read");
+        settings.put("version", 1);
+        var clientPath = CLIENTS + "/" + firstClient.path("client").path("id").asLong();
+        okData(call(HttpMethod.PUT, clientPath, admin, settings), HttpStatus.OK);
+        assertThat(http.postForEntity(route, request, JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(count("SELECT COUNT(*) FROM campaign_ai_draft")).isEqualTo(before + 2);
+        assertThat(count("SELECT COUNT(*) FROM delivery_task")).isEqualTo(tasks);
+    }
+
+    private Map<String, Object> grant(String name, String... scopes) {
+        Map<String, Object> grant = new LinkedHashMap<>();
+        grant.put("clientName", name);
+        grant.put("operatorId", 1024L);
+        grant.put("scopes", scopes);
+        grant.put("enabled", true);
+        return grant;
+    }
+
+    private JsonNode issue(String admin, String name, String... scopes) {
+        var result = call(HttpMethod.POST, CLIENTS, admin, grant(name, scopes));
+        assertThat(result.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(result.getHeaders().getCacheControl()).contains("no-store");
+        return result.getBody().path("data");
+    }
+
+    private HttpStatusCode readMcp(String token) {
+        var headers = auth(null);
+        if (token != null) headers.set("X-MCP-Token", token);
+        return http.exchange("/external/v1/mcp/campaigns/lookup?recent=true", HttpMethod.GET,
+                new HttpEntity<>(headers), JsonNode.class).getStatusCode();
+    }
+
+    @Test
+    void clientLifecycleUsesLiveDatabaseScopesAndNeverExposesStoredSecrets() {
+        var admin = login(1L, ADMIN_PASSWORD);
+        var operator = login(1024L, OPERATOR_PASSWORD);
+        var settings = grant("权限验证", "metrics:read");
+        assertThat(call(HttpMethod.GET, CLIENTS, operator, null).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(call(HttpMethod.POST, CLIENTS, operator, settings).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(call(HttpMethod.POST, CLIENTS, admin, grant("未知", "all")).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        var invalid = grant("无效身份", "campaign:read");
+        invalid.put("operatorId", 1);
+        assertThat(call(HttpMethod.POST, CLIENTS, admin, invalid).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        invalid.put("operatorId", 1025);
+        assertThat(call(HttpMethod.POST, CLIENTS, admin, invalid).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        var created = issue(admin, "权限验证", "metrics:read");
+        long id = created.path("client").path("id").asLong();
+        var path = CLIENTS + "/" + id;
+        String token = created.path("token").asText();
+        assertThat(token.matches("[0-9a-f]{64}")).isTrue();
+        assertThat(count("SELECT COUNT(*) FROM mcp_client WHERE id=? AND token_hash=SHA2(?,256)", id, token)).isOne();
+        var list = okData(call(HttpMethod.GET, CLIENTS, admin, null), HttpStatus.OK).toString();
+        assertThat(list.contains(token) || list.contains("token") || list.contains("hash")).isFalse();
+        assertThat(readMcp(null)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(readMcp("b".repeat(64))).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(readMcp(token)).isEqualTo(HttpStatus.FORBIDDEN);
+        settings.put("version", 1);
+        settings.put("scopes", java.util.List.of("campaign:read"));
+        assertThat(call(HttpMethod.PUT, path, operator, settings).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        okData(call(HttpMethod.PUT, path, admin, settings), HttpStatus.OK);
+        assertThat(readMcp(token)).isEqualTo(HttpStatus.OK);
+        assertThat(call(HttpMethod.PUT, path, admin, settings).getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        var rotation = Map.of("version", 2);
+        assertThat(call(HttpMethod.POST, path + "/rotate", operator, rotation).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        var rotated = call(HttpMethod.POST, path + "/rotate", admin, rotation);
+        assertThat(rotated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var fresh = rotated.getBody().path("data").path("token").asText();
+        assertThat(readMcp(token)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(readMcp(fresh)).isEqualTo(HttpStatus.OK);
+        settings.put("version", 3);
+        settings.put("enabled", false);
+        okData(call(HttpMethod.PUT, path, admin, settings), HttpStatus.OK);
+        assertThat(readMcp(fresh)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        settings.put("version", 4);
+        settings.put("enabled", true);
+        settings.put("expiresAt", "2001-01-01T00:00:00+08:00");
+        okData(call(HttpMethod.PUT, path, admin, settings), HttpStatus.OK);
+        assertThat(readMcp(fresh)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        jdbc.update("UPDATE mcp_client SET expires_at=NULL,operator_id=1025 WHERE id=?", id);
+        assertThat(readMcp(fresh)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        jdbc.update("UPDATE mcp_client SET operator_id=1024,scopes='campaign:read,unknown' WHERE id=?", id);
+        assertThat(readMcp(fresh)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        var healthy = issue(admin, "独立客户端", "campaign:read");
+        var rows = okData(call(HttpMethod.GET, CLIENTS, admin, null), HttpStatus.OK).path("clients");
+        assertThat(rows).anyMatch(row -> row.path("id").asLong() == id
+                && !row.path("enabled").asBoolean() && row.path("scopes").isEmpty());
+        assertThat(rows).anyMatch(row -> row.path("id").equals(healthy.path("client").path("id"))
+                && row.path("enabled").asBoolean());
+        assertThat(readMcp(healthy.path("token").asText())).isEqualTo(HttpStatus.OK);
+        jdbc.update("UPDATE mcp_client SET scopes='' WHERE id=?", id);
+        assertThat(readMcp(fresh)).isEqualTo(HttpStatus.FORBIDDEN);
     }
 
     @Test
