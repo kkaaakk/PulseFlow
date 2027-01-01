@@ -75,5 +75,6 @@ export const businessLabel = (value?: string | null) => value ? names[value] ?? 
 export const frequencyLabel = (cap?: { windowHours: number; maxTimes: number }) => {
   const daily = cap && cap.windowHours <= 24 ? cap.maxTimes : 3
   const campaign = cap && cap.windowHours > 24 && cap.windowHours <= 168 ? cap.maxTimes : 1
-  return `每账号跨活动每日上限 ${daily} 次，本活动上限 ${campaign} 次（新预占续期 7 天）`
+  const dailyLimit = daily === 1 ? '一次' : ` ${daily} 次`
+  return `同一账号在上海自然日内跨活动最多${dailyLimit}。本活动每账号最多 ${campaign} 次（新预占续期 7 天）`
 }

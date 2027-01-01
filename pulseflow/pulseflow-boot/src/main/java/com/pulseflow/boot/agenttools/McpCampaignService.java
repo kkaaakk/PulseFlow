@@ -21,6 +21,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -46,7 +47,9 @@ public class McpCampaignService {
     public record Status(Long draftId, Long rootId, Integer revision, boolean latest, Long latestDraftId,
                          String draftStatus, Long campaignId, Long executionId, String name,
                          String campaignStatus, String approvalStatus, String executionStatus,
-                         OffsetDateTime scheduledAt, String reviewReason) {}
+                         OffsetDateTime scheduledAt, String reviewReason, OffsetDateTime executionDeadline,
+                         CampaignExecutionWindow executionWindowState, Integer userDailyLimit,
+                         Integer campaignWeeklyLimit) {}
 
     /** A failed or empty live preview rolls back the insert in the same transaction. */
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -128,16 +131,19 @@ public class McpCampaignService {
             String sendAt = dsl.getSchedule() == null ? null : dsl.getSchedule().getSendAt();
             return new Status(draftId, rootId, draft.getRevision(), current, latestId, draftStatus(draft),
                     null, null, safeName(dsl.getCampaignName()), null, null, null,
-                    sendAt == null || sendAt.isBlank() ? null : OffsetDateTime.parse(sendAt), null);
+                    storedSchedule(sendAt), null, null, null, null, null);
         }
         CampaignExecution execution = executions.selectOne(new LambdaQueryWrapper<CampaignExecution>()
                 .eq(CampaignExecution::getCampaignId, campaign.getId()).orderByDesc(CampaignExecution::getId)
                 .last("LIMIT 1"));
+        String executionStatus = execution == null ? null : execution.getStatus();
         return new Status(draftId, rootId, draft == null ? campaign.getBusinessVersion() : draft.getRevision(),
                 current, latestId, draft == null ? null : draftStatus(draft), campaign.getId(),
                 execution == null ? null : execution.getId(), safeName(campaign.getName()),
-                campaign.getStatus(), campaign.getApprovalStatus(), execution == null ? null : execution.getStatus(),
-                atShanghai(campaign.getStartTime()), "REJECTED".equals(campaign.getApprovalStatus()) ? "REASON_WITHHELD" : null);
+                campaign.getStatus(), campaign.getApprovalStatus(), executionStatus,
+                atShanghai(campaign.getStartTime()), "REJECTED".equals(campaign.getApprovalStatus()) ? "REASON_WITHHELD" : null,
+                atShanghai(campaign.getEndTime()), CampaignExecutionWindow.of(campaign, executionStatus),
+                campaign.getUserDailyLimit(), campaign.getCampaignWeeklyLimit());
     }
 
     static boolean validUuid(String value) {
@@ -188,6 +194,16 @@ public class McpCampaignService {
 
     private static OffsetDateTime atShanghai(LocalDateTime date) {
         return date == null ? null : date.atZone(SHANGHAI).toOffsetDateTime();
+    }
+
+    private static OffsetDateTime storedSchedule(String sendAt) {
+        if (sendAt == null || sendAt.isBlank()) return null;
+        try {
+            return OffsetDateTime.parse(sendAt);
+        } catch (DateTimeParseException invalid) {
+            // Web can save an invalid draft for correction. Its status must remain readable.
+            return null;
+        }
     }
 
     private static CampaignResourceNotFoundException missing() {

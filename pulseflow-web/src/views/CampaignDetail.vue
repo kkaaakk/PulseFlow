@@ -176,12 +176,12 @@ watch(campaignId, load, { immediate: true })
             <div class="setting-row"><span class="field-label"><el-icon><Calendar /></el-icon> 触发</span><strong>{{ businessLabel(campaign.triggerType) }}</strong></div>
             <div class="setting-row"><span class="field-label"><el-icon><Message /></el-icon> 渠道</span><strong>{{ businessLabel(campaign.channel) }}</strong></div>
             <div class="setting-row"><span class="field-label">触达文案</span><strong>{{ campaign.messageTemplate || '—' }}</strong></div>
-            <div class="setting-row"><span class="field-label"><el-icon><User /></el-icon> 每日上限</span><strong>{{ campaign.userDailyLimit ?? '—' }} 次 / 账号</strong></div>
+            <div class="setting-row"><span class="field-label"><el-icon><User /></el-icon> 上海自然日跨活动上限</span><strong>{{ campaign.userDailyLimit ?? '—' }} 次 / 账号</strong></div>
             <div class="setting-row"><span class="field-label"><el-icon><Promotion /></el-icon> 活动上限</span><strong>{{ campaign.campaignWeeklyLimit ?? '—' }} 次 / 账号</strong></div>
             <p class="panel-subtitle">日计数按上海自然日跨活动共享，以当前活动门槛判断。活动计数按账号独立计算，每次新预占后续期 7 天。预占不等于发送成功。</p>
             <div class="setting-row"><span class="field-label"><el-icon><DataAnalysis /></el-icon> 预估数据版本</span><strong>{{ detail.audience.dataVersion || '—' }}</strong></div>
             <div class="setting-row"><span class="field-label">计划执行（上海）</span><strong>{{ formatDateTime(campaign.startTime) }}</strong></div>
-            <div class="setting-row"><span class="field-label">执行截止</span><strong>{{ formatDateTime(campaign.endTime) }}</strong></div>
+            <div class="setting-row"><span class="field-label">执行截止（上海）</span><strong>{{ formatDateTime(campaign.endTime) }}</strong></div>
           </div>
         </section>
         <section v-if="campaign.progress" class="panel">

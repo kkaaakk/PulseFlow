@@ -80,14 +80,23 @@ def next_step(state: CampaignState) -> str:
         return "此版本已被替代，请查询 latestDraftId。"
     if state.campaign_status == "CANCELLED":
         return "活动已取消，请在后台核对。"
+    if state.campaign_status == "CLOSED":
+        return "活动已关闭。请核对实际执行记录和累计绩效。"
     if state.approval_status == "REJECTED":
         return "已驳回，请在 PulseFlow 后台查看原因并修改。"
     if state.approval_status == "PENDING":
         return "等待另一位管理员在 PulseFlow 后台审批。"
-    if state.execution_id or state.execution_status or state.campaign_status == "CLOSED":
-        return "核对执行状态，使用 review_campaign 查询当前累计绩效。"
+    if state.execution_status == "DONE":
+        return "执行批次已完成圈选。通过累计绩效核对触达结果，圈选完成不代表全部任务发送成功。"
+    if state.execution_id or state.execution_status:
+        return "已产生执行实例。请核对执行状态，通过累计绩效确认触达结果。"
     if state.campaign_status == "ACTIVE" and state.approval_status == "APPROVED":
-        return "已批准并激活，尚无执行实例。计划时间不代表已发送，未执行时不评价效果。"
+        timing = {
+            "BEFORE_START": "尚未到计划执行时间。",
+            "IN_WINDOW": "已到计划执行时间，仍在执行窗口内。",
+            "ELAPSED": "已超过执行窗口。",
+        }.get(state.execution_window_state or "", "")
+        return f"已批准并激活。{timing}尚无执行实例，未执行时不评价效果。"
     return "请运营在 PulseFlow 后台核对当前版本和审批流程。"
 
 
@@ -135,7 +144,20 @@ class MarketingClient(PulseFlowApiClient):
                 ):
                     raise ToolClientError("invalid_java_tool_response")
                 step = "草稿已创建，尚未完成审批，不会自动发送。请在 PulseFlow 后台确认提交。"
-            return DraftResult(**result.model_dump(), request_id=args.request_id, next_step=step)
+            cap = args.dsl.frequency_cap
+            daily = cap.max_times if cap.window_hours == 24 else 3
+            per_campaign = cap.max_times if cap.window_hours == 168 else 1
+            daily_limit = "一次" if daily == 1 else f" {daily} 次"
+            frequency = (
+                f"同一账号在上海自然日内跨活动最多{daily_limit}。"
+                f"同一活动每账号最多 {per_campaign} 次，计数在每次新预占后续期 7 天。"
+            )
+            return DraftResult(
+                **result.model_dump(),
+                request_id=args.request_id,
+                frequency_summary=frequency,
+                next_step=step,
+            )
 
         if isinstance(args, StatusArgs):
             state = await self._request("GET", "/status", CampaignState, args)

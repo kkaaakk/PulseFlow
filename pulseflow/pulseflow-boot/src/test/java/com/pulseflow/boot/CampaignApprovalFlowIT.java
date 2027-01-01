@@ -443,6 +443,27 @@ class CampaignApprovalFlowIT {
     }
 
     @Test
+    void invalidWebScheduleKeepsDraftStatusReadableThroughMcp() {
+        String operator = login(1024L, OPERATOR_PASSWORD);
+        String admin = login(1L, ADMIN_PASSWORD);
+        var draft = okData(call(HttpMethod.POST, "/api/campaign-drafts", operator,
+                Map.of("requestId", newRequestId(), "dsl", dsl("合成无效时间草稿", "时间待定"))), HttpStatus.OK);
+        long draftId = draft.path("draftId").asLong();
+        HttpHeaders headers = auth(null);
+        headers.set("X-MCP-Token", issue(admin, "无效草稿查询", "campaign:read").path("token").asText());
+
+        var response = http.exchange("/external/v1/mcp/status?objectType=DRAFT&objectId=" + draftId,
+                HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var status = response.getBody();
+        assertThat(status.path("draftId").asLong()).isEqualTo(draftId);
+        assertThat(status.path("revision").asInt()).isEqualTo(1);
+        assertThat(status.path("draftStatus").asText()).isEqualTo("INVALID");
+        assertThat(status.path("scheduledAt").isNull()).isTrue();
+    }
+
+    @Test
     void clientLifecycleUsesLiveDatabaseScopesAndNeverExposesStoredSecrets() {
         var admin = login(1L, ADMIN_PASSWORD);
         var operator = login(1024L, OPERATOR_PASSWORD);

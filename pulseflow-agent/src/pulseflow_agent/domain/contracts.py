@@ -336,6 +336,9 @@ class CompareResponse(WireModel):
     sample_size: int = Field(ge=0)
 
 
+ExecutionWindowState = Literal["BEFORE_START", "IN_WINDOW", "ELAPSED"]
+
+
 class CampaignCandidate(WireModel):
     campaign_id: int | None = Field(default=None, gt=0)
     draft_id: int | None = Field(default=None, gt=0)
@@ -346,6 +349,8 @@ class CampaignCandidate(WireModel):
     approval_status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
     revision: int | None = Field(default=None, ge=1)
     execution_status: str | None = Field(default=None, pattern=r"^[A-Z_]{1,32}$")
+    execution_deadline: AwareDatetime | None = None
+    execution_window_state: ExecutionWindowState | None = None
 
 
 class CampaignLookupResponse(WireModel):

@@ -22,9 +22,12 @@ describe('status mapping', () => {
     expect(shanghaiTimestamp(scheduled.startTime)).toBe(start)
     expect(campaignState(scheduled, start - 1)).toBe('ACTIVATED')
     expect(campaignState(scheduled, start)).toBe('AWAITING')
+    expect(campaignState(scheduled, start + 3600000)).toBe('AWAITING')
     expect(campaignState(scheduled, start + 3600001)).toBe('ELAPSED')
+    expect(campaignState({ ...scheduled, endTime: null }, start + 3600001)).toBe('ACTIVE')
     expect(campaignState({ ...scheduled, progress: null })).toBe('ACTIVE')
     expect(campaignState({ ...scheduled, status: 'CANCELLED' })).toBe('CANCELLED')
+    expect(campaignState({ ...scheduled, status: 'CLOSED' })).toBe('CLOSED')
     expect(campaignState({ ...scheduled, status: 'DRAFT', approvalStatus: 'REJECTED' })).toBe('REJECTED')
     expect(draftStatusLabel({ approvalStatus: 'APPROVED', current: false })).toBe('历史版本')
   })
@@ -34,11 +37,15 @@ describe('status mapping', () => {
     expect(campaignState({ ...scheduled, progress })).toBe('DELIVERING')
     expect(campaignState({ ...scheduled, progress: { ...progress, openTaskCount: 0 } })).toBe('FINISHED')
     expect(campaignState({ ...scheduled, progress: { ...progress, executionStatus: 'FAILED' } })).toBe('EXECUTION_FAILED')
+    expect(campaignState({
+      ...scheduled, progress: { executionStatus: 'PENDING', taskCount: 0, openTaskCount: 0 },
+    }, Date.parse('2027-01-01T03:16:00Z'))).toBe('EXECUTION_PENDING')
   })
 
   it('uses natural-day and per-campaign quotas rather than a sliding hours label', () => {
-    expect(frequencyLabel({ windowHours: 24, maxTimes: 2 })).toContain('跨活动每日上限 2 次，本活动上限 1 次')
-    expect(frequencyLabel({ windowHours: 168, maxTimes: 2 })).toContain('跨活动每日上限 3 次，本活动上限 2 次')
+    expect(frequencyLabel({ windowHours: 24, maxTimes: 1 })).toContain('同一账号在上海自然日内跨活动最多一次')
+    expect(frequencyLabel({ windowHours: 24, maxTimes: 2 })).toContain('上海自然日内跨活动最多 2 次。本活动每账号最多 1 次')
+    expect(frequencyLabel({ windowHours: 168, maxTimes: 2 })).toContain('上海自然日内跨活动最多 3 次。本活动每账号最多 2 次')
   })
   it('labels active campaigns and failed deliveries', () => {
     expect(getStatusLabel('ACTIVE')).toBe('已激活')

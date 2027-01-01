@@ -70,7 +70,10 @@ def lookup_observation(response: CampaignLookupResponse) -> str:
         f"campaignId={item.campaign_id} draftId={item.draft_id} name={item.name} "
         f"channel={item.channel} "
         f"scheduledAt={item.scheduled_at.isoformat() if item.scheduled_at else 'NA'} "
+        "executionDeadline="
+        f"{item.execution_deadline.isoformat() if item.execution_deadline else 'NA'} "
         f"status={item.status} approvalStatus={item.approval_status or 'NA'} "
+        f"executionWindowState={item.execution_window_state or 'NA'} "
         f"revision={item.revision} executionStatus={item.execution_status or 'NA'}"
         for item in response.candidates
     )

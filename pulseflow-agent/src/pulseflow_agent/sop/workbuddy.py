@@ -15,7 +15,7 @@ display_name_en: PulseFlow Marketing
 description: 使用 PulseFlow 分析营销指标、圈选召回人群、策划站内信、受控建稿、查审批或复盘活动。
 description_zh: 营销分析、召回策划、草稿审批状态查询与效果复盘
 description_en: Analyze marketing metrics, plan recall campaigns, draft and review results.
-version: 1.1.0
+version: 1.1.1
 author: PulseFlow
 ---
 """
@@ -47,8 +47,10 @@ GUIDE = """
 
 无优惠召回可建议 RETENTION、windowHours=24、maxTimes=1 及上述核准文案，先展示。
 每次建稿意图保留一个 UUID requestId 供恢复，正文展示 draftId、rootId 和 revision。
+建稿或改稿成功时沿用回执 frequencySummary。
 建稿权限不足先停止，请管理员在后台核对 draft:write。授权变更后等用户要求再试，沿用原请求号。
 改已有稿先用 get_campaign 核对最新未提交版本，带 draftId 与 expectedRevision，另取新请求号。
+状态回查只给状态和时间。若缺少原方案的未改字段，先停止并请用户从后台核对提供，不套用默认值。
 查状态用 DRAFT 或 CAMPAIGN，区分审批、激活、执行和发送。旧版提示查最新版。
 当前演示包未启动 XXL-JOB Admin，不承诺到点自动调度或实际触达。
 超时或重启先用 get_campaign 的 REQUEST 和原请求号查结果。没有请求号时让运营查后台草稿。

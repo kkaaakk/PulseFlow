@@ -85,7 +85,7 @@ try {
     await page.locator('.system-grid').waitFor()
     assert(!await button(page, '创建客户端').count())
     await page.goto('/campaigns')
-    await page.getByText(/已激活.*待执行/).first().waitFor()
+    await page.getByText('已激活，尚未到执行时间', { exact: true }).first().waitFor()
     await inspect(page, 'campaigns', width)
     await page.getByText('我的方案草稿', { exact: true }).click()
     await page.getByText(/自动化召回/).first().waitFor()

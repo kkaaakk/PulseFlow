@@ -108,7 +108,8 @@ public class McpController {
         var result = business.externalLookup(campaignId, draftId, name, recent);
         return new LookupResponse(result.metadata(), result.candidates().stream()
                 .map(c -> new LookupCandidate(c.campaignId(), c.draftId(), McpCampaignService.safeName(c.name()),
-                        c.channel(), c.scheduledAt(), c.status(), c.approvalStatus(), c.revision(), c.executionStatus()))
+                        c.channel(), c.scheduledAt(), c.status(), c.approvalStatus(), c.revision(), c.executionStatus(),
+                        c.executionDeadline(), c.executionWindowState()))
                 .toList());
     }
 

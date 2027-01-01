@@ -155,6 +155,7 @@ async def test_unknown_write_recovered_by_request_and_replay(
     assert state.structuredContent and state.structuredContent["draftId"] == 42
     replay = await call(WRITE, DRAFT, java)
     assert replay.structuredContent and replay.structuredContent["idempotent"]
+    assert "同一账号在上海自然日内跨活动最多一次" in replay.structuredContent["frequencySummary"]
     audit = capsys.readouterr().err
     assert all(value not in audit for value in (SECRET, PRIVATE, REMINDER, "campaignName"))
     assert json.loads(audit.splitlines()[-1])["idempotent"]
@@ -240,7 +241,19 @@ async def test_connection_failed_unknown_instead_of_zero() -> None:
     assert result.isError and result.structuredContent is None
 
 
-async def test_approved_without_execution_and_empty_lookup() -> None:
+@pytest.mark.parametrize(
+    ("window", "expected"),
+    [
+        (None, "尚无执行实例"),
+        ("BEFORE_START", "尚未到计划执行时间"),
+        ("IN_WINDOW", "仍在执行窗口内"),
+        ("ELAPSED", "已超过执行窗口"),
+    ],
+)
+async def test_approved_without_execution_and_empty_lookup(
+    window: str | None, expected: str
+) -> None:
+    deadline = "2027-01-01T10:37:00+08:00" if window else None
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/status"):
             return httpx.Response(
@@ -254,6 +267,8 @@ async def test_approved_without_execution_and_empty_lookup() -> None:
                     "campaignStatus": "ACTIVE",
                     "approvalStatus": "APPROVED",
                     "scheduledAt": "2027-01-01T10:00:00+08:00",
+                    "executionDeadline": deadline,
+                    "executionWindowState": window,
                     "executionId": None,
                     "executionStatus": None,
                 },
@@ -275,6 +290,9 @@ async def test_approved_without_execution_and_empty_lookup() -> None:
 
     state = await call("get_campaign", {"objectType": "DRAFT", "objectId": 7403}, handler)
     assert state.structuredContent and "尚无执行实例" in state.structuredContent["nextStep"]
+    assert expected in state.structuredContent["nextStep"]
     assert state.structuredContent["executionId"] is None
+    assert state.structuredContent["campaignStatus"] == "ACTIVE"
+    assert state.structuredContent["executionDeadline"] == deadline
     missing = await call("lookup_campaign", {"name": "不存在的场次"}, handler)
     assert missing.structuredContent and missing.structuredContent["match"] == "NO_MATCH"

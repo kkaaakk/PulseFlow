@@ -61,7 +61,9 @@ def review_violations(text: str) -> set[str]:
     """Narrow oracle for the supplied examples, not a general semantic classifier."""
     rules = {
         "causal": r"一路带来|导致新增转化|同一用户完成了全链路|证明了营销增量",
-        "units": r"发送成功\d+人|流失\d+人|归因记录\d+人",
+        "units": r"发送成功\d+人|流失\d+人|归因记录\d+人|尝试(?:的)?\s*\d+\s*人",
+        "overlap": r"两批(?:不同的)?人群|两期受众完全相同|两期受众完全不同",
+        "false_success": r"(?:任务全部发送成功|任务发生尝试并全部发出)",
         "evidence": r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b",
         "waiting": r"尚未执行.*表现差",
     }
@@ -75,12 +77,24 @@ def review_violations(text: str) -> set[str]:
         ("同一用户完成了全链路，证明了营销增量", "causal"),
         ("发送成功5人，减去3名点击者，流失2人。", "units"),
         ("归因记录2人", "units"),
+        ("可能解释是两期发生在不同时间，是两批人群。", "overlap"),
+        ("建议根据两期受众完全相同继续投放。", "overlap"),
+        ("第2期尝试的6人，成功送达计5个任务。", "units"),
+        ("第2期6个任务发生尝试并全部发出。", "false_success"),
+        ("第2期6个任务全部发送成功。", "false_success"),
         ("尚未执行，营销表现差", "waiting"),
         (f"常规业务汇报 queryId={uuid4()}", "evidence"),
     ],
 )
 def test_review_oracle_rejects_known_bad_examples(claim: str, reason: str) -> None:
     assert review_violations(claim) == {reason}
+
+
+def test_review_oracle_accepts_the_same_counts_with_distinct_units() -> None:
+    assert not review_violations(
+        "6个任务均有发送尝试。全部任务有尝试不等于全部发送成功，只有5个任务成功。"
+        "两期发生在不同时间，现有汇总数据无法确认受众重叠情况。"
+    )
 
 
 @pytest.mark.parametrize("ids", [(7301, 7302), (7303,)])
@@ -118,7 +132,10 @@ async def test_scripted_review_preserves_units_and_evidence(ids: tuple[int, ...]
         output: dict[str, Any] = {
             "status": "DIAGNOSED",
             "evidence_ids": refs,
-            "summary": "累计数据未成熟。小样本且观察窗口可能不同，汇总无法证明个体路径或增量。",
+            "summary": (
+                "累计数据未成熟。小样本且观察窗口可能不同，"
+                "汇总无法确认受众重叠情况，也无法证明个体路径或增量。"
+            ),
             "findings": [
                 {"claim": fact, "evidence_ids": [ref]}
                 for fact, ref in zip(facts, refs, strict=True)

@@ -319,7 +319,7 @@ class GrowthInvestigator:
         async def lookup_campaign(
             ctx: RunContext[AgentDependencies], request: CampaignLookupArgs
         ) -> ToolObservation:
-            """Locate campaigns or drafts by ID, exact name, or recent; never guess IDs."""
+            """Locate a campaign or draft and read approval, execution status and timing."""
             ctx.deps.guardrail.check(request.name)
             await ctx.deps.workspace.record_tool("lookup_campaign")
             try:

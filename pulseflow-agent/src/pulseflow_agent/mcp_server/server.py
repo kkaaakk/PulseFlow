@@ -85,21 +85,27 @@ TOOLS = {
         DraftArgs,
         DraftResult,
         "写入一次性定时站内信草稿。先展示方案并取得用户明确确认。无促销，仅核准提醒。"
-        "windowHours=24 表示上海自然日跨活动日限。修改前展示差异并再次等待确认。"
+        "windowHours=24 表示上海自然日跨活动日限。建稿或修改回执沿用 frequencySummary。"
+        "修改前展示差异并再次等待确认。"
         "修改未提交草稿须指定原 draftId 和 expectedRevision。每次意图固定一个 UUID，"
         "超时先以 REQUEST 查状态。仍需后台人工送审和独立审批。",
     ),
     "get_campaign": ToolSpec(
         StatusArgs,
         StatusResult,
-        "按 DRAFT 或 CAMPAIGN 数字编号或 REQUEST 建稿请求 UUID 查版本、审批与执行状态。",
+        "按 DRAFT 或 CAMPAIGN 数字编号或 REQUEST 建稿请求 UUID 查版本、审批与执行状态。"
+        "按 Java 返回的 executionDeadline 和 executionWindowState 判断待执行、窗口内或过窗。"
+        "无截止时间不推算，过窗不等于关闭。executionStatus=DONE 只表示圈选批次完成。"
+        "userDailyLimit 是上海自然日跨活动账号上限。"
+        "campaignWeeklyLimit 按活动和账号计，新预占续期七天。",
     ),
     "review_campaign": ToolSpec(
         ReviewArgs,
         Review,
         "查询活动累计绩效。可选 timeRange 仅用于额外查询区间内按模型拆解的归因汇总。"
-        "区分任务、去重人数和归因记录数，不相减推算流失。未执行时零值不可评价。"
-        "PROVISIONAL 未成熟。说明样本及窗口差异，汇总差值不能证明同一用户路径、因果或增量。",
+        "发送尝试和成功均按任务计，全部尝试不等于全部成功。去重账号数与归因记录数分列。"
+        "正文、解释和建议均沿用同一口径。汇总不证明受众重叠、个体路径、因果或增量。"
+        "PROVISIONAL 未成熟，说明样本及窗口差异。未执行时零值不可评价。",
     ),
 }
 

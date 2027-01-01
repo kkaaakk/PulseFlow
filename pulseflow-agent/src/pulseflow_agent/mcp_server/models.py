@@ -12,6 +12,7 @@ from pulseflow_agent.domain.contracts import (
     CampaignLookupResponse,
     CampaignPerformanceArgs,
     CampaignSchedule,
+    ExecutionWindowState,
     FrequencyCap,
     PerformanceResponse,
     PromotionFact,
@@ -93,6 +94,7 @@ class Receipt(WireModel):
 
 class DraftResult(Receipt):
     request_id: UUID
+    frequency_summary: str
     next_step: str
 
 
@@ -121,6 +123,10 @@ class CampaignState(WireModel):
     approval_status: Approval | None = None
     execution_status: Execution | None = None
     scheduled_at: AwareDatetime | None = None
+    execution_deadline: AwareDatetime | None = None
+    execution_window_state: ExecutionWindowState | None = None
+    user_daily_limit: int | None = None
+    campaign_weekly_limit: int | None = None
     review_reason: Literal["REASON_WITHHELD"] | None = None
 
 

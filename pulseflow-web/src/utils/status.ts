@@ -4,9 +4,10 @@ import { shanghaiTimestamp } from './format'
 export const statusLabel: Record<string, string> = {
   ACTIVE: '已激活',
   RUNNING: '执行中',
-  ACTIVATED: '已激活，待执行',
-  AWAITING: '已到期，待调度',
-  ELAPSED: '已过执行窗口',
+  ACTIVATED: '已激活，尚未到执行时间',
+  AWAITING: '执行窗口内，待调度',
+  ELAPSED: '已过执行窗口，尚无执行实例',
+  EXECUTION_PENDING: '已生成执行实例，待处理',
   REVIEW: '待审批',
   REJECTED: '已驳回',
   NOT_SUBMITTED: '待提交审批',
@@ -15,7 +16,7 @@ export const statusLabel: Record<string, string> = {
   EXECUTION_FAILED: '执行异常',
   DRAFT: '草稿',
   PAUSED: '已暂停',
-  CLOSED: '已结束',
+  CLOSED: '已关闭',
   PENDING: '待处理',
   PROCESSING: '处理中',
   SENT: '已发送',
@@ -46,6 +47,7 @@ export const statusTone = (status?: string): 'success' | 'warning' | 'danger' | 
       return 'success'
     case 'REVIEW':
     case 'AWAITING':
+    case 'EXECUTION_PENDING':
     case 'NOT_SUBMITTED':
     case 'PROCESSING':
     case 'PENDING':
@@ -86,10 +88,13 @@ export const campaignState = (c: CampaignState, now = Date.now()) => {
   if (progress.executionStatus === 'RUNNING') return 'RUNNING'
   if (progress.openTaskCount > 0) return 'DELIVERING'
   if (progress.executionStatus === 'DONE') return 'FINISHED'
-  if (c.endTime && now > shanghaiTimestamp(c.endTime)) return 'ELAPSED'
-  if (progress.executionStatus === 'PENDING') return 'AWAITING'
-  if (c.approvalStatus !== 'APPROVED' || !c.startTime || progress.taskCount > 0) return 'ACTIVE'
-  return now < shanghaiTimestamp(c.startTime) ? 'ACTIVATED' : 'AWAITING'
+  if (progress.executionStatus === 'PENDING') return 'EXECUTION_PENDING'
+  if (c.approvalStatus !== 'APPROVED' || !c.startTime || !c.endTime || progress.taskCount > 0) return 'ACTIVE'
+  const start = shanghaiTimestamp(c.startTime)
+  const end = shanghaiTimestamp(c.endTime)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 'ACTIVE'
+  if (now > end) return 'ELAPSED'
+  return now < start ? 'ACTIVATED' : 'AWAITING'
 }
 
 /** 审批状态使用独立文案，避免与执行状态的 PENDING（待处理）混淆。 */

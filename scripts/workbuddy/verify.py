@@ -121,6 +121,8 @@ async def check_reports(session, facts):
         assert found["match"] == "UNIQUE" and found["candidates"][0]["campaignId"] == campaign["id"]
         status = await call(session, "get_campaign", objectType="CAMPAIGN", objectId=campaign["id"])
         assert status["campaignStatus"] == "CLOSED"
+        assert status["executionDeadline"] == found["candidates"][0]["executionDeadline"]
+        assert status["executionDeadline"] and status["executionWindowState"] is None
         report = await call(session, "review_campaign", campaignId=campaign["id"], timeRange=period)
         for key, field in {
             "estimated": "estimatedAudienceCount",
@@ -326,6 +328,7 @@ async def check_write(session, directory, facts, http, grant, admin):
     receipt = await call(session, tool, **payload)
     draft = receipt["draftId"]
     assert not receipt["idempotent"] and not receipt.get("campaignId")
+    assert "同一账号在上海自然日内跨活动最多一次" in receipt["frequencySummary"]
     assert receipt["estimatedAudienceCount"] == facts["audience"] and receipt["revision"] == 1
     grant.change(scopes=READ)
     await denied(session, tool, payload)
@@ -361,6 +364,7 @@ async def check_write(session, directory, facts, http, grant, admin):
     revised = await call(session, tool, **edit)
     current = revised["draftId"]
     assert current != draft and revised["revision"] == 2 and revised["rootId"] == receipt["rootId"]
+    assert revised["frequencySummary"] == receipt["frequencySummary"]
     assert (await call(session, tool, **edit))["idempotent"]
     old = await call(session, "get_campaign", objectType="DRAFT", objectId=draft)
     assert not old["latest"] and old["latestDraftId"] == current
@@ -390,6 +394,10 @@ async def check_write(session, directory, facts, http, grant, admin):
     assert (await session.call_tool(tool, forbidden)).isError
     active = await call(session, "get_campaign", objectType="CAMPAIGN", objectId=campaign)
     assert active["approvalStatus"] == "APPROVED" and active["campaignStatus"] == "ACTIVE"
+    assert active["executionWindowState"] == "BEFORE_START" and active["executionId"] is None
+    detail = http.get(f"/api/campaigns/{campaign}", headers=operator).raise_for_status().json()["data"]
+    end = datetime.fromisoformat(detail["campaign"]["endTime"])
+    assert datetime.fromisoformat(active["executionDeadline"]).replace(tzinfo=None) == end
     report = await call(session, "review_campaign", campaignId=campaign)
     assert report["taskCount"] == 0
     assert list(map(int, counts()[0])) == [

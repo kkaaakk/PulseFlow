@@ -78,7 +78,8 @@ public final class AgentToolDtos {
     /** Safe, aggregate-only candidate returned by authorized campaign lookup. */
     public record LookupCandidate(Long campaignId, Long draftId, String name, String channel,
                                   OffsetDateTime scheduledAt, String status, String approvalStatus,
-                                  Integer revision, String executionStatus) {}
+                                  Integer revision, String executionStatus, OffsetDateTime executionDeadline,
+                                  CampaignExecutionWindow executionWindowState) {}
 
     public record LookupResponse(Metadata metadata, List<LookupCandidate> candidates) {}
 

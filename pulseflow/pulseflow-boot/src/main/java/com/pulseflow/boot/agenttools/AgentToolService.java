@@ -168,9 +168,11 @@ public class AgentToolService {
         access.check(c.getCreatedBy());
         CampaignDraft source = c.getSourceDraftId() == null ? null : drafts.selectById(c.getSourceDraftId());
         if (source != null) access.check(source.getOperatorId());
+        String executionStatus = latestExecutionStatus(c.getId());
         return new LookupCandidate(c.getId(), source == null ? null : source.getId(), c.getName(),
                 c.getChannel(), toOffset(c.getStartTime()), c.getStatus(), c.getApprovalStatus(),
-                source == null ? c.getBusinessVersion() : source.getRevision(), latestExecutionStatus(c.getId()));
+                source == null ? c.getBusinessVersion() : source.getRevision(), executionStatus,
+                toOffset(c.getEndTime()), CampaignExecutionWindow.of(c, executionStatus));
     }
 
     private LookupCandidate fromDraft(CampaignDraft d, Campaign c) {
@@ -178,7 +180,7 @@ public class AgentToolService {
             LookupCandidate base = fromCampaign(c);
             return new LookupCandidate(base.campaignId(), d.getId(), c.getName(), c.getChannel(),
                     base.scheduledAt(), c.getStatus(), c.getApprovalStatus(), d.getRevision(),
-                    base.executionStatus());
+                    base.executionStatus(), base.executionDeadline(), base.executionWindowState());
         }
         CampaignDsl dsl = null;
         try {
@@ -189,7 +191,8 @@ public class AgentToolService {
         String channel = dsl == null || dsl.getChannel() == null ? "IN_APP" : dsl.getChannel();
         String name = dsl == null || dsl.getCampaignName() == null || dsl.getCampaignName().isBlank()
                 ? "Draft " + d.getId() : dsl.getCampaignName();
-        return new LookupCandidate(null, d.getId(), name, channel, null, "DRAFT", null, d.getRevision(), null);
+        return new LookupCandidate(null, d.getId(), name, channel, null, "DRAFT", null, d.getRevision(),
+                null, null, null);
     }
 
     private String latestExecutionStatus(Long campaignId) {
