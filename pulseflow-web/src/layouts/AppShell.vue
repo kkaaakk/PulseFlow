@@ -22,19 +22,19 @@ const auth = useAuthStore()
 const collapsed = ref(false)
 
 const navItems = [
-  { label: 'Dashboard', to: '/dashboard', icon: markRaw(DataAnalysis) },
-  { label: 'Investigations', to: '/investigations', icon: markRaw(DataLine) },
-  { label: 'Campaigns', to: '/campaigns', icon: markRaw(Promotion) },
-  { label: 'Users', to: '/users', icon: markRaw(User) },
-  { label: 'Events', to: '/events', icon: markRaw(Lightning) },
-  { label: 'Deliveries', to: '/deliveries', icon: markRaw(MessageBox) },
-  { label: 'Attribution', to: '/attribution', icon: markRaw(DataLine) },
-  { label: 'System', to: '/system', icon: markRaw(Setting) },
+  { label: '运营总览', to: '/dashboard', icon: markRaw(DataAnalysis) },
+  { label: '增长调查', to: '/investigations', icon: markRaw(DataLine) },
+  { label: '营销活动', to: '/campaigns', icon: markRaw(Promotion) },
+  { label: '用户管理', to: '/users', icon: markRaw(User) },
+  { label: '行为事件', to: '/events', icon: markRaw(Lightning) },
+  { label: '触达任务', to: '/deliveries', icon: markRaw(MessageBox) },
+  { label: '效果归因', to: '/attribution', icon: markRaw(DataLine) },
+  { label: '系统管理', to: '/system', icon: markRaw(Setting) },
 ]
 
-const pageTitle = computed(() => String(route.meta.title ?? 'Dashboard'))
+const pageTitle = computed(() => String(route.meta.title ?? '运营总览'))
 const operatorInitials = computed(() => (auth.session?.displayName || 'OP').slice(0, 2).toUpperCase())
-const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+const today = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 </script>
 
 <template>
@@ -62,11 +62,11 @@ const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digi
         <div class="topbar-title">{{ pageTitle }}</div>
         <div class="topbar-actions">
           <span class="topbar-date">{{ today }}</span>
-          <router-link to="/system" class="topbar-status">基础设施：正常</router-link>
+          <router-link to="/system" class="topbar-status">服务状态</router-link>
           <el-icon class="topbar-bell"><Bell /></el-icon>
           <div class="operator">
             <span class="operator-avatar">{{ operatorInitials }}</span>
-            <span>{{ auth.session?.displayName || 'Operator' }}</span>
+            <span>{{ auth.session?.role === 'ADMIN' ? '管理员' : '运营人员' }}</span>
             <el-icon><Operation /></el-icon>
           </div>
         </div>

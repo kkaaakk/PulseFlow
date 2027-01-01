@@ -3,7 +3,11 @@ package com.pulseflow.boot.config;
 import cn.dev33.satoken.interceptor.SaInterceptor;
 import cn.dev33.satoken.router.SaRouter;
 import cn.dev33.satoken.stp.StpUtil;
+import com.pulseflow.boot.agenttools.McpClients;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
@@ -15,6 +19,15 @@ public class SaTokenConfig implements WebMvcConfigurer {
      */
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
+        // Never allow an ambient Web session (including cookies) to upgrade an MCP call.
+        registry.addInterceptor(new HandlerInterceptor() {
+            @Override
+            public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+                if (request.getHeader(McpClients.HEADER) == null) return true;
+                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                return false;
+            }
+        }).addPathPatterns("/api/**");
         registry.addInterceptor(new SaInterceptor(handle -> {
                     var request = cn.dev33.satoken.context.SaHolder.getRequest();
                     if ("/api/events".equals(request.getRequestPath()) && "POST".equals(request.getMethod())) return;

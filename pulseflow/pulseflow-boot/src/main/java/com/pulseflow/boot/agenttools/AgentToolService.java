@@ -76,6 +76,7 @@ public class AgentToolService {
                 "campaign-summary", List.of());
         CampaignDraft source = campaign.getSourceDraftId() == null ? null
                 : drafts.selectById(campaign.getSourceDraftId());
+        if (source != null) access.check(source.getOperatorId());
         String executionStatus = latestExecutionStatus(campaignId);
         long taskCount = tasks.selectCount(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<DeliveryTask>()
                 .eq(DeliveryTask::getCampaignId, campaignId));
@@ -97,6 +98,20 @@ public class AgentToolService {
      */
     @WithSpan("agent-tools.campaign-lookup")
     public LookupResponse lookup(Long campaignId, Long draftId, String name, boolean recent) {
+        return lookup(campaignId, draftId, name, recent, false);
+    }
+
+    @WithSpan("mcp.campaign-lookup")
+    public LookupResponse externalLookup(Long campaignId, Long draftId, String name, boolean recent) {
+        try {
+            return lookup(campaignId, draftId, name, recent, true);
+        } catch (CampaignResourceNotFoundException missing) {
+            return new LookupResponse(AgentMetricService.metadata("campaign-lookup", List.of()), List.of());
+        }
+    }
+
+    private LookupResponse lookup(Long campaignId, Long draftId, String name, boolean recent,
+                                  boolean excludeCancelledNames) {
         int selectors = (campaignId != null ? 1 : 0) + (draftId != null ? 1 : 0)
                 + (name != null ? 1 : 0) + (recent ? 1 : 0);
         if (selectors != 1) throw new IllegalArgumentException("invalid_lookup_selector");
@@ -110,6 +125,9 @@ public class AgentToolService {
                     : campaigns.selectById(draft.getConfirmedCampaignId());
             if (owner != null) {
                 if (!owner.equals(draft.getOperatorId())) {
+                    throw new CampaignResourceNotFoundException("Draft not found");
+                }
+                if (campaign != null && !draft.getId().equals(campaign.getSourceDraftId())) {
                     throw new CampaignResourceNotFoundException("Draft not found");
                 }
             } else if (campaign == null) {
@@ -126,6 +144,7 @@ public class AgentToolService {
         } else if (name != null) {
             if (name.isBlank() || name.length() > 128) throw new IllegalArgumentException("invalid_lookup_selector");
             String sql = "SELECT c.id FROM campaign c WHERE CAST(c.name AS BINARY) = CAST(? AS BINARY)"
+                    + (excludeCancelledNames ? " AND c.status <> 'CANCELLED'" : "")
                     + (owner == null ? "" : " AND c.created_by = ?")
                     + " ORDER BY c.id DESC LIMIT 5";
             Object[] args = owner == null ? new Object[]{name} : new Object[]{name, owner};
@@ -146,10 +165,14 @@ public class AgentToolService {
     }
 
     private LookupCandidate fromCampaign(Campaign c) {
+        access.check(c.getCreatedBy());
         CampaignDraft source = c.getSourceDraftId() == null ? null : drafts.selectById(c.getSourceDraftId());
+        if (source != null) access.check(source.getOperatorId());
+        String executionStatus = latestExecutionStatus(c.getId());
         return new LookupCandidate(c.getId(), source == null ? null : source.getId(), c.getName(),
                 c.getChannel(), toOffset(c.getStartTime()), c.getStatus(), c.getApprovalStatus(),
-                source == null ? c.getBusinessVersion() : source.getRevision(), latestExecutionStatus(c.getId()));
+                source == null ? c.getBusinessVersion() : source.getRevision(), executionStatus,
+                toOffset(c.getEndTime()), CampaignExecutionWindow.of(c, executionStatus));
     }
 
     private LookupCandidate fromDraft(CampaignDraft d, Campaign c) {
@@ -157,7 +180,7 @@ public class AgentToolService {
             LookupCandidate base = fromCampaign(c);
             return new LookupCandidate(base.campaignId(), d.getId(), c.getName(), c.getChannel(),
                     base.scheduledAt(), c.getStatus(), c.getApprovalStatus(), d.getRevision(),
-                    base.executionStatus());
+                    base.executionStatus(), base.executionDeadline(), base.executionWindowState());
         }
         CampaignDsl dsl = null;
         try {
@@ -168,7 +191,8 @@ public class AgentToolService {
         String channel = dsl == null || dsl.getChannel() == null ? "IN_APP" : dsl.getChannel();
         String name = dsl == null || dsl.getCampaignName() == null || dsl.getCampaignName().isBlank()
                 ? "Draft " + d.getId() : dsl.getCampaignName();
-        return new LookupCandidate(null, d.getId(), name, channel, null, "DRAFT", null, d.getRevision(), null);
+        return new LookupCandidate(null, d.getId(), name, channel, null, "DRAFT", null, d.getRevision(),
+                null, null, null);
     }
 
     private String latestExecutionStatus(Long campaignId) {
@@ -185,6 +209,15 @@ public class AgentToolService {
      */
     @WithSpan("agent-tools.audience-preview")
     public AudienceResponse audience(AudienceRequest request) {
+        return audience(request, false);
+    }
+
+    @WithSpan("mcp.audience-preview")
+    public AudienceResponse externalAudience(AudienceRequest request) {
+        return audience(request, true);
+    }
+
+    private AudienceResponse audience(AudienceRequest request, boolean distinguishStale) {
         if (request == null || request.dsl() == null) throw new IllegalArgumentException("invalid_campaign_dsl");
         DslValidationResult checked = validator.validate(request.dsl());
         Validation validation = new Validation(checked.isValid(), checked.isNeedsConfirmation(),
@@ -200,7 +233,10 @@ public class AgentToolService {
                 .anyMatch(warning -> warning != null && warning.startsWith("preview failed:"));
         boolean truncated = result.getWarnings() != null && result.getWarnings().stream()
                 .anyMatch(warning -> warning != null && warning.contains("50000"));
-        List<String> warnings = failed ? List.of("preview_unavailable")
+        boolean stale = distinguishStale && failed && result.getWarnings()
+                .contains("preview failed: Window metrics are incomplete or stale");
+        List<String> warnings = stale ? List.of("profile_stale")
+                : failed ? List.of("preview_unavailable")
                 : truncated ? List.of("preview_truncated")
                 : result.getWarnings() == null || result.getWarnings().isEmpty()
                     ? List.of() : List.of("preview_warning");

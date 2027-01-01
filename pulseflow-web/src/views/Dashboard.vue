@@ -7,6 +7,7 @@ import { DataAnalysis, Lightning, Message, Promotion, User, TrendCharts } from '
 import { getDashboardSummary, getDashboardTrends } from '@/api/dashboard'
 import { listCampaigns } from '@/api/campaigns'
 import KpiCard from '@/components/KpiCard.vue'
+import { campaignState } from '@/utils/status'
 import StatusTag from '@/components/StatusTag.vue'
 import TrendChart from '@/components/TrendChart.vue'
 import type { CampaignListItem, DashboardSummary, DashboardTrends } from '@/types/api'
@@ -23,14 +24,19 @@ const kpis = computed(() => {
   return [
     { label: '今日事件', value: formatNumber(summary.value.todayEvents), icon: Lightning },
     { label: '今日活跃用户', value: formatNumber(summary.value.activeUsers), icon: User },
-    { label: '运行中活动', value: formatNumber(summary.value.runningCampaigns), icon: Promotion },
+    { label: '已激活活动', value: formatNumber(summary.value.runningCampaigns), icon: Promotion },
     { label: '今日成功发送', value: formatNumber(summary.value.todayDeliveries), icon: Message },
     { label: '今日有效点击人数', value: formatNumber(summary.value.todayClicks), icon: TrendCharts },
     { label: '今日归因转化人数', value: formatNumber(summary.value.todayConversions), icon: DataAnalysis },
   ]
 })
 /** 今日发送成功率 = 今日成功发送任务 / 今日发送尝试任务，直接使用服务端计算值。 */
-const deliveryRateText = computed(() => formatPercent(summary.value?.deliverySuccessRate))
+const deliveryRateText = computed(() => {
+  if (summary.value?.todayAttempts == null) return '—'
+  return summary.value.todayAttempts > 0
+    ? formatPercent(summary.value.deliverySuccessRate, 2)
+    : '暂无尝试任务'
+})
 
 /**
  * 并行获取运营汇总、趋势和前五条 Campaign，成功后统一更新页面状态，失败显示提示并结束加载。
@@ -47,7 +53,7 @@ const load = async () => {
     trends.value = nextTrends
     campaigns.value = nextCampaigns.items
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : 'Dashboard 数据加载失败')
+    ElMessage.error(error instanceof Error ? error.message : '运营总览加载失败')
   } finally {
     loading.value = false
   }
@@ -60,7 +66,7 @@ onMounted(load)
   <div class="page-heading">
     <div>
       <h1>运营总览</h1>
-      <p>从事件吞吐到 Campaign 结果，掌握今天正在发生的用户运营动作。</p>
+      <p>从事件吞吐到 营销活动表现，掌握今天正在发生的用户运营动作。</p>
     </div>
     <div class="page-actions">
       <button class="text-button" @click="router.push('/campaigns')">查看全部</button>
@@ -83,20 +89,20 @@ onMounted(load)
       </section>
       <section class="panel">
         <div class="panel-header">
-          <h2 class="panel-title">Campaign 表现</h2>
+          <h2 class="panel-title">活动表现</h2>
           <button class="text-button" @click="router.push('/campaigns')">查看全部</button>
         </div>
         <div class="table-scroll">
           <table class="metric-table">
-            <thead><tr><th>活动</th><th>状态</th><th>发送尝试</th><th>成功发送</th><th>点击率</th><th>点击后归因转化率</th></tr></thead>
+            <thead><tr><th>活动</th><th>状态</th><th>尝试任务</th><th>成功任务</th><th>点击率</th><th>点击后归因转化率</th></tr></thead>
             <tbody>
               <tr v-for="campaign in campaigns" :key="campaign.id" @click="router.push(`/campaigns/${campaign.id}`)">
-                <td>{{ campaign.name }}</td>
-                <td><StatusTag :status="campaign.status" /></td>
+                <td :title="campaign.name">{{ campaign.name }}</td>
+                <td><StatusTag :status="campaignState(campaign)" /></td>
                 <td>{{ formatNumber(campaign.sent) }}</td>
                 <td>{{ formatNumber(campaign.delivered) }}</td>
-                <td>{{ formatPercent(campaign.clickRate) }}</td>
-                <td>{{ formatPercent(campaign.conversionRate) }}</td>
+                <td>{{ campaign.delivered ? formatPercent(campaign.clickRate, 2) : '—' }}</td>
+                <td>{{ campaign.clicked ? formatPercent(campaign.conversionRate, 2) : '—' }}</td>
               </tr>
               <tr v-if="!campaigns.length"><td colspan="6"><div class="empty-state">暂无活动数据</div></td></tr>
             </tbody>

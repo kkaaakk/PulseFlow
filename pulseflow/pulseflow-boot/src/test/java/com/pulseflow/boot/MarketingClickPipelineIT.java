@@ -540,6 +540,31 @@ class MarketingClickPipelineIT {
                 .format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE),org.redisson.client.codec.StringCodec.INSTANCE).get()).isEqualTo("1");
     }
 
+    @Autowired com.pulseflow.campaign.delivery.FrequencyControlService frequency;
+
+    @Test void dailyQuotaIsSharedAcrossCampaignsAndCampaignQuotaIsPerAccount() {
+        Fixture morning = fixture(false);
+        Fixture afternoon = fixture(false);
+        jdbc.update("UPDATE campaign SET user_daily_limit=1,campaign_weekly_limit=1 WHERE id IN (?,?)",
+                morning.campaign, afternoon.campaign);
+        var first = deliveryTasks.selectById(morning.task);
+        var second = deliveryTasks.selectById(afternoon.task);
+        second.setUserId(first.getUserId());
+        String yesterday = LocalDate.now().minusDays(1).format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE);
+        redis.getBucket("freq:user:" + morning.user + ":" + yesterday, StringCodec.INSTANCE)
+                .set("1", Duration.ofHours(1));
+        assertThat(frequency.check(first).getReason()).isEqualTo("OK");
+        assertThat(frequency.check(first).getReason()).isEqualTo("RETRY_OK");
+        assertThat(frequency.check(second).getReason()).isEqualTo("USER_LIMIT");
+        // The receiving campaign supplies the threshold for the shared daily count.
+        jdbc.update("UPDATE campaign SET user_daily_limit=3 WHERE id=?", afternoon.campaign);
+        assertThat(frequency.check(second).getReason()).isEqualTo("OK");
+        second.setId(afternoon.task + 1);
+        assertThat(frequency.check(second).getReason()).isEqualTo("CAMPAIGN_LIMIT");
+        assertThat(redis.getBucket("freq:campaign:" + afternoon.campaign + ":" + morning.user)
+                .remainTimeToLive()).isBetween(Duration.ofDays(6).toMillis(), Duration.ofDays(7).toMillis());
+    }
+
     @Test void frequencyRejectionAndCancellationNeverBecomeSendAttempts() {
         Fixture denied=pending("IN_APP");
         jdbc.update("UPDATE campaign SET user_daily_limit=0 WHERE id=?",denied.campaign); consume(denied);

@@ -68,19 +68,27 @@ public class CampaignDraftService {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public CampaignDraft createDraft(String requestId, Long operatorId, CampaignDsl dsl) {
+        rejectReservedKey(requestId);
+        return createDraftResult(requestId, operatorId, dsl).draft();
+    }
+
+    /** Report replay even when a concurrent insert wins after our initial read. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public DraftWriteResult createDraftResult(String requestId, Long operatorId, CampaignDsl dsl) {
         if (operatorId == null) throw new CampaignForbiddenException("Authentication required");
         if (dsl == null) throw new IllegalArgumentException("dsl is required");
         String safeRequestId = safeRequestId(requestId);
         CampaignDraft existing = draftMapper.byRequest(safeRequestId);
-        if (existing != null) return replayRoot(existing, operatorId, dsl);
+        if (existing != null) return new DraftWriteResult(replayRoot(existing, operatorId, dsl), true);
         DslValidationResult validation = validator.validate(dsl);
         AudiencePreviewResult preview = validation.isValid() && audiencePreviewService != null
                 ? audiencePreviewService.preview(dsl) : null;
         try {
-            return insertDraft(safeRequestId, operatorId, null, dsl, validation, preview, 1, null);
+            return new DraftWriteResult(insertDraft(safeRequestId, operatorId, null, dsl,
+                    validation, preview, 1, null), false);
         } catch (DuplicateKeyException concurrent) {
             CampaignDraft winner = draftMapper.byRequest(safeRequestId);
-            if (winner != null) return replayRoot(winner, operatorId, dsl);
+            if (winner != null) return new DraftWriteResult(replayRoot(winner, operatorId, dsl), true);
             throw concurrent;
         }
     }
@@ -93,6 +101,7 @@ public class CampaignDraftService {
                                      String sourceText, CampaignDsl dsl,
                                      DslValidationResult validation,
                                      AudiencePreviewResult preview) {
+        rejectReservedKey(requestId);
         String safeRequestId = safeRequestId(requestId);
         CampaignDraft existing = draftMapper.byRequest(safeRequestId);
         if (existing != null) return replayRoot(existing, operatorId, dsl);
@@ -110,10 +119,27 @@ public class CampaignDraftService {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public DraftUpdateResult createRevision(Long draftId, Long operatorId, String requestId, CampaignDsl newDsl) {
+        rejectReservedKey(requestId);
+        return revise(draftId, operatorId, requestId, newDsl, null);
+    }
+
+    /** A draft-only grant must never cancel, replace or update a submitted campaign. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public DraftWriteResult reviseUnconfirmed(Long draftId, Long operatorId, String requestId,
+                                             CampaignDsl dsl, int expectedRevision) {
+        var result = revise(draftId, operatorId, requestId, dsl, expectedRevision);
+        return new DraftWriteResult(result.draft(), result.idempotent());
+    }
+
+    private DraftUpdateResult revise(Long draftId, Long operatorId, String requestId, CampaignDsl newDsl,
+                                     Integer expectedUnconfirmedRevision) {
         if (operatorId == null) throw new CampaignForbiddenException("Authentication required");
         if (newDsl == null) throw new IllegalArgumentException("dsl is required");
         String safeRequestId = requestId == null || requestId.isBlank() ? null : requireRequestId(requestId);
         CampaignDraft requested = lockOwnedDraft(draftId, operatorId);
+        if (expectedUnconfirmedRevision != null && !expectedUnconfirmedRevision.equals(requested.getRevision())) {
+            throw new CampaignConflictException("stale_draft_revision");
+        }
         if (safeRequestId != null) {
             CampaignDraft existing = draftMapper.byRequest(safeRequestId);
             if (existing != null) {
@@ -121,6 +147,10 @@ public class CampaignDraftService {
             }
         }
         CampaignDraft base = requireLatest(requested);
+        if (expectedUnconfirmedRevision != null && (base.getConfirmedCampaignId() != null
+                || !DraftStatus.VALIDATED.name().equals(base.getValidationStatus()))) {
+            throw new CampaignConflictException("not_unconfirmed_draft");
+        }
         if (DraftStatus.EXPIRED.name().equals(base.getValidationStatus()) || isExpired(base)) {
             throw new CampaignConflictException("Draft " + draftId + " is expired");
         }
@@ -155,7 +185,7 @@ public class CampaignDraftService {
         }
         log.info("Draft {} revision {} created from {} (root {})", created.getId(), created.getRevision(),
                 base.getId(), base.getRootId());
-        return new DraftUpdateResult(created, validation);
+        return new DraftUpdateResult(created, validation, false);
     }
 
     /**
@@ -210,7 +240,7 @@ public class CampaignDraftService {
         if (draftMapper.savePreview(draft) != 1) {
             throw new CampaignConflictException("stale_draft_revision");
         }
-        return new DraftUpdateResult(draft, validation);
+        return new DraftUpdateResult(draft, validation, false);
     }
 
     /**
@@ -387,7 +417,7 @@ public class CampaignDraftService {
                 || matched.getRevision() != requested.getRevision() + 1) {
             throw new CampaignConflictException("request_id_conflict");
         }
-        return new DraftUpdateResult(matched, validator.validate(parseDsl(matched)));
+        return new DraftUpdateResult(matched, validator.validate(parseDsl(matched)), true);
     }
 
     private CampaignDraft replay(CampaignDraft existing, Long operatorId, CampaignDsl dsl) {
@@ -408,6 +438,14 @@ public class CampaignDraftService {
         }
         if (!stored.equals(presented)) throw new CampaignConflictException("request_id_conflict");
         return existing;
+    }
+
+    // MySQL request_id may use a case-insensitive collation. Don't allow Web callers to
+    // claim the external namespace or forge a recovery result before an MCP request.
+    private void rejectReservedKey(String requestId) {
+        if (requestId != null && requestId.regionMatches(true, 0, "mcp:", 0, 4)) {
+            throw new IllegalArgumentException("reserved request id");
+        }
     }
 
     private String safeRequestId(String requestId) {
@@ -523,7 +561,9 @@ public class CampaignDraftService {
         return first.getDescription();
     }
 
-    public record DraftUpdateResult(CampaignDraft draft, DslValidationResult validation) {}
+    public record DraftWriteResult(CampaignDraft draft, boolean idempotent) {}
+
+    public record DraftUpdateResult(CampaignDraft draft, DslValidationResult validation, boolean idempotent) {}
 
     public record ConfirmResult(Long campaignId, Long draftId, boolean idempotent) {}
 }

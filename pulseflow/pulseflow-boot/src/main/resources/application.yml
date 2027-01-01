@@ -101,6 +101,8 @@ logging:
     com.pulseflow: DEBUG
     # SQL DEBUG logging includes raw user-event/click properties; keep payloads private.
     com.pulseflow.mapper: INFO
+    # Draft SQL contains the complete DSL and reviewer text. Keep bind parameters out of logs.
+    com.pulseflow.campaign.draft.CampaignDraftMapper: INFO
     org.springframework.kafka: INFO
 
 pulseflow:

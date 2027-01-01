@@ -206,7 +206,11 @@ class GrowthInvestigator:
             }
         )
         return ToolObservation(
-            evidence_id=evidence.id, observation=observation, warnings=list(metadata.warnings)
+            evidence_id=evidence.id,
+            observation=observation,
+            warnings=list(metadata.warnings),
+            source=metadata.source,
+            generated_at=metadata.generated_at,
         )
 
     # 注册只读业务工具、调查状态工具及受授权控制的提案保存工具，同时安装上下文和最终诊断校验器。
@@ -315,7 +319,7 @@ class GrowthInvestigator:
         async def lookup_campaign(
             ctx: RunContext[AgentDependencies], request: CampaignLookupArgs
         ) -> ToolObservation:
-            """Locate campaigns or drafts by ID, exact name, or recent; never guess IDs."""
+            """Locate a campaign or draft and read approval, execution status and timing."""
             ctx.deps.guardrail.check(request.name)
             await ctx.deps.workspace.record_tool("lookup_campaign")
             try:
@@ -330,7 +334,7 @@ class GrowthInvestigator:
         async def get_campaign_performance(
             ctx: RunContext[AgentDependencies], campaign_id: int
         ) -> ToolObservation:
-            """Read cumulative campaign performance from current facts without writing."""
+            """Read total tasks, unique people and records. No linked funnel or causal proof."""
             await ctx.deps.workspace.record_tool("get_campaign_performance")
             try:
                 response: PerformanceResponse = await ctx.deps.pulseflow.get_campaign_performance(

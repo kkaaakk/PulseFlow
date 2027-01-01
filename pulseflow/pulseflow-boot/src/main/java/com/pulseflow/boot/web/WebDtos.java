@@ -47,6 +47,7 @@ public final class WebDtos {
             long activeUsers,
             long runningCampaigns,
             long todayDeliveries,
+            long todayAttempts,
             BigDecimal deliverySuccessRate,
             long todayClicks,
             long todayConversions,
@@ -72,6 +73,9 @@ public final class WebDtos {
         }
     }
 
+    /** Only operational evidence, never the identities of individual recipients. */
+    public record CampaignProgress(String executionStatus, long taskCount, long openTaskCount) {}
+
     public record CampaignListItem(
             Long id,
             String name,
@@ -87,7 +91,11 @@ public final class WebDtos {
             BigDecimal clickRate,
             BigDecimal conversionRate,
             LocalDateTime createdAt,
-            Long createdBy
+            Long createdBy,
+            LocalDateTime startTime,
+            LocalDateTime endTime,
+            String approvalStatus,
+            CampaignProgress progress
     ) {
     }
 
@@ -117,7 +125,8 @@ public final class WebDtos {
             Long reviewedBy,
             LocalDateTime reviewedAt,
             String reviewReason,
-            String messageTemplate
+            String messageTemplate,
+            CampaignProgress progress
     ) {
     }
 

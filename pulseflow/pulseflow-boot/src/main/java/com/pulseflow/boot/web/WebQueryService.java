@@ -105,6 +105,7 @@ public class WebQueryService {
                 activeUsers,
                 runningCampaigns,
                 todayDelivered,
+                todayAttempts,
                 PerformanceSummaryCalculator.rate(todayDelivered, todayAttempts),
                 todayClicks,
                 todayConversions,
@@ -160,6 +161,7 @@ public class WebQueryService {
                         .le(to != null, Campaign::getCreatedAt, to)
                         .orderByDesc(Campaign::getCreatedAt));
 
+        Map<Long, WebDtos.CampaignProgress> progress = campaignProgress(result.getRecords());
         List<WebDtos.CampaignListItem> items = result.getRecords().stream()
                 .map(campaign -> {
                     PerformanceNumbers p = performanceNumbers(campaign.getId());
@@ -168,7 +170,8 @@ public class WebQueryService {
                             campaign.getTriggerType(), campaign.getChannel(), p.audience(),
                             p.sent(), p.delivered(), p.clicked(), p.converted(),
                             p.deliveryRate(), p.clickRate(), p.conversionRate(),
-                            campaign.getCreatedAt(), campaign.getCreatedBy());
+                            campaign.getCreatedAt(), campaign.getCreatedBy(), campaign.getStartTime(),
+                            campaign.getEndTime(), campaign.getApprovalStatus(), progress.get(campaign.getId()));
                 })
                 .toList();
         return page(items, result.getTotal(), safePage, safeSize);
@@ -464,7 +467,29 @@ public class WebQueryService {
                 campaign.getUpdatedAt(), campaign.getCreatedBy(), campaign.getSourceDraftId(),
                 campaign.getBusinessVersion(), campaign.getApprovalStatus(), campaign.getApprovedVersion(),
                 campaign.getReviewedBy(), campaign.getReviewedAt(), campaign.getReviewReason(),
-                campaign.getMessageTemplate());
+                campaign.getMessageTemplate(), campaignProgress(List.of(campaign)).get(campaign.getId()));
+    }
+
+    /** Read only already-authorized IDs, in one batch. DONE ends selection, not necessarily delivery. */
+    private Map<Long, WebDtos.CampaignProgress> campaignProgress(List<Campaign> authorized) {
+        List<Long> ids = authorized.stream().filter(c -> "SCHEDULED".equals(c.getTriggerType()))
+                .map(Campaign::getId).toList();
+        if (ids.isEmpty()) return Map.of();
+        String sql = """
+                SELECT c.id,
+                       (SELECT e.status FROM campaign_execution e
+                        WHERE e.campaign_id = c.id ORDER BY e.id DESC LIMIT 1) AS execution_status,
+                       COUNT(t.id) AS tasks,
+                       COUNT(CASE WHEN t.status IN ('PENDING','PROCESSING','WAIT_RETRY') THEN 1 END) AS open_tasks
+                FROM campaign c LEFT JOIN delivery_task t ON t.campaign_id = c.id
+                WHERE c.id IN (%s) GROUP BY c.id
+                """.formatted(String.join(",", Collections.nCopies(ids.size(), "?")));
+        Map<Long, WebDtos.CampaignProgress> progress = new LinkedHashMap<>();
+        jdbcTemplate.query(sql, rs -> {
+            progress.put(rs.getLong("id"), new WebDtos.CampaignProgress(rs.getString("execution_status"),
+                    rs.getLong("tasks"), rs.getLong("open_tasks")));
+        }, ids.toArray());
+        return progress;
     }
 
     /**

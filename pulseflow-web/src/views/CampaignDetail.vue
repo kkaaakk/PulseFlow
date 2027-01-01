@@ -9,8 +9,8 @@ import StatusTag from '@/components/StatusTag.vue'
 import TrendChart from '@/components/TrendChart.vue'
 import { useAuthStore } from '@/stores/auth'
 import type { CampaignDetail as CampaignDetailData, TrendPoint } from '@/types/api'
-import { formatDateTime, formatNumber, formatPercent } from '@/utils/format'
-import { approvalLabel, approvalTone } from '@/utils/status'
+import { businessLabel, formatDateTime, formatNumber, formatPercent } from '@/utils/format'
+import { approvalLabel, approvalTone, campaignState } from '@/utils/status'
 
 const route = useRoute()
 const router = useRouter()
@@ -63,7 +63,7 @@ const decide = async (approve: boolean) => {
   let reason = ''
   if (approve) {
     try {
-      await ElMessageBox.confirm('批准后活动将立即激活并在计划时间执行；批准绑定当前业务版本。', '批准并激活', { confirmButtonText: '批准并激活', cancelButtonText: '取消' })
+      await ElMessageBox.confirm('批准后当前版本将立即激活，实际执行以调度记录为准。', '批准并激活', { confirmButtonText: '批准并激活', cancelButtonText: '取消' })
     } catch { return }
   } else {
     try {
@@ -105,15 +105,15 @@ watch(campaignId, load, { immediate: true })
           <div>
             <h1 class="detail-title">{{ campaign.name }}</h1>
             <div class="detail-meta">
-              <span>创建于 {{ formatDateTime(campaign.createdAt) }}</span>
-              <span>创建人 <strong>{{ campaign.createdBy ?? 'Legacy' }}</strong></span>
-              <span>渠道 <strong>{{ campaign.channel }}</strong></span>
+              <span>活动 #{{ campaign.id }}</span><span>创建于 {{ formatDateTime(campaign.createdAt) }}</span>
+              <span>创建人 <strong>{{ campaign.createdBy ?? '历史记录' }}</strong></span>
+              <span>渠道 <strong>{{ businessLabel(campaign.channel) }}</strong></span>
               <span v-if="campaign.businessVersion != null">业务版本 <strong>v{{ campaign.businessVersion }}</strong></span>
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <span v-if="campaign.approvalStatus" class="status-tag" :class="approvalTone(campaign.approvalStatus)">{{ approvalLabel[campaign.approvalStatus] ?? campaign.approvalStatus }}</span>
-            <StatusTag :status="campaign.status" />
+            <StatusTag :status="campaignState(campaign)" />
           </div>
         </div>
       </div>
@@ -126,8 +126,8 @@ watch(campaignId, load, { immediate: true })
 
     <div class="detail-kpis">
       <div class="detail-kpi"><div class="detail-kpi-label">初始预估人数</div><div class="detail-kpi-value">{{ detail.audience.estimatedCount === null ? '未知' : formatNumber(detail.audience.estimatedCount) }}</div><div class="muted">预估时间 {{ formatDateTime(detail.audience.previewAt) }}</div></div>
-      <div class="detail-kpi"><div class="detail-kpi-label">发送尝试</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.sent) }}</div></div>
-      <div class="detail-kpi"><div class="detail-kpi-label">成功发送</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.delivered) }}</div></div>
+      <div class="detail-kpi"><div class="detail-kpi-label">发送尝试任务数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.sent) }}</div></div>
+      <div class="detail-kpi"><div class="detail-kpi-label">成功发送任务数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.delivered) }}</div></div>
       <div class="detail-kpi"><div class="detail-kpi-label">有效点击人数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.clicked) }}</div></div>
       <div class="detail-kpi"><div class="detail-kpi-label">归因转化人数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.converted) }}</div></div>
     </div>
@@ -138,20 +138,20 @@ watch(campaignId, load, { immediate: true })
           <div class="panel-header"><h2 class="panel-title">触达表现</h2><span class="chart-legend">成功发送趋势</span></div>
           <div class="chart-wrap"><TrendChart :points="deliveryTrend" /></div>
           <div style="display:flex;gap:28px;padding:0 18px 18px;color:var(--pf-muted);font-size:12px;flex-wrap:wrap">
-            <span>发送成功率 <strong style="color:var(--pf-ink)">{{ formatPercent(detail.deliverySummary.deliveryRate) }}</strong></span>
-            <span>点击率 <strong style="color:var(--pf-ink)">{{ formatPercent(detail.deliverySummary.clickRate) }}</strong></span>
-            <span>点击后归因转化率 <strong style="color:var(--pf-ink)">{{ formatPercent(detail.deliverySummary.conversionRate) }}</strong></span>
+            <span>发送成功率 <strong style="color:var(--pf-ink)">{{ detail.deliverySummary.sent ? formatPercent(detail.deliverySummary.deliveryRate, 2) : '—' }}</strong></span>
+            <span>点击率 <strong style="color:var(--pf-ink)">{{ detail.deliverySummary.delivered ? formatPercent(detail.deliverySummary.clickRate, 2) : '—' }}</strong></span>
+            <span>点击后归因转化率 <strong style="color:var(--pf-ink)">{{ detail.deliverySummary.clicked ? formatPercent(detail.deliverySummary.conversionRate, 2) : '—' }}</strong></span>
           </div>
-          <p class="muted" style="padding:0 18px 16px">发送成功率 = 成功发送 / 发送尝试；点击率 = 有效点击人数 / 成功发送；点击后归因转化率 = 归因转化人数 / 有效点击人数。成功发送不代表用户已阅读。</p>
+          <p class="muted" style="padding:0 18px 16px">发送成功率 = 成功发送 / 发送尝试；点击率 = 有效点击人数 / 成功发送；点击后归因转化率 = 归因转化人数 / 有效点击人数。成功发送不代表用户已阅读。分母为零时不解读比率，未执行的活动不评价效果。</p>
         </section>
         <section class="panel">
-          <div class="panel-header"><h2 class="panel-title">人群规则</h2><span class="panel-subtitle">{{ detail.audience.calculationMode || 'AUTHORITATIVE' }}</span></div>
+          <div class="panel-header"><h2 class="panel-title">人群规则</h2><span class="panel-subtitle">{{ businessLabel(detail.audience.calculationMode) }}</span></div>
           <div class="panel-body">
             <p v-if="campaign.triggerType === 'SCHEDULED'" class="panel-subtitle">定时召回基础条件：账号启用 · 近 7 天活跃至少 2 天 · 近 30 天支付订单为 0。另需满足下列启用规则。</p>
             <p v-if="campaign.triggerType === 'DELAYED'" class="panel-subtitle">加购后等待 {{ campaign.delaySeconds ?? '—' }} 秒，到期时商品仍在购物车才触达。</p>
             <div v-if="detail.rules.length" class="rule-list">
               <div v-for="rule in detail.rules" :key="rule.id" class="rule-row">
-                <div><div class="rule-code">{{ rule.name }}</div><div class="rule-type">{{ rule.type }} · {{ configValue(rule.config) }}</div></div>
+                <div><div class="rule-code">{{ rule.name }}</div><div class="rule-type">{{ businessLabel(rule.type) }} · {{ configValue(rule.config) }}</div></div>
                 <StatusTag :status="rule.enabled ? 'VALIDATED' : 'PAUSED'" :label="rule.enabled ? '启用' : '停用'" />
               </div>
             </div>
@@ -163,7 +163,7 @@ watch(campaignId, load, { immediate: true })
           <div class="panel-body" style="display:grid;grid-template-columns:repeat(4,1fr);gap:18px">
             <div><div class="field-label">归因转化人数</div><div class="profile-metric-value">{{ formatNumber(detail.attributionSummary.convertedUsers) }}</div></div>
             <div><div class="field-label">归因记录数</div><div class="profile-metric-value">{{ formatNumber(detail.attributionSummary.attributionRecords) }}</div></div>
-            <div><div class="field-label">模型</div><div class="profile-metric-value" style="font-size:15px">{{ detail.attributionSummary.model }}</div></div>
+            <div><div class="field-label">模型</div><div class="profile-metric-value" style="font-size:15px">{{ businessLabel(detail.attributionSummary.model) }}</div></div>
             <div><div class="field-label">窗口</div><div class="profile-metric-value" style="font-size:15px">{{ detail.attributionSummary.windowHours }} 小时</div></div>
           </div>
         </section>
@@ -173,14 +173,23 @@ watch(campaignId, load, { immediate: true })
         <section class="panel">
           <div class="panel-header"><h2 class="panel-title">活动设置</h2></div>
           <div class="panel-body">
-            <div class="setting-row"><span class="field-label"><el-icon><Calendar /></el-icon> 触发</span><strong>{{ campaign.triggerType }}</strong></div>
-            <div class="setting-row"><span class="field-label"><el-icon><Message /></el-icon> 渠道</span><strong>{{ campaign.channel }}</strong></div>
+            <div class="setting-row"><span class="field-label"><el-icon><Calendar /></el-icon> 触发</span><strong>{{ businessLabel(campaign.triggerType) }}</strong></div>
+            <div class="setting-row"><span class="field-label"><el-icon><Message /></el-icon> 渠道</span><strong>{{ businessLabel(campaign.channel) }}</strong></div>
             <div class="setting-row"><span class="field-label">触达文案</span><strong>{{ campaign.messageTemplate || '—' }}</strong></div>
-            <div class="setting-row"><span class="field-label"><el-icon><User /></el-icon> 日频控</span><strong>{{ campaign.userDailyLimit ?? '—' }} 次 / 用户</strong></div>
-            <div class="setting-row"><span class="field-label"><el-icon><Promotion /></el-icon> 周频控</span><strong>{{ campaign.campaignWeeklyLimit ?? '—' }} 次 / 活动</strong></div>
+            <div class="setting-row"><span class="field-label"><el-icon><User /></el-icon> 上海自然日跨活动上限</span><strong>{{ campaign.userDailyLimit ?? '—' }} 次 / 账号</strong></div>
+            <div class="setting-row"><span class="field-label"><el-icon><Promotion /></el-icon> 活动上限</span><strong>{{ campaign.campaignWeeklyLimit ?? '—' }} 次 / 账号</strong></div>
+            <p class="panel-subtitle">日计数按上海自然日跨活动共享，以当前活动门槛判断。活动计数按账号独立计算，每次新预占后续期 7 天。预占不等于发送成功。</p>
             <div class="setting-row"><span class="field-label"><el-icon><DataAnalysis /></el-icon> 预估数据版本</span><strong>{{ detail.audience.dataVersion || '—' }}</strong></div>
-            <div class="setting-row"><span class="field-label">计划执行时间</span><strong>{{ formatDateTime(campaign.startTime) }}</strong></div>
-            <div class="setting-row"><span class="field-label">执行截止</span><strong>{{ formatDateTime(campaign.endTime) }}</strong></div>
+            <div class="setting-row"><span class="field-label">计划执行（上海）</span><strong>{{ formatDateTime(campaign.startTime) }}</strong></div>
+            <div class="setting-row"><span class="field-label">执行截止（上海）</span><strong>{{ formatDateTime(campaign.endTime) }}</strong></div>
+          </div>
+        </section>
+        <section v-if="campaign.progress" class="panel">
+          <div class="panel-header"><h2 class="panel-title">执行情况</h2></div>
+          <div class="panel-body">
+            <div class="setting-row"><span class="field-label">最近批次</span><strong>{{ businessLabel(campaign.progress.executionStatus) }}</strong></div>
+            <div class="setting-row"><span class="field-label">已创建任务</span><strong>{{ campaign.progress.taskCount }}</strong></div>
+            <div class="setting-row"><span class="field-label">未完成任务</span><strong>{{ campaign.progress.openTaskCount }}</strong></div>
           </div>
         </section>
         <section v-if="campaign.sourceDraftId != null" class="panel" style="margin-top: 16px">

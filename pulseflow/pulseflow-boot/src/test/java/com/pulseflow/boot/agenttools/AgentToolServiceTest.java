@@ -108,6 +108,19 @@ class AgentToolServiceTest {
      * 验证 DSL 无效时不继续执行人群预估。
      */
     @Test
+    void externalPreviewDistinguishesStaleOrIncompleteProfilesAndKeepsAgentContract() {
+        CampaignDsl dsl = CampaignDsl.builder().build();
+        when(validator.validate(dsl)).thenReturn(DslValidationResult.ok(List.of()));
+        when(preview.preview(dsl)).thenReturn(AudiencePreviewResult.builder()
+                .warnings(List.of("preview failed: Window metrics are incomplete or stale")).build());
+        var response = service.externalAudience(new AudienceRequest(dsl));
+        assertThat(response.estimatedCount()).isNull();
+        assertThat(response.metadata().warnings()).containsExactly("profile_stale");
+        assertThat(service.audience(new AudienceRequest(dsl)).metadata().warnings())
+                .containsExactly("preview_unavailable");
+    }
+
+    @Test
     void invalidAudienceSkipsPreview() {
         CampaignDsl dsl = CampaignDsl.builder().build();
         when(validator.validate(dsl)).thenReturn(DslValidationResult.invalid(List.of("unsafe value")));
@@ -139,7 +152,8 @@ class AgentToolServiceTest {
     void lookupByCampaignIdReturnsBoundedCandidateAndEnforcesOwnerScope() {
         Campaign campaign = Campaign.builder().id(77L).name("澄露护肤定时召回").channel("IN_APP")
                 .status("ACTIVE").approvalStatus("APPROVED").createdBy(1024L).sourceDraftId(88L)
-                .startTime(LocalDateTime.parse("2026-12-30T10:00:00")).build();
+                .startTime(LocalDateTime.parse("2026-12-30T10:00:00"))
+                .endTime(LocalDateTime.parse("2026-12-30T10:37:00")).build();
         when(campaigns.selectById(77L)).thenReturn(campaign);
         com.pulseflow.campaign.draft.CampaignDraft source = com.pulseflow.campaign.draft.CampaignDraft.builder()
                 .id(88L).revision(2).build();
@@ -157,6 +171,8 @@ class AgentToolServiceTest {
             assertThat(candidate.approvalStatus()).isEqualTo("APPROVED");
             assertThat(candidate.executionStatus()).isEqualTo("DONE");
             assertThat(candidate.scheduledAt()).isNotNull();
+            assertThat(candidate.executionDeadline().toString()).isEqualTo("2026-12-30T10:37+08:00");
+            assertThat(candidate.executionWindowState()).isNull();
         });
 
         var properties = new com.pulseflow.boot.web.LocalAuthProperties();
