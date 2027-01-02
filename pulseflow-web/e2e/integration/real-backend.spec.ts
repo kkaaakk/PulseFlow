@@ -9,13 +9,13 @@ test.describe('Real Backend E2E', () => {
     await page.getByRole('button', { name: '进入控制台' }).click()
     await expect(page).toHaveURL(/dashboard/)
 
-    await page.getByRole('link', { name: 'Campaigns' }).click()
-    await expect(page.getByRole('heading', { name: 'Campaigns' })).toBeVisible()
+    await page.getByRole('link', { name: '营销活动' }).click()
+    await expect(page.getByRole('heading', { name: '营销活动' })).toBeVisible()
     await page.locator('.el-table__row').first().click()
     await expect(page).toHaveURL(/campaigns\/\d+/)
     await expect(page.getByText('触达表现')).toBeVisible()
 
-    await page.getByRole('link', { name: 'Users' }).click()
+    await page.getByRole('link', { name: '用户管理' }).click()
     await page.locator('.el-table__row').first().click()
     await expect(page).toHaveURL(/users\/\d+/)
     await expect(page.getByText('Event Timeline')).toBeVisible()

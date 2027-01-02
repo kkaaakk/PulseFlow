@@ -42,7 +42,7 @@ onMounted(load)
 
 <template>
   <div class="page-heading">
-    <div><h1>Users</h1><p>查看账号状态、最近活跃与支付订单。</p></div>
+    <h1>用户管理</h1>
   </div>
   <section class="panel table-panel">
     <div class="table-toolbar"><div class="filter-row"><el-input v-model="keyword" clearable placeholder="搜索 User ID / 昵称" style="width: 230px" @keyup.enter="filter" @clear="filter" /><button class="secondary-button" @click="filter">筛选</button></div><span class="panel-subtitle">共 {{ formatNumber(result.total) }} 个用户</span></div>

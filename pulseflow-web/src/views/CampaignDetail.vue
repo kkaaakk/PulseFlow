@@ -8,7 +8,7 @@ import { getCampaign, getCampaignDeliveryTrend } from '@/api/campaigns'
 import StatusTag from '@/components/StatusTag.vue'
 import TrendChart from '@/components/TrendChart.vue'
 import type { CampaignDetail as CampaignDetailData, TrendPoint } from '@/types/api'
-import { formatDateTime, formatNumber, formatPercent } from '@/utils/format'
+import { formatNumber, formatPercent, formatShanghaiDateTime } from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -41,9 +41,9 @@ onMounted(load)
   <template v-else-if="campaign && detail">
     <div class="page-heading">
       <div>
-        <button class="text-button" @click="router.push('/campaigns')"><el-icon><ArrowLeft /></el-icon>返回 Campaigns</button>
+        <router-link class="text-button" :to="{ name: 'campaigns', query: route.query }"><el-icon><ArrowLeft /></el-icon>返回营销活动</router-link>
         <div class="detail-header" style="margin-top: 16px">
-          <div><h1 class="detail-title">{{ campaign.name }}</h1><div class="detail-meta"><span>创建于 {{ formatDateTime(campaign.createdAt) }}</span><span>创建人 <strong>{{ campaign.createdBy ?? 'Legacy' }}</strong></span><span>渠道 <strong>{{ campaign.channel }}</strong></span></div></div>
+          <div><h1 class="detail-title">{{ campaign.name }}</h1><div class="detail-meta"><span>创建于 {{ formatShanghaiDateTime(campaign.createdAt) }}（上海）</span><span>创建人 <strong>{{ campaign.createdBy ?? 'Legacy' }}</strong></span><span>渠道 <strong>{{ campaign.channel }}</strong></span></div></div>
           <StatusTag :status="campaign.status" />
         </div>
       </div>
@@ -52,10 +52,10 @@ onMounted(load)
 
     <div class="detail-kpis">
       <div class="detail-kpi"><div class="detail-kpi-label">目标人群</div><div class="detail-kpi-value">{{ formatNumber(detail.audience.estimatedCount) }}</div></div>
-      <div class="detail-kpi"><div class="detail-kpi-label">已发送</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.sent) }}</div></div>
-      <div class="detail-kpi"><div class="detail-kpi-label">已送达</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.delivered) }}</div></div>
-      <div class="detail-kpi"><div class="detail-kpi-label">已点击</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.clicked) }}</div></div>
-      <div class="detail-kpi"><div class="detail-kpi-label">已转化</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.converted) }}</div></div>
+      <div class="detail-kpi"><div class="detail-kpi-label">尝试任务</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.sent) }}</div></div>
+      <div class="detail-kpi"><div class="detail-kpi-label">成功发送任务</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.delivered) }}</div></div>
+      <div class="detail-kpi"><div class="detail-kpi-label">点击人数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.clicked) }}</div></div>
+      <div class="detail-kpi"><div class="detail-kpi-label">归因人数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.converted) }}</div></div>
     </div>
 
     <div class="detail-grid" style="margin-top: 18px">
@@ -63,7 +63,7 @@ onMounted(load)
         <section class="panel">
           <div class="panel-header"><h2 class="panel-title">触达表现</h2><span class="chart-legend">发送趋势</span></div>
           <div class="chart-wrap"><TrendChart :points="deliveryTrend" /></div>
-          <div style="display:flex;gap:28px;padding:0 18px 18px;color:var(--pf-muted);font-size:12px"><span>送达率 <strong style="color:var(--pf-ink)">{{ formatPercent(detail.deliverySummary.deliveryRate) }}</strong></span><span>点击率 <strong style="color:var(--pf-ink)">{{ formatPercent(detail.deliverySummary.clickRate) }}</strong></span><span>转化率 <strong style="color:var(--pf-ink)">{{ formatPercent(detail.deliverySummary.conversionRate) }}</strong></span></div>
+          <div class="delivery-rates"><span>发送成功率 <strong>{{ formatPercent(detail.deliverySummary.deliveryRate) }}</strong></span><span>点击率 <strong>{{ formatPercent(detail.deliverySummary.clickRate) }}</strong></span><span>点击后归因转化率 <strong>{{ formatPercent(detail.deliverySummary.conversionRate) }}</strong></span></div>
         </section>
         <section class="panel">
           <div class="panel-header"><h2 class="panel-title">人群规则</h2><span class="panel-subtitle">{{ detail.audience.calculationMode || 'AUTHORITATIVE' }}</span></div>
@@ -95,3 +95,8 @@ onMounted(load)
     </div>
   </template>
 </template>
+
+<style scoped>
+.delivery-rates { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 0 16px 16px; color: var(--pf-muted); }
+.delivery-rates strong { color: var(--pf-ink); }
+</style>

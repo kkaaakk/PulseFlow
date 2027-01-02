@@ -44,6 +44,25 @@ export const formatDateTime = (value?: string | null) => {
   }).format(date)
 }
 
+const shanghaiDateTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+
+export const formatShanghaiDateTime = (value?: string | null) => {
+  if (!value) return '—'
+  // The list API returns LocalDateTime in Shanghai. Demo values include a UTC offset.
+  const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value) ? `${value}+08:00` : value
+  const date = new Date(timestamp)
+  return Number.isNaN(date.getTime()) ? value : shanghaiDateTime.format(date)
+}
+
 /**
  * 按浏览器本地时区显示年月日；空值使用占位符，非法日期保留原始文本。
  */

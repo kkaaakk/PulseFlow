@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, markRaw, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { onBeforeUnmount, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowLeft,
   ArrowRight,
   Bell,
   DataAnalysis,
-  DataLine,
-  MessageBox,
-  Operation,
-  Promotion,
+  Files,
+  House,
+  Message,
+  Aim,
   Setting,
   Lightning,
   User,
@@ -18,62 +18,94 @@ import {
 import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
-const collapsed = ref(false)
+const narrowScreen = window.matchMedia('(max-width: 1100px)')
+const collapsed = ref(narrowScreen.matches)
+const signingOut = ref(false)
+const updateNavigation = () => { collapsed.value = narrowScreen.matches }
+narrowScreen.addEventListener('change', updateNavigation)
+onBeforeUnmount(() => narrowScreen.removeEventListener('change', updateNavigation))
 
 const navItems = [
-  { label: 'Dashboard', to: '/dashboard', icon: markRaw(DataAnalysis) },
-  { label: 'Investigations', to: '/investigations', icon: markRaw(DataLine) },
-  { label: 'Campaigns', to: '/campaigns', icon: markRaw(Promotion) },
-  { label: 'Users', to: '/users', icon: markRaw(User) },
-  { label: 'Events', to: '/events', icon: markRaw(Lightning) },
-  { label: 'Deliveries', to: '/deliveries', icon: markRaw(MessageBox) },
-  { label: 'Attribution', to: '/attribution', icon: markRaw(DataLine) },
-  { label: 'System', to: '/system', icon: markRaw(Setting) },
+  { label: '运营总览', to: '/dashboard', icon: House },
+  { label: '增长调查', to: '/investigations', icon: DataAnalysis },
+  { label: '营销活动', to: '/campaigns', icon: Bell },
+  { label: '用户管理', to: '/users', icon: User },
+  { label: '行为事件', to: '/events', icon: Files },
+  { label: '触达任务', to: '/deliveries', icon: Message },
+  { label: '效果归因', to: '/attribution', icon: Aim },
+  { label: '系统管理', to: '/system', icon: Setting },
 ]
 
-const pageTitle = computed(() => String(route.meta.title ?? 'Dashboard'))
-const operatorInitials = computed(() => (auth.session?.displayName || 'OP').slice(0, 2).toUpperCase())
-const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+function closeNavigationOnMobile() {
+  if (window.matchMedia('(max-width: 760px)').matches) collapsed.value = true
+}
+
+async function signOut() {
+  if (signingOut.value) return
+  signingOut.value = true
+  try {
+    await auth.logout()
+  } catch {
+    // The store clears the local session even if the server is unavailable.
+  } finally {
+    await router.replace({ name: 'login' })
+    signingOut.value = false
+  }
+}
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'is-collapsed': collapsed, 'investigation-shell': route.name === 'investigations' }">
-    <aside class="sidebar" :class="{ collapsed }">
-      <div class="brand">
+  <div class="app-shell pf-console" :class="{ 'is-collapsed': collapsed }" @keydown.esc="closeNavigationOnMobile">
+    <aside class="sidebar">
+      <router-link class="brand" to="/dashboard" aria-label="PulseFlow" @click="closeNavigationOnMobile">
         <span class="brand-mark"><el-icon><Lightning /></el-icon></span>
-        <span v-if="!collapsed">PulseFlow</span>
-      </div>
-      <nav class="nav-list" aria-label="主导航">
-        <router-link v-for="item in navItems" :key="item.to" :to="item.to" class="nav-item">
+        <span class="sidebar-label">PulseFlow</span>
+      </router-link>
+      <nav id="console-navigation" class="nav-list" aria-label="主导航">
+        <router-link
+          v-for="item in navItems"
+          :key="item.to"
+          :to="item.to"
+          class="nav-item"
+          :class="{ 'nav-active': route.path === item.to || route.path.startsWith(item.to + '/') }"
+          :aria-label="item.label"
+          :title="collapsed ? item.label : undefined"
+          @click="closeNavigationOnMobile"
+        >
           <el-icon><component :is="item.icon" /></el-icon>
-          <span v-if="!collapsed">{{ item.label }}</span>
+          <span class="sidebar-label">{{ item.label }}</span>
         </router-link>
       </nav>
       <div class="sidebar-footer">
-        <button class="collapse-button" :aria-label="collapsed ? '展开导航' : '收起导航'" @click="collapsed = !collapsed">
+        <el-dropdown trigger="click" placement="top-start" @command="signOut">
+          <button type="button" class="operator" aria-label="账号菜单" :title="collapsed ? '账号菜单' : undefined">
+            <span class="operator-avatar"><el-icon><User /></el-icon></span>
+            <span class="sidebar-label">{{ auth.session?.displayName || '运营员' }}</span>
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="logout" :disabled="signingOut">退出登录</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <button
+          type="button"
+          class="collapse-button"
+          :aria-label="collapsed ? '展开导航' : '收起导航'"
+          :aria-expanded="!collapsed"
+          aria-controls="console-navigation"
+          @click="collapsed = !collapsed"
+        >
           <el-icon><ArrowRight v-if="collapsed" /><ArrowLeft v-else /></el-icon>
         </button>
       </div>
     </aside>
+    <div v-if="!collapsed" class="nav-backdrop" aria-hidden="true" @click="closeNavigationOnMobile" />
 
-    <section class="main-column">
-      <header class="topbar">
-        <div class="topbar-title">{{ pageTitle }}</div>
-        <div class="topbar-actions">
-          <span class="topbar-date">{{ today }}</span>
-          <router-link to="/system" class="topbar-status">基础设施：正常</router-link>
-          <el-icon class="topbar-bell"><Bell /></el-icon>
-          <div class="operator">
-            <span class="operator-avatar">{{ operatorInitials }}</span>
-            <span>{{ auth.session?.displayName || 'Operator' }}</span>
-            <el-icon><Operation /></el-icon>
-          </div>
-        </div>
-      </header>
-      <main class="page-content">
-        <router-view />
-      </main>
-    </section>
+    <main class="main-column">
+      <div class="page-content"><router-view /></div>
+    </main>
   </div>
 </template>

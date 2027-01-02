@@ -121,7 +121,7 @@ export const demoData = {
   dashboardTrends: (): DashboardTrends => ({
     events: Array.from({ length: 24 }, (_, index) => ({ label: `${String(index).padStart(2, '0')}:00`, value: Math.round(180000 + Math.sin(index / 3) * 120000 + index * 27000) })),
     deliveries: [1.64, 1.97, 1.58, 2.12, 2.22, 2.34, 2.12].map((value, index) => ({ label: `08-${String(index + 1).padStart(2, '0')}`, value: Math.round(value * 1_000_000) })),
-    conversions: [0.032, 0.038, 0.031, 0.041, 0.044, 0.048, 0.043].map((value, index) => ({ label: `08-${String(index + 1).padStart(2, '0')}`, value })),
+    conversions: [19_640, 21_830, 20_410, 25_760, 27_920, 33_280, 32_456].map((value, index) => ({ label: `08-${String(index + 1).padStart(2, '0')}`, value })),
   }),
   /**
    * 按名称包含和状态筛选演示 Campaign，再按指定页码和每页条数分页。
