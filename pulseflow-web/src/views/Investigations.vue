@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { ChatDotRound, Lightning, User } from '@element-plus/icons-vue'
 import { cancelInvestigation, confirmDraft, createDraft, followUpInvestigation, getDraft, getInvestigation, proposeCampaign, refreshDraft, startInvestigation, watchInvestigation } from '@/api/investigations'
 import { isDemoMode } from '@/api/demo'
 import type { CampaignDraft, Investigation, PromotionFact } from '@/types/investigation'
@@ -35,6 +36,8 @@ const running = computed(() => investigation.value?.status === 'RUNNING')
 const diagnosis = computed(() => investigation.value?.final_diagnosis)
 const canPropose = computed(() => !isDemoMode && investigation.value?.status === 'COMPLETED' && !busy.value && diagnosis.value?.status === 'DIAGNOSED' && investigation.value?.evidence.some(e => e.scope_version === investigation.value?.scope_version))
 const statusLabels: Record<string, string> = { RUNNING: '调查中', COMPLETED: '调查完成', INSUFFICIENT_EVIDENCE: '证据不足', BUDGET_EXHAUSTED: '预算已用尽', FAILED: '调查中断', CANCELLED: '已取消', OPEN: '待验证', SUPPORTED: '证据支持', WEAKENED: '证据削弱', REJECTED: '已排除' }
+const investigationTones: Record<string, string> = { RUNNING: 'info', COMPLETED: 'success', INSUFFICIENT_EVIDENCE: 'warning', BUDGET_EXHAUSTED: 'warning', FAILED: 'danger' }
+const exampleQuestion = '最近 7 天的召回活动转化下降，主要发生在哪个渠道？'
 /**
  * 把证据 UUID 转换为当前列表的一基序号标签，未找到时得到 E0。
  */
@@ -202,53 +205,90 @@ async function confirm() {
 
 <template>
   <section class="investigation-page">
-    <div class="investigation-heading">
-      <div><span class="eyebrow">营销分析工作台</span><h1>增长调查</h1><p>围绕业务问题收集证据，验证假设，再决定下一步。</p></div>
-      <el-button v-if="investigation" @click="router.push('/investigations')">新建调查</el-button>
+    <div class="page-heading">
+      <h1>增长调查</h1>
+      <el-button v-if="investigation" type="primary" @click="router.push('/investigations')">新建调查</el-button>
     </div>
     <el-alert v-if="isDemoMode" title="演示模式 · 未连接业务数据，结果仅用于展示调查流程" type="info" :closable="false" />
     <el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
     <div class="investigation-grid">
       <section class="workspace-card conversation-card" aria-label="调查对话">
-        <div class="card-heading"><h2>调查对话</h2><el-tag v-if="investigation" :type="running ? 'primary' : 'info'">{{ statusLabels[investigation.status] || investigation.status }}</el-tag></div>
+        <div class="card-heading"><h2>调查对话</h2></div>
         <div class="conversation" aria-live="polite">
-          <div v-if="!investigation" class="empty-conversation"><span class="empty-mark">↗</span><h3>从一个问题开始</h3><p>例如：最近 7 天的召回活动转化下降，主要发生在哪个渠道？</p><el-button text @click="question = '最近 7 天的召回活动转化下降，主要发生在哪个渠道？'">使用这个问题</el-button></div>
-          <article v-for="(message, index) in investigation?.messages" :key="index" class="message" :class="message.role.toLowerCase()"><span class="message-role">{{ message.role === 'USER' ? '你' : '增长分析助手' }}</span><p>{{ message.content }}</p></article>
+          <div v-if="!investigation && !busy && !error" class="empty-conversation">
+            <span class="empty-mark"><el-icon><ChatDotRound /></el-icon></span>
+            <h3>从一个问题开始</h3>
+            <button type="button" class="example-question" @click="question = exampleQuestion">{{ exampleQuestion }}</button>
+          </div>
+          <article v-for="(message, index) in investigation?.messages" :key="index" class="message" :class="{ user: message.role === 'USER' }">
+            <span class="message-role" role="img" :aria-label="message.role === 'USER' ? '你' : '增长分析助手'"><el-icon><User v-if="message.role === 'USER'" /><Lightning v-else /></el-icon></span>
+            <p>{{ message.content }}</p>
+          </article>
           <div v-if="running" class="running-note" role="status">正在收集证据与验证假设…</div>
         </div>
-        <div v-if="investigation?.tool_trajectory.length" class="tool-activity"><h3>已调用工具</h3><span v-for="(tool, index) in investigation.tool_trajectory" :key="index" class="tool-chip">{{ tool }}</span></div>
-        <div v-if="streamNotice" class="muted">{{ streamNotice }}</div>
+        <div v-if="streamNotice" class="connection-notice" role="status">{{ streamNotice }}</div>
         <form class="question-form" @submit.prevent="submit">
+          <details v-if="investigation" class="scope-edit">
+            <summary>调整调查范围</summary>
+            <label for="scope">调查范围（修改后重新收集证据）</label>
+            <input id="scope" v-model="scope" :disabled="busy || running" maxlength="1000" placeholder="全部 / 渠道 / 时间窗口" />
+          </details>
           <label for="question">{{ investigation ? '继续追问' : '调查问题' }}</label>
-          <textarea id="question" v-model="question" :disabled="busy || running" maxlength="4000" rows="3" placeholder="描述聚合业务问题，请勿输入个人信息" />
-          <label v-if="investigation" for="scope">调查范围（修改后重新收集证据）</label>
-          <input v-if="investigation" id="scope" v-model="scope" :disabled="busy || running" maxlength="1000" placeholder="全部 / 渠道 / 时间窗口" />
+          <textarea id="question" v-model="question" :disabled="busy || running" maxlength="4000" rows="2" placeholder="描述聚合业务问题" aria-describedby="question-hint" />
+          <p id="question-hint" class="muted">请勿输入个人信息。</p>
           <div class="form-actions"><el-button v-if="investigation" :disabled="busy" @click="refresh().then(connect)">刷新</el-button><el-button v-if="running" :disabled="busy" @click="cancel">取消调查</el-button><el-button type="primary" native-type="submit" :loading="busy" :disabled="running || !question.trim()" @click.prevent="submit">{{ investigation ? '发送追问' : '开始调查' }}</el-button></div>
         </form>
       </section>
       <aside class="workspace-card investigation-details" aria-label="调查工作区">
-        <div class="card-heading"><h2>调查详情</h2><span class="muted">{{ investigation ? `范围 v${investigation.scope_version}` : '等待问题' }}</span></div>
-        <h3>目标</h3><p>{{ investigation?.goal || '调查目标将在这里显示。' }}</p>
-        <h3>范围</h3><p>{{ investigation?.scope || '整体业务范围' }}</p>
-        <div class="section-heading"><h3>证据</h3><span class="count">{{ investigation?.evidence.length || 0 }}</span></div>
-        <p v-if="!investigation?.evidence.length" class="muted">暂无业务证据。结论需要可追溯的聚合查询支持。</p>
-        <article v-for="(item, index) in investigation?.evidence" :id="`evidence-${item.id}`" :key="item.id" class="evidence-card" :class="{ historical: item.scope_version !== investigation?.scope_version }">
-          <div><strong>E{{ index + 1 }}</strong><span class="evidence-source">{{ item.source }}</span><el-tag v-if="item.scope_version !== investigation?.scope_version" size="small" type="info">历史背景</el-tag></div><p>{{ item.observation }}</p><small>版本 {{ item.data_version || '未知' }} · {{ formatDateTime(item.collected_at) }}</small><details><summary>来源与警告</summary><p>查询编号 {{ item.java_query_id }}</p><p v-for="warning in item.warnings" :key="warning">{{ warning }}</p></details>
-        </article>
-        <div class="section-heading"><h3>待检验假设</h3><span class="count">{{ investigation?.hypotheses.length || 0 }}</span></div>
-        <p v-if="!investigation?.hypotheses.length" class="muted">尚未提出待验证假设。</p>
-        <article v-for="item in investigation?.hypotheses" :key="item.id" class="hypothesis-card"><el-tag size="small" :type="item.status === 'SUPPORTED' ? 'success' : 'info'">{{ statusLabels[item.status] }}</el-tag><p>{{ item.statement }}</p><small>{{ item.reason }}</small><div><a v-for="id in [...item.supporting_evidence_ids, ...item.contradicting_evidence_ids]" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div></article>
-        <h3>待核实问题</h3><ul v-if="diagnosis?.unresolved_questions.length"><li v-for="item in diagnosis.unresolved_questions" :key="item">{{ item }}</li></ul><p v-else class="muted">调查中的未解问题将在这里显示。</p>
+        <div class="card-heading">
+          <h2>调查详情</h2>
+          <span v-if="investigation" class="status-tag" :class="investigationTones[investigation.status] || 'neutral'" aria-live="polite">{{ statusLabels[investigation.status] || investigation.status }}</span>
+        </div>
+        <p v-if="!investigation" class="investigation-empty">{{ busy ? '正在读取调查…' : '调查结论和证据将在这里显示。' }}</p>
+        <section v-if="diagnosis" class="investigation-summary" aria-label="调查诊断">
+          <div class="section-heading"><h3>分析结论</h3><span class="muted">置信度 {{ { low: '低', medium: '中', high: '高' }[diagnosis.confidence] }}</span></div>
+          <p v-if="running" class="connection-notice">上一轮诊断，当前追问尚未完成。</p>
+          <p class="diagnosis-summary">{{ diagnosis.summary }}</p>
+          <article v-for="finding in diagnosis.findings" :key="finding.claim" class="finding">
+            <p>{{ finding.claim }}</p>
+            <a v-for="id in finding.evidence_ids" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a>
+          </article>
+          <p v-if="diagnosis.recommended_next_action"><strong>建议下一步</strong> {{ diagnosis.recommended_next_action }}</p>
+        </section>
+        <section v-if="investigation?.evidence.length" class="investigation-evidence" aria-labelledby="investigation-evidence-title">
+          <div class="section-heading"><h3 id="investigation-evidence-title">证据</h3><span class="muted">{{ investigation.evidence.length }} 条</span></div>
+          <article v-for="(item, index) in investigation.evidence" :id="`evidence-${item.id}`" :key="item.id" class="evidence-card" tabindex="-1">
+            <div class="evidence-heading"><strong>E{{ index + 1 }}</strong><span class="evidence-source">{{ item.source }}</span><el-tag v-if="item.scope_version !== investigation.scope_version" size="small" type="info">历史背景</el-tag></div>
+            <p>{{ item.observation }}</p>
+            <p v-for="warning in item.warnings" :key="warning" class="connection-notice">{{ warning }}</p>
+            <details><summary>来源与查询编号</summary><p>查询编号 {{ item.java_query_id }}</p><small>版本 {{ item.data_version || '未知' }} · {{ formatDateTime(item.collected_at) }}</small></details>
+          </article>
+        </section>
+        <details v-if="investigation?.hypotheses.length" class="details-row">
+          <summary>待检验假设（{{ investigation.hypotheses.length }}）</summary>
+          <article v-for="item in investigation.hypotheses" :key="item.id" class="hypothesis-card">
+            <el-tag size="small" :type="item.status === 'SUPPORTED' ? 'success' : 'info'">{{ statusLabels[item.status] }}</el-tag>
+            <p>{{ item.statement }}</p><p class="muted">{{ item.reason }}</p>
+            <a v-for="id in new Set([...item.supporting_evidence_ids, ...item.contradicting_evidence_ids])" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a>
+          </article>
+        </details>
+        <details v-if="diagnosis?.unresolved_questions.length" class="details-row">
+          <summary>待核实问题（{{ diagnosis.unresolved_questions.length }}）</summary>
+          <ul><li v-for="item in diagnosis.unresolved_questions" :key="item">{{ item }}</li></ul>
+        </details>
+        <details v-if="investigation" class="details-row">
+          <summary>调查范围 · v{{ investigation.scope_version }}</summary>
+          <p><strong>目标</strong> {{ investigation.goal }}</p>
+          <p><strong>范围</strong> {{ investigation.scope || '整体业务范围' }}</p>
+          <p v-if="investigation.tool_trajectory.length"><strong>已调用工具</strong> {{ investigation.tool_trajectory.join('、') }}</p>
+        </details>
+        <footer v-if="investigation" class="investigation-actions">
+          <p v-if="!canPropose && !running && !busy" class="muted">形成有当前范围证据支持的诊断后，可生成活动方案。</p>
+          <div class="form-actions"><el-button :disabled="!diagnosis || running || busy" @click="improve">生成改进方案</el-button><el-button type="primary" :disabled="!canPropose" @click="proposalDialog = true">生成营销方案</el-button></div>
+        </footer>
       </aside>
     </div>
-    <section class="workspace-card diagnosis-card" aria-label="调查诊断">
-      <div class="card-heading"><h2>分析结论</h2><span v-if="diagnosis" class="muted">置信度：{{ { low: '低', medium: '中', high: '高' }[diagnosis.confidence] }}</span></div>
-      <p v-if="!diagnosis" class="muted">调查完成后，展示证据支持的结论与尚未解决的问题。</p>
-      <template v-else><p v-if="running" class="muted">上一轮诊断，当前追问尚未完成。</p><p class="diagnosis-summary">{{ diagnosis.summary }}</p><article v-for="finding in diagnosis.findings" :key="finding.claim" class="finding"><p>{{ finding.claim }}</p><a v-for="id in finding.evidence_ids" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></article><p v-if="diagnosis.recommended_next_action"><strong>建议下一步：</strong>{{ diagnosis.recommended_next_action }}</p></template>
-      <div class="form-actions"><el-button :disabled="!diagnosis || running || busy" @click="improve">生成改进方案</el-button><el-button type="primary" :disabled="!canPropose" @click="proposalDialog = true">生成营销方案</el-button></div>
-      <p v-if="!canPropose" class="muted">形成有当前范围证据支持的诊断后，可生成活动方案。</p>
-      <div v-if="investigation?.proposals.length" class="proposal-list"><h3>营销方案</h3><article v-for="item in investigation.proposals" :key="item.id"><h3>{{ item.proposal.campaignName }}</h3><p>{{ item.proposal.rationale }}</p><p>目标 {{ businessLabel(item.proposal.objective) }} · 渠道 {{ businessLabel(item.proposal.channel) }} · 状态 {{ businessLabel(item.status) }}</p><p>计划 {{ formatDateTime(item.proposal.schedule.sendAt) }}（上海） · {{ frequencyLabel(item.proposal.frequencyCap) }}</p><p>目标人群（近期活跃未支付用户）：{{ item.proposal.targetAudience.conditions.map(conditionText).join('、') }}</p><p>触达文案：{{ item.proposal.messageContent || '未填写' }}</p><p>优惠事实：{{ item.proposal.promotionFacts.length ? item.proposal.promotionFacts.map(f => f.description || f.type).join('、') : '无（不编造优惠权益）' }}</p><div><a v-for="id in item.proposal.supportingEvidenceIds" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div><span v-if="item.scopeVersion !== investigation.scope_version" class="muted">历史范围方案</span><el-button v-if="item.status === 'GENERATED'" :disabled="busy" type="primary" @click="generateDraft(item.id)">创建草稿</el-button><el-button v-if="item.draftId" :disabled="busy" @click="review(item.draftId)">查看草稿 #{{ item.draftId }}</el-button></article></div>
-    </section>
+    <div v-if="investigation?.proposals.length" class="workspace-card proposal-list"><h3>营销方案</h3><article v-for="item in investigation.proposals" :key="item.id"><h3>{{ item.proposal.campaignName }}</h3><p>{{ item.proposal.rationale }}</p><p>目标 {{ businessLabel(item.proposal.objective) }} · 渠道 {{ businessLabel(item.proposal.channel) }} · 状态 {{ businessLabel(item.status) }}</p><p>计划 {{ formatDateTime(item.proposal.schedule.sendAt) }}（上海） · {{ frequencyLabel(item.proposal.frequencyCap) }}</p><p>目标人群（近期活跃未支付用户）：{{ item.proposal.targetAudience.conditions.map(conditionText).join('、') }}</p><p>触达文案：{{ item.proposal.messageContent || '未填写' }}</p><p>优惠事实：{{ item.proposal.promotionFacts.length ? item.proposal.promotionFacts.map(f => f.description || f.type).join('、') : '无（不编造优惠权益）' }}</p><div><a v-for="id in item.proposal.supportingEvidenceIds" :key="id" :href="`#evidence-${id}`" class="evidence-link">{{ evidenceLabel(id) }}</a></div><span v-if="item.scopeVersion !== investigation.scope_version" class="muted">历史范围方案</span><el-button v-if="item.status === 'GENERATED'" :disabled="busy" type="primary" @click="generateDraft(item.id)">创建草稿</el-button><el-button v-if="item.draftId" :disabled="busy" @click="review(item.draftId)">查看草稿 #{{ item.draftId }}</el-button></article></div>
     <section v-if="draft" class="workspace-card draft-card" aria-label="草稿审核">
       <div class="card-heading"><h2>方案草稿 · #{{ draft.draftId }}<small v-if="draft.revision"> · v{{ draft.revision }}</small></h2><el-tag>{{ draftStatusLabel(draft, now) }}</el-tag></div>
       <h3>{{ draft.dsl.campaignName }}</h3><div class="draft-facts"><p><strong>目标</strong>{{ businessLabel(draft.dsl.objective) }}</p><p><strong>渠道</strong>{{ businessLabel(draft.dsl.channel) }}</p><p><strong>计划</strong>{{ formatDateTime(draft.dsl.schedule.sendAt) }}（上海，单次）</p><p><strong>频控</strong>{{ frequencyLabel(draft.dsl.frequencyCap) }}</p><p><strong>预估人群</strong>{{ draft.estimatedAudienceCount === null ? '暂不可用' : draft.estimatedAudienceCount.toLocaleString() }} · 数据时间 {{ draft.dataVersion || '未知' }}<template v-if="draft.previewAt"> · 预估于 {{ formatDateTime(draft.previewAt) }}</template></p><p><strong>触达文案</strong>{{ draft.dsl.messageContent || '未填写' }}</p></div>
@@ -260,21 +300,60 @@ async function confirm() {
 </template>
 
 <style scoped>
-.investigation-page { display: grid; gap: 20px; max-width: 1500px; margin: auto; }
-.investigation-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
-.eyebrow { color: var(--pf-primary); font-size: 11px; font-weight: 700; letter-spacing: .12em; }
-h1 { margin: 8px 0; font-size: 28px; } h2 { margin: 0; font-size: 17px; } h3 { font-size: 13px; margin: 20px 0 10px; }
-p { line-height: 1.7; margin: 8px 0; overflow-wrap: anywhere; } small, .muted { color: var(--pf-muted); font-size: 12px; line-height: 1.65; }
-.investigation-heading p { color: var(--pf-muted); }
-.investigation-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 20px; align-items: start; }
-.workspace-card { background: white; border: 1px solid var(--pf-border); border-radius: 12px; padding: 24px; min-width: 0; }
-.card-heading, .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }.card-heading { padding-bottom: 16px; border-bottom: 1px solid var(--pf-border); }
-.conversation { min-height: 240px; max-height: 510px; overflow-y: auto; padding: 16px 0; }.empty-conversation { text-align: center; padding: 35px 16px; }.empty-conversation p { color: var(--pf-muted); max-width: 390px; margin: auto; }.empty-mark { color: var(--pf-primary); font-size: 32px; }
-.message { padding: 14px 16px; background: var(--pf-canvas); border-radius: 10px; margin-bottom: 14px; }.message.user { margin-left: 36px; background: var(--pf-primary-soft); }.message-role { color: var(--pf-primary); font-size: 11px; font-weight: 700; }.message p { white-space: pre-wrap; }.running-note { color: var(--pf-primary); padding: 12px; }
-.tool-activity { border-top: 1px solid var(--pf-border); padding-bottom: 14px; }.tool-chip { display: inline-block; margin: 3px; padding: 5px 8px; font-size: 11px; background: var(--pf-canvas); border-radius: 5px; overflow-wrap: anywhere; max-width: 100%; }
-label { display: block; margin: 12px 0 6px; font-size: 12px; font-weight: 600; } textarea, input { width: 100%; border: 1px solid var(--pf-border); border-radius: 8px; padding: 11px; color: var(--pf-ink); background: white; } textarea { resize: vertical; } :is(input, textarea):focus { outline: 2px solid var(--pf-primary-soft); border-color: var(--pf-primary); }
-.form-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; flex-wrap: wrap; }.form-actions .el-button { margin-left: 0; }
-.count { color: var(--pf-muted); background: var(--pf-canvas); padding: 2px 8px; border-radius: 20px; }.evidence-card, .hypothesis-card { margin-top: 10px; padding: 13px; background: var(--pf-canvas); border: 1px solid var(--pf-border); border-radius: 8px; scroll-margin-top: 16px; }.historical { opacity: .7; }.evidence-source { margin: 0 10px; font-size: 11px; color: var(--pf-muted); } details { font-size: 11px; color: var(--pf-muted); margin-top: 8px; }.evidence-link { display: inline-block; margin: 4px 5px 4px 0; padding: 3px 8px; color: var(--pf-primary); background: var(--pf-primary-soft); border-radius: 4px; font-size: 11px; } ul { padding-left: 22px; line-height: 1.8; }.diagnosis-summary { font-size: 16px; }.finding { border-left: 2px solid var(--pf-primary); padding-left: 16px; margin: 18px 0; }.draft-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }.draft-facts strong { display: block; color: var(--pf-muted); font-size: 11px; }.proposal-list article { border-top: 1px solid var(--pf-border); padding: 10px 0; }
-@media (max-width: 1000px) { .investigation-grid { grid-template-columns: 1fr; } }
-@media (max-width: 600px) { .workspace-card { padding: 16px; } h1 { font-size: 24px; } .draft-facts { grid-template-columns: 1fr; } .message.user { margin-left: 12px; } .form-actions { justify-content: flex-start; } }
+.investigation-page { display: grid; gap: var(--pf-gap); }
+.investigation-page > .page-heading { margin-bottom: 0; }
+.investigation-grid { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); gap: var(--pf-gap); }
+.workspace-card { min-width: 0; padding: 16px; border: 1px solid var(--pf-border); border-radius: var(--pf-radius); background: var(--pf-surface); }
+.conversation-card, .investigation-details { display: flex; flex-direction: column; min-height: min(620px, calc(100dvh - 132px)); }
+.card-heading, .section-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.card-heading { min-height: 28px; margin-bottom: 14px; }
+h2, h3 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 650; }
+p { margin: 6px 0; line-height: 1.6; overflow-wrap: anywhere; }
+small, .muted { color: var(--pf-muted); }
+.conversation { flex: 1; min-height: 160px; max-height: 510px; overflow-y: auto; padding: 4px 0 12px; }
+.empty-conversation, .investigation-empty { display: grid; justify-items: center; place-content: center; gap: 10px; text-align: center; padding: 20px 12px; }
+.empty-conversation { min-height: 185px; }
+.investigation-empty { flex: 1; color: var(--pf-muted); }
+.empty-mark { display: grid; width: 40px; height: 40px; place-items: center; color: var(--pf-primary); border-radius: 8px; background: var(--pf-primary-soft); font-size: 21px; }
+.example-question { padding: 6px 10px; border: 1px solid var(--pf-border); border-radius: 6px; color: var(--pf-primary); background: var(--pf-surface); }
+.example-question:hover { border-color: var(--pf-primary); background: var(--pf-primary-soft); }
+.message { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
+.message-role { display: grid; flex: 0 0 30px; height: 30px; place-items: center; color: var(--pf-primary); border-radius: 50%; background: var(--pf-primary-soft); font-size: 16px; }
+.message p { max-width: calc(100% - 38px); margin: 0; padding: 8px 12px; border-radius: 8px; background: var(--pf-primary-soft); white-space: pre-wrap; }
+.message.user :is(.message-role, p) { color: var(--pf-ink); background: #eef0f2; }
+.running-note { padding: 8px 0; color: var(--pf-primary); }
+.connection-notice { margin: 6px 0; color: var(--pf-warning); overflow-wrap: anywhere; }
+.question-form { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--pf-border); }
+label { display: block; margin: 6px 0; font-weight: 600; }
+textarea, input { display: block; width: 100%; min-height: 36px; border: 1px solid var(--pf-border); border-radius: 6px; padding: 8px 10px; color: var(--pf-ink); background: var(--pf-surface); }
+textarea { resize: vertical; }
+textarea:disabled, input:disabled { background: var(--pf-canvas); }
+.form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 10px; }
+.form-actions .el-button { margin-left: 0; }
+.investigation-summary, .investigation-evidence { margin-bottom: 12px; }
+.diagnosis-summary { font-weight: 650; }
+.finding { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--pf-border); }
+.evidence-card { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--pf-border); border-radius: 6px; scroll-margin-top: 16px; }
+.evidence-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.evidence-source { color: var(--pf-muted); overflow-wrap: anywhere; }
+summary { width: fit-content; color: var(--pf-ink); cursor: pointer; font-weight: 600; }
+summary:hover { color: var(--pf-primary); }
+.details-row { padding: 8px 0; border-top: 1px solid var(--pf-border); }
+.hypothesis-card { padding: 8px 0; }
+.evidence-link { display: inline-block; margin: 2px 6px 2px 0; padding: 1px 7px; color: var(--pf-primary); background: var(--pf-primary-soft); border-radius: 4px; }
+ul { padding-left: 20px; }
+.investigation-actions { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--pf-border); }
+.draft-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0 12px; }
+.draft-facts strong { display: block; color: var(--pf-muted); }
+.draft-card .el-alert + .el-alert { margin-top: 8px; }
+.proposal-list article { border-top: 1px solid var(--pf-border); padding: 10px 0; }
+@media (max-width: 900px) {
+  .investigation-grid { grid-template-columns: minmax(0, 1fr); }
+  .conversation-card, .investigation-details { min-height: 0; }
+}
+@media (max-width: 600px) {
+  .workspace-card { padding: 12px; }
+  .draft-facts { grid-template-columns: minmax(0, 1fr); }
+  .form-actions { justify-content: flex-start; }
+}
 </style>

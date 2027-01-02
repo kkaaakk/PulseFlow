@@ -120,7 +120,7 @@ describe('Campaigns workbench', () => {
     const wrapper = mountWithRole(Campaigns, 'OPERATOR')
     await flushPromises()
     const text = wrapper.text()
-    expect(text).toContain('活动工作台')
+    expect(wrapper.get('[aria-label="活动工作台"]').text()).toContain('活动列表')
     expect(text).toContain('发送尝试')
     expect(text).toContain('成功发送')
     expect(text).toContain('20.00%')

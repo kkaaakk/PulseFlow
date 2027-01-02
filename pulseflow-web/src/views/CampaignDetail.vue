@@ -111,7 +111,7 @@ watch(campaignId, load, { immediate: true })
               <span v-if="campaign.businessVersion != null">业务版本 <strong>v{{ campaign.businessVersion }}</strong></span>
             </div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
+          <div class="detail-statuses">
             <span v-if="campaign.approvalStatus" class="status-tag" :class="approvalTone(campaign.approvalStatus)">{{ approvalLabel[campaign.approvalStatus] ?? campaign.approvalStatus }}</span>
             <StatusTag :status="campaignState(campaign)" />
           </div>
@@ -132,12 +132,12 @@ watch(campaignId, load, { immediate: true })
       <div class="detail-kpi"><div class="detail-kpi-label">归因转化人数</div><div class="detail-kpi-value">{{ formatNumber(detail.deliverySummary.converted) }}</div></div>
     </div>
 
-    <div class="detail-grid" style="margin-top: 18px">
+    <div class="detail-grid campaign-detail-grid">
       <div class="detail-main">
         <section class="panel">
           <div class="panel-header"><h2 class="panel-title">触达表现</h2><span class="chart-legend">成功发送趋势</span></div>
           <div class="chart-wrap"><TrendChart :points="deliveryTrend" /></div>
-          <div style="display:flex;gap:28px;padding:0 18px 18px;color:var(--pf-muted);font-size:12px;flex-wrap:wrap">
+          <div class="delivery-rates">
             <span>发送成功率 <strong style="color:var(--pf-ink)">{{ detail.deliverySummary.sent ? formatPercent(detail.deliverySummary.deliveryRate, 2) : '—' }}</strong></span>
             <span>点击率 <strong style="color:var(--pf-ink)">{{ detail.deliverySummary.delivered ? formatPercent(detail.deliverySummary.clickRate, 2) : '—' }}</strong></span>
             <span>点击后归因转化率 <strong style="color:var(--pf-ink)">{{ detail.deliverySummary.clicked ? formatPercent(detail.deliverySummary.conversionRate, 2) : '—' }}</strong></span>
@@ -160,7 +160,7 @@ watch(campaignId, load, { immediate: true })
         </section>
         <section class="panel">
           <div class="panel-header"><h2 class="panel-title">归因</h2><span class="panel-subtitle">Last-Touch · 归因结果不等同于真实增量</span></div>
-          <div class="panel-body" style="display:grid;grid-template-columns:repeat(4,1fr);gap:18px">
+          <div class="panel-body attribution-metrics">
             <div><div class="field-label">归因转化人数</div><div class="profile-metric-value">{{ formatNumber(detail.attributionSummary.convertedUsers) }}</div></div>
             <div><div class="field-label">归因记录数</div><div class="profile-metric-value">{{ formatNumber(detail.attributionSummary.attributionRecords) }}</div></div>
             <div><div class="field-label">模型</div><div class="profile-metric-value" style="font-size:15px">{{ businessLabel(detail.attributionSummary.model) }}</div></div>
@@ -192,7 +192,7 @@ watch(campaignId, load, { immediate: true })
             <div class="setting-row"><span class="field-label">未完成任务</span><strong>{{ campaign.progress.openTaskCount }}</strong></div>
           </div>
         </section>
-        <section v-if="campaign.sourceDraftId != null" class="panel" style="margin-top: 16px">
+        <section v-if="campaign.sourceDraftId != null" class="panel">
           <div class="panel-header"><h2 class="panel-title">审批信息</h2><span class="status-tag" :class="approvalTone(campaign.approvalStatus)">{{ campaign.approvalStatus ? (approvalLabel[campaign.approvalStatus] ?? campaign.approvalStatus) : '未提交' }}</span></div>
           <div class="panel-body">
             <div class="setting-row"><span class="field-label">业务版本</span><strong>v{{ campaign.businessVersion ?? '—' }}</strong></div>
@@ -208,3 +208,11 @@ watch(campaignId, load, { immediate: true })
     </div>
   </template>
 </template>
+
+<style scoped>
+.detail-statuses, .delivery-rates { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.campaign-detail-grid { margin-top: var(--pf-gap); }
+.delivery-rates { padding: 0 16px 12px; color: var(--pf-muted); }
+.attribution-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 760px) { .attribution-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>

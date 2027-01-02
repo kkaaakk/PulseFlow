@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, toRaw } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Filter, Refresh, Search } from '@element-plus/icons-vue'
 
 import {
   decideCampaign,
@@ -306,42 +307,43 @@ onMounted(() => { void loadCampaigns() })
 
 <template>
   <div class="page-heading">
-    <div><h1>营销活动</h1><p>在活动工作台查看活动表现、编辑草稿与处理审批。时间均为上海时间。</p></div>
+    <h1>营销活动</h1>
+  </div>
+
+  <el-radio-group class="campaign-tabs" aria-label="活动工作台" :model-value="tab" @update:model-value="switchTab">
+    <el-radio-button value="campaigns">活动列表</el-radio-button>
+    <el-radio-button value="drafts">{{ isReviewer ? '草稿与审批' : '我的方案草稿' }}</el-radio-button>
+  </el-radio-group>
+
+  <div v-if="tab === 'campaigns'" class="campaign-toolbar filter-row">
+    <el-input v-model="keyword" class="campaign-search" aria-label="活动名称" clearable placeholder="搜索活动名称" :prefix-icon="Search" @keyup.enter="filter" @clear="filter" />
+    <el-select v-model="status" class="campaign-filter" aria-label="活动状态" clearable placeholder="全部状态" @change="filter">
+      <el-option label="已激活" value="ACTIVE" /><el-option label="未激活" value="DRAFT" /><el-option label="已暂停" value="PAUSED" /><el-option label="已结束" value="CLOSED" /><el-option label="已取消" value="CANCELLED" />
+    </el-select>
+    <button class="secondary-button" @click="filter"><el-icon><Filter /></el-icon>筛选</button>
+    <button class="secondary-button campaign-refresh" :disabled="loading" @click="loadCampaigns"><el-icon><Refresh /></el-icon>刷新</button>
+    <span class="campaign-count" role="status">共 {{ formatNumber(result.total) }} 个活动</span>
+  </div>
+  <div v-else class="campaign-toolbar draft-toolbar">
+    <p class="muted">修改关键配置会生成新版本并使旧审批失效。已开始执行的活动需复制为新方案。</p>
+    <button class="secondary-button" :disabled="draftsLoading" @click="loadDrafts"><el-icon><Refresh /></el-icon>刷新</button>
   </div>
 
   <section class="panel table-panel">
-    <div class="table-toolbar">
-      <div class="filter-row">
-        <el-radio-group :model-value="tab" @update:model-value="switchTab">
-          <el-radio-button value="campaigns">活动列表</el-radio-button>
-          <el-radio-button value="drafts">{{ isReviewer ? '草稿与审批' : '我的方案草稿' }}</el-radio-button>
-        </el-radio-group>
-        <template v-if="tab === 'campaigns'">
-          <el-input v-model="keyword" clearable placeholder="搜索活动名称" style="width: 210px" @keyup.enter="filter" @clear="filter" />
-          <el-select v-model="status" clearable placeholder="全部状态" style="width: 135px" @change="filter">
-            <el-option label="已激活" value="ACTIVE" /><el-option label="未激活" value="DRAFT" /><el-option label="已暂停" value="PAUSED" /><el-option label="已结束" value="CLOSED" /><el-option label="已取消" value="CANCELLED" />
-          </el-select>
-          <button class="secondary-button" @click="filter">筛选</button>
-        </template>
-      </div>
-      <span v-if="tab === 'campaigns'" class="panel-subtitle">共 {{ formatNumber(result.total) }} 个活动</span>
-      <button v-else class="secondary-button" :disabled="draftsLoading" @click="loadDrafts">刷新</button>
-    </div>
-
     <template v-if="tab === 'campaigns'">
       <div v-loading="loading" class="table-scroll">
-        <el-table v-if="result.items.length" :data="result.items" row-key="id" @row-click="openCampaignRow">
+        <el-table v-if="result.items.length" class="campaign-table" :data="result.items" row-key="id" @row-click="openCampaignRow">
           <el-table-column label="活动" min-width="190">
             <template #default="{ row }"><strong class="campaign-name">{{ row.name }}</strong><small class="row-note">#{{ row.id }} · {{ businessLabel(row.triggerType) }} · {{ businessLabel(row.channel) }}</small></template>
           </el-table-column>
-          <el-table-column label="状态" width="132"><template #default="scope"><StatusTag :status="campaignState(scope.row, now)" /></template></el-table-column>
-          <el-table-column label="计划执行时间" width="158"><template #default="{ row }">{{ row.triggerType === 'SCHEDULED' ? formatDateTime(row.startTime) : '—' }}</template></el-table-column>
-          <el-table-column label="发送尝试任务" width="114"><template #default="scope">{{ formatNumber(scope.row.sent) }}</template></el-table-column>
-          <el-table-column label="成功发送任务" width="114"><template #default="scope">{{ formatNumber(scope.row.delivered) }}</template></el-table-column>
-          <el-table-column label="点击人数" width="95"><template #default="scope">{{ formatNumber(scope.row.clicked) }}</template></el-table-column>
-          <el-table-column label="点击率" width="96"><template #default="scope">{{ scope.row.delivered ? formatPercent(scope.row.clickRate, 2) : '—' }}</template></el-table-column>
-          <el-table-column label="点击后归因转化率" width="150"><template #default="scope">{{ scope.row.clicked ? formatPercent(scope.row.conversionRate, 2) : '—' }}</template></el-table-column>
-          <el-table-column label="" width="50"><template #default="scope"><button class="text-button" :aria-label="`打开 ${scope.row.name}`" @click.stop="openCampaign(scope.row.id)">→</button></template></el-table-column>
+          <el-table-column label="状态" width="165"><template #default="scope"><StatusTag :status="campaignState(scope.row, now)" /></template></el-table-column>
+          <el-table-column label="计划执行（上海）" width="152"><template #default="{ row }">{{ row.triggerType === 'SCHEDULED' ? formatDateTime(row.startTime) : '—' }}</template></el-table-column>
+          <el-table-column label="发送尝试任务" width="104" align="right"><template #default="scope">{{ formatNumber(scope.row.sent) }}</template></el-table-column>
+          <el-table-column label="成功发送任务" width="104" align="right"><template #default="scope">{{ formatNumber(scope.row.delivered) }}</template></el-table-column>
+          <el-table-column label="点击人数" width="82" align="right"><template #default="scope">{{ formatNumber(scope.row.clicked) }}</template></el-table-column>
+          <el-table-column label="点击率" width="78" align="right"><template #default="scope">{{ scope.row.delivered ? formatPercent(scope.row.clickRate, 2) : '—' }}</template></el-table-column>
+          <el-table-column label="点击后归因转化率" width="132" align="right"><template #default="scope">{{ scope.row.clicked ? formatPercent(scope.row.conversionRate, 2) : '—' }}</template></el-table-column>
+          <el-table-column label="操作" width="52"><template #default="scope"><button class="text-button" :aria-label="`打开 ${scope.row.name}`" @click.stop="openCampaign(scope.row.id)">打开</button></template></el-table-column>
         </el-table>
         <div v-else class="empty-state"><span>暂无符合条件的活动</span></div>
       </div>
@@ -350,7 +352,7 @@ onMounted(() => { void loadCampaigns() })
 
     <template v-else>
       <div v-loading="draftsLoading" class="table-scroll">
-        <el-table v-if="drafts.length" :data="drafts" row-key="draftId">
+        <el-table v-if="drafts.length" class="draft-table" :data="drafts" row-key="draftId">
           <el-table-column label="方案" min-width="210">
             <template #default="scope">
               <strong class="campaign-name">{{ scope.row.dsl.campaignName }}</strong>
@@ -363,10 +365,10 @@ onMounted(() => { void loadCampaigns() })
               <span class="status-tag" :class="scope.row.current === false ? 'neutral' : approvalTone(scope.row.approvalStatus)">{{ draftStatusLabel(scope.row, now) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="预估人数 / 时间" width="147">
+          <el-table-column label="预估人数 / 上海时间" width="155">
             <template #default="{ row }">{{ row.estimatedAudienceCount == null ? '未知' : formatNumber(row.estimatedAudienceCount) }}<small class="row-note">{{ formatDateTime(row.previewAt) }}</small></template>
           </el-table-column>
-          <el-table-column label="计划执行时间 / 渠道" width="163">
+          <el-table-column label="计划执行（上海）/ 渠道" width="172">
             <template #default="{ row }">{{ formatDateTime(row.dsl.schedule.sendAt) }}<small class="row-note">{{ businessLabel(row.dsl.channel) }}</small></template>
           </el-table-column>
           <el-table-column label="触达文案 / 频控" min-width="200">
@@ -376,7 +378,7 @@ onMounted(() => { void loadCampaigns() })
               <small v-if="row.reviewReason" class="row-note">审批说明 · {{ row.reviewReason }}</small>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="209" fixed="right">
+          <el-table-column label="操作" width="188">
             <template #default="scope">
               <div class="draft-actions">
                 <template v-if="!isReviewer">
@@ -397,7 +399,6 @@ onMounted(() => { void loadCampaigns() })
         </el-table>
         <div v-else class="empty-state"><span>{{ isReviewer ? '暂无待审批或已提交的方案' : '暂无方案草稿，可在增长调查中生成方案后创建草稿' }}</span></div>
       </div>
-      <p class="muted" style="padding: 0 16px 12px">修改任一关键配置都会生成新版本并使旧审批失效；已开始执行的活动不能直接修改，需复制为新方案。审批状态：待审批 / 已批准 / 已驳回。</p>
     </template>
   </section>
 
@@ -426,3 +427,31 @@ onMounted(() => { void loadCampaigns() })
     </form>
   </el-dialog>
 </template>
+
+<style scoped>
+.campaign-tabs { display: flex; width: 100%; gap: 14px; border-bottom: 1px solid var(--pf-border); }
+.campaign-tabs :deep(.el-radio-button .el-radio-button__inner) { padding: 10px 8px; color: var(--pf-muted); border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; }
+.campaign-tabs :deep(.el-radio-button.is-active .el-radio-button__inner) { color: var(--pf-primary); border-color: var(--pf-primary); background: transparent; box-shadow: none; font-weight: 650; }
+.campaign-toolbar { padding: 12px 0; }
+.campaign-search { width: min(260px, 100%); }
+.campaign-filter { width: 138px; }
+.campaign-toolbar :deep(.el-input__wrapper), .campaign-toolbar :deep(.el-select__wrapper) { min-height: 36px; }
+.campaign-refresh { margin-inline-start: auto; }
+.campaign-count { color: var(--pf-muted); }
+.draft-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.draft-toolbar p { margin: 0; font-size: 14px; }
+.campaign-table :deep(.cell), .draft-table :deep(.cell) { padding-inline: 8px; }
+.campaign-table :deep(.el-table__row) { cursor: pointer; }
+.campaign-table :deep(.status-tag) { gap: 5px; padding: 0; background: transparent; line-height: 1.5; }
+.campaign-table :deep(.status-tag)::before { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; content: ''; }
+.draft-table :deep(.row-note) { margin-top: 2px; }
+.draft-actions { gap: 4px 12px; }
+.draft-table :deep(td.el-table__cell) { vertical-align: top; }
+.edit-draft .form-actions { flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .campaign-search { width: 100%; }
+  .campaign-filter { width: 118px; }
+  .campaign-toolbar .secondary-button { padding-inline: 8px; }
+  .campaign-count { width: 100%; }
+}
+</style>

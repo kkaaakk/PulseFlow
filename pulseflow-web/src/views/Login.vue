@@ -43,14 +43,12 @@ const submit = async () => {
         <span>PulseFlow</span>
       </div>
       <div class="login-copy">
-        <h1>让每一次行为，<br />都成为下一步动作。</h1>
-        <p>从事件、画像到营销活动和归因，在同一个运营工作台里看见完整链路。</p>
-        <div class="login-flow" aria-hidden="true"><span /><span /><span /></div>
+        <p>从用户行为到活动归因</p>
       </div>
     </section>
     <section class="login-form-wrap">
       <div class="login-form">
-        <h2>登录 PulseFlow</h2>
+        <h1>登录 PulseFlow</h1>
         <p class="login-form-intro">使用本地账号进入智能运营控制台。</p>
         <el-form label-position="top" @submit.prevent="submit">
           <el-form-item label="Operator ID">

@@ -10,8 +10,9 @@ const props = withDefaults(defineProps<{
   area?: boolean
   percent?: boolean
   smooth?: boolean
+  compact?: boolean
 }>(), {
-  color: '#5966d8',
+  color: '#245bd7',
   area: false,
   percent: false,
   smooth: true,
@@ -19,16 +20,19 @@ const props = withDefaults(defineProps<{
 
 const chartElement = ref<HTMLElement>()
 let chart: echarts.ECharts | undefined
+let observer: InstanceType<typeof window.ResizeObserver> | undefined
 
 /**
  * 在容器就绪后按需初始化 ECharts，根据 points 和展示属性覆盖趋势图配置；复用已有实例。
  */
 const render = () => {
-  if (!chartElement.value) return
+  if (!chartElement.value?.clientWidth || !chartElement.value.clientHeight) return
   if (!chart) chart = echarts.init(chartElement.value)
   chart.setOption({
-    animationDuration: 500,
-    grid: { top: 20, right: 14, bottom: 24, left: 42 },
+    animation: false,
+    grid: props.compact
+      ? { top: 8, right: 4, bottom: 2, left: 4 }
+      : { top: 14, right: 12, bottom: 6, left: 8, containLabel: true },
     tooltip: {
       trigger: 'axis',
       backgroundColor: '#17213e',
@@ -40,31 +44,32 @@ const render = () => {
       valueFormatter: (value: unknown) => props.percent ? `${(Number(value) * 100).toFixed(1)}%` : new Intl.NumberFormat('zh-CN').format(Number(value)),
     },
     xAxis: {
+      show: !props.compact,
       type: 'category',
       boundaryGap: false,
       data: props.points.map((point) => point.label),
       axisLine: { lineStyle: { color: '#e2e7f0' } },
       axisTick: { show: false },
-      axisLabel: { color: '#8b95a8', fontSize: 11, interval: props.points.length > 12 ? 3 : 0 },
+      axisLabel: { color: '#535e70', fontSize: 12, hideOverlap: true, interval: props.points.length > 12 ? 2 : 'auto' },
     },
     yAxis: {
+      show: !props.compact,
       type: 'value',
       min: props.percent ? 0 : undefined,
-      max: props.percent ? undefined : undefined,
       axisLine: { show: false },
       axisTick: { show: false },
-      splitLine: { lineStyle: { color: '#edf0f5', type: 'dashed' } },
-      axisLabel: { color: '#8b95a8', fontSize: 11, /** 格式化纵轴刻度：比例显示整数百分比，普通数值使用 K 或 M 简写。 */ formatter: (value: number) => props.percent ? `${(value * 100).toFixed(0)}%` : compactNumber(value) },
+      splitLine: { lineStyle: { color: '#e4e7ed' } },
+      axisLabel: { color: '#535e70', fontSize: 12, /** 格式化纵轴刻度：比例显示整数百分比，普通数值使用 K 或 M 简写。 */ formatter: (value: number) => props.percent ? `${(value * 100).toFixed(0)}%` : compactNumber(value) },
     },
     series: [{
       type: 'line',
       data: props.points.map((point) => point.value),
       smooth: props.smooth,
-      symbol: props.points.length > 12 ? 'none' : 'circle',
+      symbol: props.compact || props.points.length > 12 ? 'none' : 'circle',
       symbolSize: 6,
       lineStyle: { width: 2, color: props.color },
       itemStyle: { color: props.color, borderColor: '#fff', borderWidth: 2 },
-      areaStyle: props.area ? { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: `${props.color}28` }, { offset: 1, color: `${props.color}02` }]) } : undefined,
+      areaStyle: props.area ? { color: props.color, opacity: .12 } : undefined,
     }],
   }, true)
 }
@@ -78,19 +83,19 @@ const compactNumber = (value: number) => {
   return String(value)
 }
 
-/**
- * 在图表实例存在时同步容器尺寸，供窗口 resize 事件复用。
- */
-const resize = () => chart?.resize()
-
 onMounted(async () => {
   await nextTick()
+  if (!chartElement.value) return
   render()
-  window.addEventListener('resize', resize)
+  observer = new window.ResizeObserver(() => {
+    if (chart) chart.resize()
+    else render()
+  })
+  observer.observe(chartElement.value)
 })
-watch(() => [props.points, props.color, props.area, props.percent], render, { deep: true })
+watch(() => [props.points, props.color, props.area, props.percent, props.smooth, props.compact], render, { deep: true })
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', resize)
+  observer?.disconnect()
   chart?.dispose()
 })
 </script>
