@@ -9,6 +9,7 @@ export interface Diagnosis {
 }
 export interface Evidence {
   id: string; tool_name: string; source: string; observation: string
+  query?: Record<string, unknown>
   java_query_id: string; data_version: string | null; collected_at: string
   warnings: string[]; scope_version: number
 }
@@ -25,7 +26,7 @@ export interface CampaignDsl {
   messageContent?: string | null
   schedule: { type: string; sendAt?: string; timezone?: string }
   frequencyCap: { maxTimes: number; windowHours: number }
-  promotionFacts: PromotionFact[]
+  promotionFacts?: PromotionFact[] | null
 }
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | null
 export interface CampaignDraft {

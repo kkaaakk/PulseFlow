@@ -120,7 +120,7 @@ describe('Campaigns workbench', () => {
     const wrapper = mountWithRole(Campaigns, 'OPERATOR')
     await flushPromises()
     const text = wrapper.text()
-    expect(text).toContain('活动工作台')
+    expect(wrapper.get('[aria-label="活动工作台"]').text()).toContain('活动列表')
     expect(text).toContain('发送尝试')
     expect(text).toContain('成功发送')
     expect(text).toContain('20.00%')
@@ -139,6 +139,23 @@ describe('Campaigns workbench', () => {
     expect(wrapper.text()).toContain('待审批')
     expect(findButton(wrapper, '批准')).toBeUndefined()
     expect(findButton(wrapper, '驳回')).toBeUndefined()
+  })
+
+  it('lets an operator review and edit a no-offer draft whose legacy response omits promotion facts', async () => {
+    const dsl = { ...editableDraft.dsl }
+    delete dsl.promotionFacts
+    vi.mocked(api.listCampaignDrafts).mockResolvedValue([{ ...editableDraft, dsl }])
+    const wrapper = mountWithRole(Campaigns, 'OPERATOR')
+    await flushPromises()
+    await wrapper.findAll('input[type="radio"]')[1].setValue(true)
+    await flushPromises()
+    await wrapper.get('.draft-name').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.draft-review').text()).toContain('无优惠承诺')
+    expect(wrapper.get('.draft-review').text()).toContain(dsl.messageContent)
+    await findButton(wrapper, '修改方案')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#draft-message').exists()).toBe(true)
   })
 
   it('hides expired draft actions but keeps the approval status of submitted versions', async () => {
