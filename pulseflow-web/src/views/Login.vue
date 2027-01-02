@@ -43,7 +43,7 @@ const submit = async () => {
         <span>PulseFlow</span>
       </div>
       <div class="login-copy">
-        <p>从用户行为到活动归因</p>
+        <p class="login-tagline"><span>从用户行为</span><span>到活动归因</span></p>
       </div>
     </section>
     <section class="login-form-wrap">
@@ -71,3 +71,7 @@ const submit = async () => {
     </section>
   </div>
 </template>
+
+<style scoped>
+.login-tagline span { display: inline-block; }
+</style>

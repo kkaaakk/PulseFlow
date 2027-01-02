@@ -9,6 +9,7 @@ export interface Diagnosis {
 }
 export interface Evidence {
   id: string; tool_name: string; source: string; observation: string
+  query?: Record<string, unknown>
   java_query_id: string; data_version: string | null; collected_at: string
   warnings: string[]; scope_version: number
 }

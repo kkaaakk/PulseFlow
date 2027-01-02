@@ -8,6 +8,7 @@ import { isDemoMode } from '@/api/demo'
 import type { CampaignDraft, Investigation, PromotionFact } from '@/types/investigation'
 import { businessLabel, formatDateTime, frequencyLabel } from '@/utils/format'
 import { draftStatusLabel, isDraftExpired } from '@/utils/status'
+import { evidenceSourceLabel, summarizeEvidence } from '@/utils/evidence'
 import { conditionText } from '@/utils/audience'
 
 const route = useRoute()
@@ -34,6 +35,7 @@ let refreshTimer: number | null = null
 let generation = 0
 const running = computed(() => investigation.value?.status === 'RUNNING')
 const diagnosis = computed(() => investigation.value?.final_diagnosis)
+const evidenceCards = computed(() => investigation.value?.evidence.map(item => ({ item, summary: summarizeEvidence(item) })) ?? [])
 const canPropose = computed(() => !isDemoMode && investigation.value?.status === 'COMPLETED' && !busy.value && diagnosis.value?.status === 'DIAGNOSED' && investigation.value?.evidence.some(e => e.scope_version === investigation.value?.scope_version))
 const statusLabels: Record<string, string> = { RUNNING: '调查中', COMPLETED: '调查完成', INSUFFICIENT_EVIDENCE: '证据不足', BUDGET_EXHAUSTED: '预算已用尽', FAILED: '调查中断', CANCELLED: '已取消', OPEN: '待验证', SUPPORTED: '证据支持', WEAKENED: '证据削弱', REJECTED: '已排除' }
 const investigationTones: Record<string, string> = { RUNNING: 'info', COMPLETED: 'success', INSUFFICIENT_EVIDENCE: 'warning', BUDGET_EXHAUSTED: 'warning', FAILED: 'danger' }
@@ -257,11 +259,32 @@ async function confirm() {
         </section>
         <section v-if="investigation?.evidence.length" class="investigation-evidence" aria-labelledby="investigation-evidence-title">
           <div class="section-heading"><h3 id="investigation-evidence-title">证据</h3><span class="muted">{{ investigation.evidence.length }} 条</span></div>
-          <article v-for="(item, index) in investigation.evidence" :id="`evidence-${item.id}`" :key="item.id" class="evidence-card" tabindex="-1">
-            <div class="evidence-heading"><strong>E{{ index + 1 }}</strong><span class="evidence-source">{{ item.source }}</span><el-tag v-if="item.scope_version !== investigation.scope_version" size="small" type="info">历史背景</el-tag></div>
-            <p>{{ item.observation }}</p>
+          <article v-for="({ item, summary }, index) in evidenceCards" :id="`evidence-${item.id}`" :key="item.id" class="evidence-card" tabindex="-1">
+            <div class="evidence-heading">
+              <strong>E{{ index + 1 }}</strong>
+              <h4>{{ summary?.title || evidenceSourceLabel(item.source) }}</h4>
+              <el-tag v-if="item.scope_version !== investigation.scope_version" size="small" type="info">历史背景</el-tag>
+            </div>
+            <dl v-if="summary?.context.length" class="evidence-context">
+              <div v-for="entry in summary.context" :key="entry.label"><dt>{{ entry.label }}</dt><dd>{{ entry.text }}</dd></div>
+            </dl>
+            <p v-if="summary?.context.some(entry => entry.label === '本期' || entry.label === '统计期间')" class="muted">上海时间，含起始时点，截止时点不包含在内。</p>
+            <div v-if="summary?.table?.rows.length" class="table-scroll evidence-table-scroll" tabindex="0" :aria-label="`E${index + 1} ${summary.title}结果`">
+              <table class="evidence-table" :aria-label="summary.title">
+                <thead><tr><th v-for="header in summary.table.headers" :key="header" scope="col">{{ header }}</th></tr></thead>
+                <tbody><tr v-for="(cells, row) in summary.table.rows" :key="row"><td v-for="(cell, column) in cells" :key="column">{{ cell }}</td></tr></tbody>
+              </table>
+            </div>
+            <p v-else-if="summary?.table" class="muted">当前查询没有返回聚合数据。</p>
+            <p v-else class="muted">这条证据缺少可核验的结果字段，或结果格式暂不支持转换。可展开查看原文。</p>
             <p v-for="warning in item.warnings" :key="warning" class="connection-notice">{{ warning }}</p>
-            <details><summary>来源与查询编号</summary><p>查询编号 {{ item.java_query_id }}</p><small>版本 {{ item.data_version || '未知' }} · {{ formatDateTime(item.collected_at) }}</small></details>
+            <details>
+              <summary>来源与查询编号</summary>
+              <p>来源 {{ evidenceSourceLabel(item.source) }}<span v-if="evidenceSourceLabel(item.source) !== item.source">（{{ item.source }}）</span></p>
+              <p>查询编号 {{ item.java_query_id }}</p>
+              <small>版本 {{ item.data_version || '未知' }} · {{ formatDateTime(item.collected_at) }}</small>
+            </details>
+            <details><summary>原始证据</summary><p class="raw-evidence">{{ item.observation }}</p></details>
           </article>
         </section>
         <details v-if="investigation?.hypotheses.length" class="details-row">
@@ -335,7 +358,19 @@ textarea:disabled, input:disabled { background: var(--pf-canvas); }
 .finding { margin: 8px 0; padding-left: 12px; border-left: 2px solid var(--pf-border); }
 .evidence-card { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--pf-border); border-radius: 6px; scroll-margin-top: 16px; }
 .evidence-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.evidence-source { color: var(--pf-muted); overflow-wrap: anywhere; }
+.evidence-heading h4 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.evidence-context { margin: 6px 0 0; }
+.evidence-context > div { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.evidence-context dt { color: var(--pf-muted); }
+.evidence-context dd { margin: 0; overflow-wrap: anywhere; }
+.evidence-table-scroll { margin: 8px 0; border: 1px solid var(--pf-border); border-radius: 6px; }
+.evidence-table { width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 13px; font-variant-numeric: tabular-nums; }
+.evidence-table :is(th, td) { padding: 6px 8px; text-align: right; }
+.evidence-table :is(th, td):first-child { text-align: left; }
+.evidence-table th { background: var(--pf-canvas); }
+.evidence-table td { border-top: 1px solid var(--pf-border); }
+.evidence-card details + details { margin-top: 4px; }
+.raw-evidence { white-space: pre-wrap; }
 summary { width: fit-content; color: var(--pf-ink); cursor: pointer; font-weight: 600; }
 summary:hover { color: var(--pf-primary); }
 .details-row { padding: 8px 0; border-top: 1px solid var(--pf-border); }

@@ -43,6 +43,8 @@ const clock = window.setInterval(() => { now.value = Date.now() }, 30_000)
 onUnmounted(() => window.clearInterval(clock))
 const draftsLoading = ref(false)
 const busyDraftId = ref<number | null>(null)
+const draftReviewId = ref<number | null>(null)
+const reviewDraft = computed(() => drafts.value.find(item => item.draftId === draftReviewId.value))
 
 const editVisible = ref(false)
 const editTarget = ref<CampaignDraft | null>(null)
@@ -353,32 +355,25 @@ onMounted(() => { void loadCampaigns() })
     <template v-else>
       <div v-loading="draftsLoading" class="table-scroll">
         <el-table v-if="drafts.length" class="draft-table" :data="drafts" row-key="draftId">
-          <el-table-column label="方案" min-width="210">
-            <template #default="scope">
-              <strong class="campaign-name">{{ scope.row.dsl.campaignName }}</strong>
-              <small class="row-note">草稿 #{{ scope.row.draftId }}<template v-if="scope.row.campaignId"> · 活动 #{{ scope.row.campaignId }}</template></small>
-              <small class="row-note">v{{ scope.row.revision ?? 1 }} · {{ audienceText(scope.row.dsl) }}</small>
+          <el-table-column label="方案" min-width="208">
+            <template #default="{ row }">
+              <button type="button" class="text-button draft-name" :aria-label="`方案详情：${row.dsl.campaignName}`" @click="draftReviewId = row.draftId">{{ row.dsl.campaignName }}</button>
             </template>
           </el-table-column>
+          <el-table-column label="版本" width="64"><template #default="{ row }">v{{ row.revision ?? 1 }}</template></el-table-column>
           <el-table-column label="审批状态" width="105">
             <template #default="scope">
               <span class="status-tag" :class="scope.row.current === false ? 'neutral' : approvalTone(scope.row.approvalStatus)">{{ draftStatusLabel(scope.row, now) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="预估人数 / 上海时间" width="155">
-            <template #default="{ row }">{{ row.estimatedAudienceCount == null ? '未知' : formatNumber(row.estimatedAudienceCount) }}<small class="row-note">{{ formatDateTime(row.previewAt) }}</small></template>
+          <el-table-column label="预估人数" width="94" align="right">
+            <template #default="{ row }">{{ row.estimatedAudienceCount == null ? '未知' : formatNumber(row.estimatedAudienceCount) }}</template>
           </el-table-column>
-          <el-table-column label="计划执行（上海）/ 渠道" width="172">
-            <template #default="{ row }">{{ formatDateTime(row.dsl.schedule.sendAt) }}<small class="row-note">{{ businessLabel(row.dsl.channel) }}</small></template>
+          <el-table-column label="计划执行（上海）" width="154">
+            <template #default="{ row }">{{ formatDateTime(row.dsl.schedule.sendAt) }}</template>
           </el-table-column>
-          <el-table-column label="触达文案 / 频控" min-width="200">
-            <template #default="{ row }">
-              <div class="campaign-name">{{ row.dsl.messageContent || (row.campaignId ? '见活动详情' : '未填写') }}</div>
-              <small class="row-note">{{ frequencyLabel(row.dsl.frequencyCap) }}</small>
-              <small v-if="row.reviewReason" class="row-note">审批说明 · {{ row.reviewReason }}</small>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="188">
+          <el-table-column label="渠道" width="80"><template #default="{ row }">{{ businessLabel(row.dsl.channel) }}</template></el-table-column>
+          <el-table-column label="操作" width="240">
             <template #default="scope">
               <div class="draft-actions">
                 <template v-if="!isReviewer">
@@ -401,6 +396,46 @@ onMounted(() => { void loadCampaigns() })
       </div>
     </template>
   </section>
+
+  <el-drawer :model-value="draftReviewId !== null" title="方案详情" size="min(540px, 100vw)" @close="draftReviewId = null">
+    <div v-if="reviewDraft" class="draft-review">
+      <header class="draft-review-heading">
+        <h2>{{ reviewDraft.dsl.campaignName }}</h2>
+        <span class="status-tag" :class="reviewDraft.current === false ? 'neutral' : approvalTone(reviewDraft.approvalStatus)">{{ draftStatusLabel(reviewDraft, now) }}</span>
+      </header>
+      <dl class="draft-review-facts">
+        <div><dt>草稿编号</dt><dd>#{{ reviewDraft.draftId }} · v{{ reviewDraft.revision ?? 1 }}</dd></div>
+        <div><dt>关联活动</dt><dd>{{ reviewDraft.campaignId ? `#${reviewDraft.campaignId}` : '未关联' }}</dd></div>
+        <div><dt>方案目标</dt><dd>{{ businessLabel(reviewDraft.dsl.objective) }}</dd></div>
+        <div><dt>触达渠道</dt><dd>{{ businessLabel(reviewDraft.dsl.channel) }}</dd></div>
+        <div><dt>计划执行（上海）</dt><dd>{{ formatDateTime(reviewDraft.dsl.schedule.sendAt) }}</dd></div>
+        <div><dt>草稿有效期（上海）</dt><dd>{{ formatDateTime(reviewDraft.expiresAt) }}</dd></div>
+        <div><dt>预估人数</dt><dd>{{ reviewDraft.estimatedAudienceCount == null ? '未知' : formatNumber(reviewDraft.estimatedAudienceCount) }}</dd></div>
+        <div><dt>预估时间（上海）</dt><dd>{{ formatDateTime(reviewDraft.previewAt) }}</dd></div>
+        <div><dt>预估数据版本</dt><dd>{{ reviewDraft.dataVersion || '未知' }}</dd></div>
+      </dl>
+      <section>
+        <h3>目标人群</h3>
+        <p>账号启用 · {{ reviewDraft.dsl.audience.logic === 'AND' ? '同时满足以下条件' : '满足以下任一条件' }}</p>
+        <ul><li v-for="(condition, index) in reviewDraft.dsl.audience.conditions" :key="index">{{ conditionText(condition) }}</li></ul>
+      </section>
+      <section><h3>触达文案</h3><p>{{ reviewDraft.dsl.messageContent || (reviewDraft.campaignId ? '见活动详情' : '未填写') }}</p></section>
+      <section><h3>频控</h3><p>{{ frequencyLabel(reviewDraft.dsl.frequencyCap) }}</p></section>
+      <section>
+        <h3>优惠事实</h3>
+        <p v-if="!reviewDraft.dsl.promotionFacts.length">无优惠承诺</p>
+        <ul v-else>
+          <li v-for="(fact, index) in reviewDraft.dsl.promotionFacts" :key="index">
+            {{ fact.description || fact.type }}<template v-if="fact.threshold != null"> · 门槛 {{ fact.threshold }}</template><template v-if="fact.discount != null"> · 优惠 {{ fact.discount }}</template>
+          </li>
+        </ul>
+      </section>
+      <section v-if="reviewDraft.reviewReason"><h3>审批说明</h3><p>{{ reviewDraft.reviewReason }}</p></section>
+      <el-alert v-for="warning in reviewDraft.warnings" :key="warning" :title="warning" type="warning" :closable="false" show-icon />
+      <el-alert v-for="error in reviewDraft.errors" :key="error" :title="error" type="error" :closable="false" show-icon />
+    </div>
+    <p v-else>该版本已不在当前列表，请刷新后再查看。</p>
+  </el-drawer>
 
   <el-dialog v-model="editVisible" title="修改方案（生成新版本）" width="min(560px, 94vw)">
     <form class="edit-draft" @submit.prevent="saveEdit">
@@ -444,9 +479,19 @@ onMounted(() => { void loadCampaigns() })
 .campaign-table :deep(.el-table__row) { cursor: pointer; }
 .campaign-table :deep(.status-tag) { gap: 5px; padding: 0; background: transparent; line-height: 1.5; }
 .campaign-table :deep(.status-tag)::before { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; content: ''; }
-.draft-table :deep(.row-note) { margin-top: 2px; }
+.draft-name { justify-content: flex-start; min-height: 28px; text-align: left; overflow-wrap: anywhere; }
 .draft-actions { gap: 4px 12px; }
-.draft-table :deep(td.el-table__cell) { vertical-align: top; }
+.draft-review { display: grid; gap: 14px; }
+.draft-review-heading { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.draft-review h2, .draft-review h3 { margin: 0; overflow-wrap: anywhere; }
+.draft-review h2 { font-size: 18px; }
+.draft-review h3 { font-size: 14px; }
+.draft-review p, .draft-review ul { margin: 3px 0 0; overflow-wrap: anywhere; }
+.draft-review ul { padding-left: 20px; }
+.draft-review section { padding-top: 10px; border-top: 1px solid var(--pf-border); }
+.draft-review-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; margin: 0; }
+.draft-review-facts dt { color: var(--pf-muted); }
+.draft-review-facts dd { margin: 0; overflow-wrap: anywhere; }
 .edit-draft .form-actions { flex-wrap: wrap; }
 @media (max-width: 760px) {
   .campaign-search { width: 100%; }
