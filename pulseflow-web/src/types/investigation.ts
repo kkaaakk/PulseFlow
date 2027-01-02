@@ -26,7 +26,7 @@ export interface CampaignDsl {
   messageContent?: string | null
   schedule: { type: string; sendAt?: string; timezone?: string }
   frequencyCap: { maxTimes: number; windowHours: number }
-  promotionFacts: PromotionFact[]
+  promotionFacts?: PromotionFact[] | null
 }
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | null
 export interface CampaignDraft {

@@ -61,7 +61,7 @@ const editableMinimum = computed(() => {
   )
   return conditions?.length === 1 ? conditions[0] : undefined
 })
-const hasPromotion = computed(() => Boolean(editTarget.value?.dsl.promotionFacts.length))
+const hasPromotion = computed(() => Boolean(editTarget.value?.dsl.promotionFacts?.length))
 
 /**
  * 把接口状态映射为固定中文提示，不直接暴露后端内部异常文本。
@@ -423,7 +423,7 @@ onMounted(() => { void loadCampaigns() })
       <section><h3>频控</h3><p>{{ frequencyLabel(reviewDraft.dsl.frequencyCap) }}</p></section>
       <section>
         <h3>优惠事实</h3>
-        <p v-if="!reviewDraft.dsl.promotionFacts.length">无优惠承诺</p>
+        <p v-if="!reviewDraft.dsl.promotionFacts?.length">无优惠承诺</p>
         <ul v-else>
           <li v-for="(fact, index) in reviewDraft.dsl.promotionFacts" :key="index">
             {{ fact.description || fact.type }}<template v-if="fact.threshold != null"> · 门槛 {{ fact.threshold }}</template><template v-if="fact.discount != null"> · 优惠 {{ fact.discount }}</template>

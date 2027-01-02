@@ -277,6 +277,7 @@ async function confirm() {
             </div>
             <p v-else-if="summary?.table" class="muted">当前查询没有返回聚合数据。</p>
             <p v-else class="muted">这条证据缺少可核验的结果字段，或结果格式暂不支持转换。可展开查看原文。</p>
+            <p v-if="summary?.table?.hasZeroDenominator" class="muted">分母为 0 时，比率及相应变化显示为「—」。</p>
             <p v-for="warning in item.warnings" :key="warning" class="connection-notice">{{ warning }}</p>
             <details>
               <summary>来源与查询编号</summary>

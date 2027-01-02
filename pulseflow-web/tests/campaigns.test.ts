@@ -141,6 +141,23 @@ describe('Campaigns workbench', () => {
     expect(findButton(wrapper, '驳回')).toBeUndefined()
   })
 
+  it('lets an operator review and edit a no-offer draft whose legacy response omits promotion facts', async () => {
+    const dsl = { ...editableDraft.dsl }
+    delete dsl.promotionFacts
+    vi.mocked(api.listCampaignDrafts).mockResolvedValue([{ ...editableDraft, dsl }])
+    const wrapper = mountWithRole(Campaigns, 'OPERATOR')
+    await flushPromises()
+    await wrapper.findAll('input[type="radio"]')[1].setValue(true)
+    await flushPromises()
+    await wrapper.get('.draft-name').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.draft-review').text()).toContain('无优惠承诺')
+    expect(wrapper.get('.draft-review').text()).toContain(dsl.messageContent)
+    await findButton(wrapper, '修改方案')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#draft-message').exists()).toBe(true)
+  })
+
   it('hides expired draft actions but keeps the approval status of submitted versions', async () => {
     const expiresAt = '2020-01-01T12:00:00'
     vi.mocked(api.listCampaignDrafts).mockResolvedValue([

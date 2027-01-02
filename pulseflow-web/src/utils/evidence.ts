@@ -39,7 +39,7 @@ const AWARE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}
 interface EvidenceSummary {
   title: string
   context: { label: string; text: string }[]
-  table?: { headers: string[]; rows: string[][] }
+  table?: { headers: string[]; rows: string[][]; hasZeroDenominator?: boolean }
 }
 
 export const evidenceSourceLabel = (source: string) => Object.hasOwn(SOURCES, source) ? SOURCES[source] : source
@@ -117,6 +117,7 @@ export function summarizeEvidence({ tool_name, query, observation, source }: Evi
   if (!size || size > 100 || entries.length !== size) return summary
   const ratio = metric === 'CTR' || metric === 'CONVERSION_RATE'
   const rowPattern = attribution ? ATTRIBUTION_ROW : compare ? COMPARE_ROW : QUERY_ROW
+  let hasZeroDenominator = false
 
   for (const entry of entries) {
     const parsed = rowPattern.exec(entry)
@@ -129,13 +130,18 @@ export function summarizeEvidence({ tool_name, query, observation, source }: Evi
     if (!samples.every(n => Number.isSafeInteger(n) && n >= 0)) return summary
     if (!attribution && !values.slice(0, compare ? 3 : 1).every(n => ratio ? Number.isFinite(n * 100) : Number.isSafeInteger(n))) return summary
     if (compare && fields[3] !== 'None' && !Number.isFinite(values[3] * 100)) return summary
-    const amount = (n: number) => ratio ? `${NUMBER.format(n * 100)}%` : NUMBER.format(n)
+    const canCompare = !ratio || samples.every(sample => sample > 0)
+    if (!canCompare) hasZeroDenominator = true
+    const amount = (n: number, sample: number) => {
+      if (!ratio) return NUMBER.format(n)
+      return sample > 0 ? `${NUMBER.format(n * 100)}%` : '—'
+    }
     if (attribution) rows.push([groupName, ...samples.map(n => NUMBER.format(n))])
     else if (compare) {
-      const difference = ratio ? `${CHANGE.format(values[2] * 100)} 个百分点` : CHANGE.format(values[2])
-      const relative = fields[3] === 'None' ? '—' : `${CHANGE.format(values[3] * 100)}%`
-      rows.push([groupName, amount(values[0]), amount(values[1]), difference, relative, ...samples.map(n => NUMBER.format(n))])
-    } else rows.push([groupName, amount(values[0]), NUMBER.format(samples[0])])
+      const delta = ratio ? `${CHANGE.format(values[2] * 100)} 个百分点` : CHANGE.format(values[2])
+      const relative = !canCompare || fields[3] === 'None' ? '—' : `${CHANGE.format(values[3] * 100)}%`
+      rows.push([groupName, amount(values[0], samples[0]), amount(values[1], samples[1]), canCompare ? delta : '—', relative, ...samples.map(n => NUMBER.format(n))])
+    } else rows.push([groupName, amount(values[0], samples[0]), NUMBER.format(samples[0])])
   }
-  return { ...summary, table: { headers, rows } }
+  return { ...summary, table: { headers, rows, hasZeroDenominator } }
 }

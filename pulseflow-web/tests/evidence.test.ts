@@ -31,6 +31,26 @@ describe('investigation evidence presentation', () => {
     expect(summary?.table?.rows).toEqual([['全部', '13', '0', '+13', '—', '13', '0']])
   })
 
+  it('does not present a server zero fallback as a measured rate or a comparison', () => {
+    const summary = summarizeEvidence({
+      ...evidence,
+      observation: 'CTR comparison rows=1: ALL current=0 baseline=0.20 absoluteDelta=-0.20 relativeDelta=-1 currentSampleSize=0 baselineSampleSize=200',
+    })
+    expect(summary?.table).toMatchObject({
+      rows: [['全部', '—', '20%', '—', '—', '0', '200']],
+      hasZeroDenominator: true,
+    })
+    const grouped = summarizeEvidence({
+      ...evidence, tool_name: 'breakdown_metric',
+      query: { metric: 'CTR', timeRange: currentPeriod, dimension: 'CHANNEL' },
+      observation: 'CTR rows=2: CHANNEL=PUSH value=0 sampleSize=0; CHANNEL=IN_APP value=0 sampleSize=20',
+    })
+    expect(grouped?.table).toMatchObject({
+      rows: [['推送', '—', '0'], ['站内信', '0%', '20']],
+      hasZeroDenominator: true,
+    })
+  })
+
   it('labels grouped metrics and keeps attribution records separate from unique people', () => {
     const grouped = summarizeEvidence({
       ...evidence, tool_name: 'breakdown_metric',
